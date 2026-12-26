@@ -1,0 +1,65 @@
+{
+  // Shelfstack — one Worker per store instance.
+  // Placeholder resource IDs below are replaced automatically by the
+  // Deploy to Cloudflare button when it provisions resources on the
+  // deployer's account. For manual deploys, create the resources and
+  // fill in the real IDs (see docs/DEPLOYMENT.md).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shelfstack",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public"
+  },
+  "vars": {
+    "APP_VERSION": "0.1.0"
+  },
+  "secrets": {
+    "required": ["MASTER_ENCRYPTION_KEY"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "shelfstack-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "FILES",
+      "bucket_name": "shelfstack-files"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "CACHE",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "EMAIL_QUEUE",
+        "queue": "shelfstack-email"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "shelfstack-email",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "dead_letter_queue": "shelfstack-email-dlq"
+      }
+    ]
+  },
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "observability": {
+    "enabled": true
+  }
+}

@@ -1,0 +1,4 @@
+# Random 32+ character secret. Generate: openssl rand -base64 32
+# Encrypts payment gateway and email credentials stored in settings.
+# Do not change after setup.
+MASTER_ENCRYPTION_KEY=
