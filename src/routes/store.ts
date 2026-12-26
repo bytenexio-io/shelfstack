@@ -14,6 +14,13 @@ import {
 } from "../lib/core";
 import { simplePage, storePage } from "../lib/html";
 import {
+  computeTax,
+  getComplianceSettings,
+  getPolicy,
+  policyHash,
+  verifyUnsubscribeToken,
+} from "../lib/compliance";
+import {
   availableGateways,
   completeOrder,
   createGrantsAndEmail,
@@ -37,6 +44,7 @@ interface ProductRow {
   faq_json: string;
   guarantee_text: string;
   image_key: string | null;
+  image_alt: string;
   price_minor: number;
   compare_at_minor: number | null;
   currency: string;
@@ -50,6 +58,27 @@ async function storeName(env: Env): Promise<string> {
   return (await getSetting(env, "store_name")) ?? "My Store";
 }
 
+async function chrome(env: Env) {
+  const [name, pixelId, compliance] = await Promise.all([
+    storeName(env),
+    getSetting(env, "meta_pixel_id"),
+    getComplianceSettings(env),
+  ]);
+  return {
+    name,
+    pixelId: pixelId ?? "",
+    consentEnabled: compliance.consentBannerEnabled,
+    compliance,
+  };
+}
+
+function taxNote(compliance: { taxRatePercent: number; taxLabel: string; taxPricesIncludeTax: boolean }): string {
+  if (!(compliance.taxRatePercent > 0)) return "";
+  return compliance.taxPricesIncludeTax
+    ? ` <span class="muted">incl. ${esc(compliance.taxLabel)}</span>`
+    : ` <span class="muted">+ ${esc(compliance.taxLabel)} at checkout</span>`;
+}
+
 function priceHtml(p: ProductRow): string {
   const sale =
     p.compare_at_minor && p.compare_at_minor > p.price_minor
@@ -59,18 +88,17 @@ function priceHtml(p: ProductRow): string {
 }
 
 store.get("/", async (c) => {
-  const name = await storeName(c.env);
-  const pixelId = (await getSetting(c.env, "meta_pixel_id")) ?? "";
+  const { name, pixelId, consentEnabled, compliance } = await chrome(c.env);
   const products = await c.env.DB.prepare(
     "SELECT * FROM products WHERE status = 'active' ORDER BY created_at DESC",
   ).all<ProductRow>();
   const cards = products.results
     .map(
       (p) => `<div class="card">
-        ${p.image_key ? `<img src="/media/${esc(p.image_key)}" alt="" style="width:100%;border-radius:12px;aspect-ratio:4/3;object-fit:cover">` : ""}
+        ${p.image_key ? `<img src="/media/${esc(p.image_key)}" alt="${esc(p.image_alt || p.title)}" style="width:100%;border-radius:12px;aspect-ratio:4/3;object-fit:cover">` : ""}
         <h2 style="margin:14px 0 6px"><a href="/p/${esc(p.slug)}" style="color:#1c1917;text-decoration:none">${esc(p.title)}</a></h2>
         <p class="muted">${esc(p.description.slice(0, 140))}</p>
-        <div>${priceHtml(p)}</div>
+        <div>${priceHtml(p)}${taxNote(compliance)}</div>
         <p style="margin-top:16px"><a class="btn" href="/p/${esc(p.slug)}">View product</a></p>
       </div>`,
     )
@@ -80,7 +108,8 @@ store.get("/", async (c) => {
       title: name,
       storeName: name,
       pixelId,
-      body: `<main class="wrap" style="padding-top:36px;padding-bottom:48px">
+      consentEnabled,
+      body: `<main class="wrap" id="main" tabindex="-1" style="padding-top:36px;padding-bottom:48px">
         <h1 style="font-size:36px;margin:0 0 8px">${esc(name)}</h1>
         <p class="muted" style="font-size:17px">Digital products, delivered instantly.</p>
         <div class="grid cols2" style="margin-top:28px">${cards || '<div class="card"><p>No products yet. Check back soon.</p></div>'}</div>
@@ -110,8 +139,7 @@ store.get("/p/:slug", async (c) => {
     .bind(c.req.param("slug"))
     .first<ProductRow>();
   if (!p) return c.html(simplePage("Not found", "<h1>Product not found</h1>"), 404);
-  const name = await storeName(c.env);
-  const pixelId = (await getSetting(c.env, "meta_pixel_id")) ?? "";
+  const { name, pixelId, consentEnabled, compliance } = await chrome(c.env);
   let faq: Array<{ q: string; a: string }> = [];
   try {
     faq = JSON.parse(p.faq_json || "[]");
@@ -122,12 +150,12 @@ store.get("/p/:slug", async (c) => {
     .split("\n")
     .map((b) => b.trim())
     .filter(Boolean);
-  const body = `<main class="wrap" style="padding-top:36px">
+  const body = `<main class="wrap" id="main" tabindex="-1" style="padding-top:36px">
     <div class="grid cols2" style="align-items:start">
-      <div>${p.image_key ? `<img src="/media/${esc(p.image_key)}" alt="${esc(p.title)}" style="width:100%;border-radius:16px">` : `<div class="card" style="aspect-ratio:4/3;display:flex;align-items:center;justify-content:center;font-size:64px">📘</div>`}</div>
+      <div>${p.image_key ? `<img src="/media/${esc(p.image_key)}" alt="${esc(p.image_alt || p.title)}" style="width:100%;border-radius:16px">` : `<div class="card" style="aspect-ratio:4/3;display:flex;align-items:center;justify-content:center;font-size:64px">📘</div>`}</div>
       <div>
         <h1 style="font-size:34px;margin:0 0 10px">${esc(p.title)}</h1>
-        <div>${priceHtml(p)}</div>
+        <div>${priceHtml(p)}${taxNote(compliance)}</div>
         <p style="line-height:1.65;font-size:16px">${esc(p.description).replaceAll("\n", "<br>")}</p>
         ${benefits.length ? `<ul style="line-height:1.9;font-size:16px;padding-left:22px">${benefits.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}
         <p style="margin-top:22px"><a class="btn" style="width:100%;font-size:18px;padding:16px" href="/checkout/${esc(p.slug)}">Get instant access</a></p>
@@ -145,9 +173,9 @@ store.get("/p/:slug", async (c) => {
   <script>
     window.__shelfstackTrack && __shelfstackTrack('page_view', {product_id: ${JSON.stringify(p.id)}});
     window.__shelfstackTrack && __shelfstackTrack('view_product', {product_id: ${JSON.stringify(p.id)}, value_minor: ${p.price_minor}, currency: ${JSON.stringify(p.currency)}});
-    ${pixelId ? `window.fbq && fbq('track','ViewContent',{value:${p.price_minor / 100},currency:${JSON.stringify(p.currency)}});` : ""}
+    window.__shelfstackPixel && __shelfstackPixel('track','ViewContent',{value:${p.price_minor / 100},currency:${JSON.stringify(p.currency)}});
   </script>`;
-  return c.html(storePage({ title: p.title, storeName: name, pixelId, body }));
+  return c.html(storePage({ title: p.title, storeName: name, pixelId, consentEnabled, body }));
 });
 
 // ---------- checkout ----------
@@ -162,6 +190,10 @@ async function bumpProduct(env: Env, p: ProductRow): Promise<ProductRow | null> 
 interface Quote {
   subtotal: number;
   discount: number;
+  tax: number;
+  taxRatePercent: number;
+  taxLabel: string;
+  pricesIncludeTax: boolean;
   total: number;
   couponError?: string;
 }
@@ -201,7 +233,23 @@ async function computeQuote(
       discount = Math.round((subtotal * Math.min(coupon.value, 100)) / 100);
     else discount = Math.min(coupon.value, subtotal);
   }
-  return { subtotal, discount, total: Math.max(0, subtotal - discount), couponError };
+  const compliance = await getComplianceSettings(env);
+  const discounted = Math.max(0, subtotal - discount);
+  const { taxMinor, totalMinor } = computeTax(
+    discounted,
+    compliance.taxRatePercent,
+    compliance.taxPricesIncludeTax,
+  );
+  return {
+    subtotal,
+    discount,
+    tax: taxMinor,
+    taxRatePercent: compliance.taxRatePercent,
+    taxLabel: compliance.taxLabel,
+    pricesIncludeTax: compliance.taxPricesIncludeTax,
+    total: totalMinor,
+    couponError,
+  };
 }
 
 store.get("/checkout/:slug", async (c) => {
@@ -211,18 +259,18 @@ store.get("/checkout/:slug", async (c) => {
     .bind(c.req.param("slug"))
     .first<ProductRow>();
   if (!p) return c.html(simplePage("Not found", "<h1>Product not found</h1>"), 404);
-  const name = await storeName(c.env);
-  const pixelId = (await getSetting(c.env, "meta_pixel_id")) ?? "";
+  const { name, pixelId, consentEnabled } = await chrome(c.env);
   const bump = await bumpProduct(c.env, p);
   const bumpPrice = bump ? (p.bump_price_minor ?? bump.price_minor) : 0;
   const gateways = await availableGateways(c.env, p.currency);
   const testMode = gateways.some((g) => g.id === "test");
 
-  const body = `<main class="wrap" style="max-width:680px;padding-top:36px;padding-bottom:48px">
+  const body = `<main class="wrap" id="main" tabindex="-1" style="max-width:680px;padding-top:36px;padding-bottom:48px">
     <h1 style="margin:0 0 6px">Checkout</h1>
     <p class="muted">${esc(p.title)} — ${fmtMoney(p.price_minor, p.currency)}</p>
     ${testMode ? `<div class="card" style="background:#fef2f2;border-color:#fecaca;margin-bottom:16px"><strong>TEST MODE is on.</strong> The TEST gateway simulates payment. No real money moves. Turn test mode off in admin settings before selling for real.</div>` : ""}
     <div class="card">
+    <form id="checkout-form" novalidate>
       <label for="email">Email address (delivery goes here)</label>
       <input id="email" type="email" required autocomplete="email" placeholder="you@example.com">
       ${bump ? `<div class="checkline"><input type="checkbox" id="bump"><div>
@@ -232,11 +280,18 @@ store.get("/checkout/:slug", async (c) => {
       <label for="coupon">Coupon code (optional)</label>
       <div style="display:flex;gap:10px"><input id="coupon" placeholder="SAVE10"><button class="btn secondary" id="applyCoupon" type="button">Apply</button></div>
       <div id="totals" style="margin-top:20px;line-height:1.9"></div>
-      <label>Payment method</label>
-      ${gateways.length ? gateways.map((g, i) => `<div style="margin:8px 0"><label style="display:inline;font-weight:500;margin:0"><input type="radio" name="gateway" value="${g.id}" ${i === 0 ? "checked" : ""} style="width:auto"> ${esc(g.label)}</label></div>`).join("") : `<p class="muted">No payment gateway is configured yet. The store owner needs to add PayPal or Razorpay in admin settings.</p>`}
-      <div class="err" id="err"></div>
-      <button class="btn" id="pay" style="width:100%;margin-top:22px;font-size:18px;padding:16px" ${gateways.length ? "" : "disabled"}>Pay now</button>
-      <p class="muted" style="text-align:center;margin-top:12px">🔒 Payments are processed securely by the gateway. We never see your card details.</p>
+      <fieldset>
+        <legend>Payment method</legend>
+        ${gateways.length ? gateways.map((g, i) => `<div style="margin:8px 0"><input type="radio" id="gateway-${g.id}" name="gateway" value="${g.id}" ${i === 0 ? "checked" : ""} style="width:auto"> <label for="gateway-${g.id}" style="display:inline;font-weight:500;margin:0">${esc(g.label)}</label></div>`).join("") : `<p class="muted">No payment gateway is configured yet. The store owner needs to add PayPal or Razorpay in admin settings.</p>`}
+      </fieldset>
+      <div class="checkline" style="background:#fff;border:1px solid #a8a29e">
+        <input type="checkbox" id="terms" required>
+        <div><label for="terms" style="margin:0">I agree to the <a href="/policies/terms" target="_blank" rel="noopener">Terms of Service</a>, <a href="/policies/refund" target="_blank" rel="noopener">Refund Policy</a> and <a href="/policies/delivery" target="_blank" rel="noopener">Digital Delivery Policy</a>, and I consent to immediate digital delivery.</label></div>
+      </div>
+      <div class="err" id="err" role="alert"></div>
+      <button class="btn" id="pay" type="submit" style="width:100%;margin-top:22px;font-size:18px;padding:16px" ${gateways.length ? "" : "disabled"}>Pay now</button>
+      <p class="muted" style="text-align:center;margin-top:12px">🔒 Payments are processed securely by the gateway. We never see your card details. See our <a href="/policies/privacy">Privacy Policy</a>.</p>
+    </form>
     </div>
   </main>
   <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
@@ -245,7 +300,7 @@ store.get("/checkout/:slug", async (c) => {
     var productId = ${JSON.stringify(p.id)};
     __shelfstackTrack('checkout_start', {product_id: productId});
     ${bump ? `__shelfstackTrack('bump_shown', {product_id: productId});` : ""}
-    function attr(){ return window.__shelfstackAttr || {}; }
+    function attr(){ return window.__shelfstackCheckoutAttr ? __shelfstackCheckoutAttr() : (window.__shelfstackAttr || {}); }
     function showErr(msg){ var e=document.getElementById('err'); e.textContent=msg; e.style.display='block'; }
     async function quote(){
       var bumpEl = document.getElementById('bump');
@@ -256,6 +311,7 @@ store.get("/checkout/:slug", async (c) => {
       document.getElementById('totals').innerHTML =
         'Subtotal: <strong>' + fmt(q.subtotal) + '</strong><br>' +
         (q.discount ? 'Discount: <strong>-' + fmt(q.discount) + '</strong><br>' : '') +
+        (q.tax ? q.taxLabel + ' (' + q.taxRatePercent + '%' + (q.pricesIncludeTax ? ', included' : '') + '): <strong>' + fmt(q.tax) + '</strong><br>' : '') +
         (q.couponError ? '<span style="color:#b91c1c">' + q.couponError + '</span><br>' : '') +
         'Total due: <strong style="font-size:20px">' + fmt(q.total) + '</strong>';
       return q;
@@ -267,16 +323,18 @@ store.get("/checkout/:slug", async (c) => {
       if (bumpEl2.checked) __shelfstackTrack('bump_taken', {product_id: productId});
       quote();
     });
-    document.getElementById('pay').addEventListener('click', async function(){
+    document.getElementById('checkout-form').addEventListener('submit', async function(ev){ ev.preventDefault();
       var email = document.getElementById('email').value.trim();
       if (!/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email)) { showErr('Enter a valid email address.'); return; }
       var gw = document.querySelector('input[name=gateway]:checked');
       if (!gw) { showErr('Choose a payment method.'); return; }
+      if (!document.getElementById('terms').checked) { showErr('Please agree to the Terms of Service to continue.'); document.getElementById('terms').focus(); return; }
       var btn = document.getElementById('pay'); btn.disabled = true; btn.textContent = 'Processing…';
       try {
         var res = await fetch('/api/checkout/create', {method:'POST', headers:{'content-type':'application/json'},
           body: JSON.stringify({slug: slug, email: email, bump: !!(bumpEl2 && bumpEl2.checked),
-            coupon: document.getElementById('coupon').value.trim(), gateway: gw.value, attribution: attr()})});
+            coupon: document.getElementById('coupon').value.trim(), gateway: gw.value, attribution: attr(),
+            termsAccepted: true, consent: window.__shelfstackConsent ? __shelfstackConsent() : null})});
         var data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Checkout failed.');
         if (data.redirectUrl) { location.href = data.redirectUrl; return; }
@@ -305,7 +363,7 @@ store.get("/checkout/:slug", async (c) => {
       }
     });
   </script>`;
-  return c.html(storePage({ title: `Checkout · ${p.title}`, storeName: name, pixelId, body }));
+  return c.html(storePage({ title: `Checkout · ${p.title}`, storeName: name, pixelId, consentEnabled, body }));
 });
 
 store.post("/api/checkout/quote", async (c) => {
@@ -337,6 +395,8 @@ store.post("/api/checkout/create", async (c) => {
     bump?: boolean;
     coupon?: string;
     gateway?: string;
+    termsAccepted?: boolean;
+    consent?: string | boolean | null;
     attribution?: Partial<Attribution> & { session_id?: string };
   };
   const email = (body.email ?? "").trim().toLowerCase();
@@ -354,19 +414,33 @@ store.post("/api/checkout/create", async (c) => {
   if (!gateways.some((g) => g.id === gateway)) {
     return c.json({ error: "That payment method is not available." }, 400);
   }
+  if (body.termsAccepted !== true) {
+    return c.json(
+      { error: "Please agree to the Terms of Service to continue." },
+      400,
+    );
+  }
   const bump = body.bump ? await bumpProduct(c.env, p) : null;
   const couponCode = (body.coupon ?? "").trim().toUpperCase();
   const q = await computeQuote(c.env, p, Boolean(body.bump), couponCode);
   if (couponCode && q.couponError) return c.json({ error: q.couponError }, 400);
 
-  const attr = body.attribution ?? {};
+  const terms = await getPolicy(c.env, "terms");
+  const termsHash = terms ? await policyHash(terms) : "";
+  const consentGiven =
+    body.consent === "accepted" || body.consent === true
+      ? 1
+      : body.consent === "declined" || body.consent === false
+        ? 0
+        : null;
+  const attr = consentGiven === 1 ? (body.attribution ?? {}) : {};
   const sessionId = crypto.randomUUID();
   const orderId = crypto.randomUUID();
   const orderNumber = `SS-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `INSERT INTO checkout_sessions (id, product_id, email, bump_taken, coupon_code, ref, utm_source, utm_medium, utm_campaign)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO checkout_sessions (id, product_id, email, bump_taken, coupon_code, ref, utm_source, utm_medium, utm_campaign, consent_given, terms_accepted)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
     ).bind(
       sessionId,
       p.id,
@@ -377,11 +451,14 @@ store.post("/api/checkout/create", async (c) => {
       attr.utm_source ?? "",
       attr.utm_medium ?? "",
       attr.utm_campaign ?? "",
+      consentGiven,
     ),
     c.env.DB.prepare(
       `INSERT INTO orders (id, order_number, email, status, currency, subtotal_minor, discount_minor,
-         total_minor, coupon_code, gateway, checkout_session_id, ref, utm_source, utm_medium, utm_campaign)
-       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         total_minor, tax_minor, tax_rate_percent, tax_label, prices_include_tax,
+         terms_accepted_at, terms_policy_version, terms_policy_hash, consent_given,
+         coupon_code, gateway, checkout_session_id, ref, utm_source, utm_medium, utm_campaign)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       orderId,
       orderNumber,
@@ -390,6 +467,13 @@ store.post("/api/checkout/create", async (c) => {
       q.subtotal,
       q.discount,
       q.total,
+      q.tax,
+      q.taxRatePercent,
+      q.taxLabel,
+      q.pricesIncludeTax ? 1 : 0,
+      terms?.version ?? null,
+      termsHash,
+      consentGiven,
       couponCode || null,
       gateway,
       sessionId,
@@ -552,23 +636,39 @@ store.get("/thank-you/:orderId", async (c) => {
   const origin = new URL(c.req.url).origin;
   // Fresh grants for the thank-you page; email already carries its own set.
   const links = await createGrantsAndEmail(c.env, order, origin, `thankyou:${exp}`);
-  const name = await storeName(c.env);
-  const pixelId = (await getSetting(c.env, "meta_pixel_id")) ?? "";
+  const { name, pixelId, consentEnabled, compliance } = await chrome(c.env);
+  const invoice =
+    compliance.businessName || compliance.businessTaxId || compliance.businessAddress
+      ? `<div style="text-align:left;margin-top:20px;border-top:1px solid #e7e5e4;padding-top:16px">
+          <h2 style="font-size:17px;margin:0 0 8px">Invoice details</h2>
+          ${compliance.businessName ? `<div><strong>${esc(compliance.businessName)}</strong></div>` : ""}
+          ${compliance.businessAddress ? `<div class="muted">${esc(compliance.businessAddress).replaceAll("\n", "<br>")}</div>` : ""}
+          ${compliance.businessTaxId ? `<div class="muted">Tax ID: ${esc(compliance.businessTaxId)}</div>` : ""}
+          <div style="margin-top:10px;line-height:1.8">
+            Subtotal: ${fmtMoney(order.subtotal_minor, order.currency)}<br>
+            ${order.discount_minor ? `Discount: -${fmtMoney(order.discount_minor, order.currency)}<br>` : ""}
+            ${order.tax_minor ? `${esc(order.tax_label || compliance.taxLabel)} (${order.tax_rate_percent}%${order.prices_include_tax ? ", included" : ""}): ${fmtMoney(order.tax_minor, order.currency)}<br>` : ""}
+            <strong>Total paid: ${fmtMoney(order.total_minor, order.currency)}</strong>
+          </div>
+        </div>`
+      : "";
   return c.html(
     storePage({
       title: "Thank you",
       storeName: name,
       pixelId,
-      body: `<main class="wrap" style="max-width:680px;padding-top:40px;padding-bottom:48px">
+      consentEnabled,
+      body: `<main class="wrap" id="main" tabindex="-1" style="max-width:680px;padding-top:40px;padding-bottom:48px">
         <div class="card" style="text-align:center">
           <div style="font-size:52px">🎉</div>
           <h1>Thank you! Your order is complete.</h1>
           <p class="muted">Order ${esc(order.order_number)} · Receipt and download links sent to ${esc(order.email)}</p>
           ${links.length ? links.map((l) => `<p><a class="btn" style="width:100%" href="${esc(l.url)}">⬇ Download ${esc(l.filename)}</a></p>`).join("") : "<p>Your files will arrive by email shortly.</p>"}
           <p class="muted">Links are valid for 72 hours, up to 5 downloads each.</p>
+          ${invoice}
         </div>
       </main>
-      <script>${pixelId ? `window.fbq && fbq('track','Purchase',{value:${order.total_minor / 100},currency:${JSON.stringify(order.currency)}},{eventID:${JSON.stringify(order.id)}});` : ""}</script>`,
+<script>window.__shelfstackPixel && __shelfstackPixel('track','Purchase',{value:${order.total_minor / 100},currency:${JSON.stringify(order.currency)}},{eventID:${JSON.stringify(order.id)}});</script>`
     }),
   );
 });
@@ -631,12 +731,25 @@ const ALLOWED_EVENTS = new Set([
 
 store.post("/api/events", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
+    consent?: boolean | string;
     events?: Array<Record<string, unknown>>;
   };
+  const compliance = await getComplianceSettings(c.env);
   const events = Array.isArray(body.events) ? body.events.slice(0, 20) : [];
+  // Server-side consent gate as well as the client one: with the banner
+  // enabled, beacons without explicit consent are dropped, not recorded.
+  if (
+    compliance.consentBannerEnabled &&
+    body.consent !== true &&
+    body.consent !== "accepted"
+  ) {
+    return c.json({ ok: true, recorded: 0, dropped: events.length });
+  }
+  let recorded = 0;
   for (const e of events) {
     const type = String(e.event_type ?? "");
     if (!ALLOWED_EVENTS.has(type)) continue;
+    recorded++;
     await recordEvent(c.env, {
       event_type: type,
       session_id: String(e.session_id ?? "").slice(0, 64),
@@ -651,7 +764,105 @@ store.post("/api/events", async (c) => {
       },
     });
   }
-  return c.json({ ok: true });
+  return c.json({ ok: true, recorded, dropped: events.length - recorded });
+});
+
+// ---------- policy pages ----------
+
+function renderPolicyBody(body: string): string {
+  return body
+    .split(/\n{2,}/)
+    .map((block) => {
+      const text = block.trim();
+      if (!text) return "";
+      if (text.startsWith("## ")) return `<h2>${esc(text.slice(3).trim())}</h2>`;
+      const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (lines.length > 1 && lines.every((l) => l.startsWith("- "))) {
+        return `<ul>${lines.map((l) => `<li>${esc(l.slice(2))}</li>`).join("")}</ul>`;
+      }
+      return `<p>${esc(text).replaceAll("\n", "<br>")}</p>`;
+    })
+    .join("");
+}
+
+store.get("/policies/:slug", async (c) => {
+  const policy = await getPolicy(c.env, c.req.param("slug"));
+  if (!policy) {
+    return c.html(simplePage("Not found", "<h1>Policy not found</h1>"), 404);
+  }
+  const { name, pixelId, consentEnabled } = await chrome(c.env);
+  return c.html(
+    storePage({
+      title: `${policy.title} · ${name}`,
+      storeName: name,
+      pixelId,
+      consentEnabled,
+      body: `<main class="wrap" id="main" tabindex="-1" style="max-width:760px;padding-top:36px;padding-bottom:48px">
+        <h1>${esc(policy.title)}</h1>
+        <p class="muted">Version ${policy.version} · Last updated ${esc(policy.updated_at)} UTC</p>
+        <div class="policy-body">${renderPolicyBody(policy.body)}</div>
+      </main>`,
+    }),
+  );
+});
+
+// ---------- marketing unsubscribe (signed token) ----------
+
+store.get("/unsubscribe", async (c) => {
+  const email = (c.req.query("email") ?? "").trim().toLowerCase();
+  const token = c.req.query("token") ?? "";
+  if (!(await verifyUnsubscribeToken(c.env, email, token))) {
+    return c.html(
+      simplePage("Invalid link", "<h1>This unsubscribe link is invalid</h1><p>Use the link from the email we sent you, or contact support.</p>"),
+      400,
+    );
+  }
+  // GET only shows a confirmation (mail scanners prefetch links);
+  // POST performs the unsubscribe, including one-click List-Unsubscribe.
+  return c.html(
+    simplePage(
+      "Unsubscribe",
+      `<h1>Unsubscribe from marketing email?</h1>
+       <p>${esc(email)} will no longer receive marketing email from this store. Order receipts and download emails are transactional and still arrive.</p>
+       <form method="post" action="/unsubscribe">
+         <input type="hidden" name="email" value="${esc(email)}">
+         <input type="hidden" name="token" value="${esc(token)}">
+         <button class="btn" style="width:100%" type="submit">Yes, unsubscribe me</button>
+       </form>`,
+    ),
+  );
+});
+
+store.post("/unsubscribe", async (c) => {
+  let email = "";
+  let token = "";
+  const contentType = c.req.header("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      token?: string;
+    };
+    email = (body.email ?? "").trim().toLowerCase();
+    token = body.token ?? "";
+  } else {
+    const form = await c.req.formData().catch(() => null);
+    email = String(form?.get("email") ?? c.req.query("email") ?? "").trim().toLowerCase();
+    token = String(form?.get("token") ?? c.req.query("token") ?? "");
+  }
+  if (!(await verifyUnsubscribeToken(c.env, email, token))) {
+    return c.html(simplePage("Invalid link", "<h1>This unsubscribe link is invalid</h1>"), 400);
+  }
+  await c.env.DB.prepare(
+    "INSERT OR IGNORE INTO suppressions (email, reason) VALUES (?, 'unsubscribe')",
+  )
+    .bind(email)
+    .run();
+  return c.html(
+    simplePage(
+      "Unsubscribed",
+      `<h1>You are unsubscribed</h1><p>${esc(email)} will not receive marketing email from this store. Transactional order emails still arrive.</p>`,
+    ),
+  );
 });
 
 // ---------- webhooks ----------

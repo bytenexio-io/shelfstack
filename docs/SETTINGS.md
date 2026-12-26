@@ -74,3 +74,73 @@ Add `?ref=anything` (and/or `utm_source`, `utm_medium`, `utm_campaign`)
 to product links — one ref per Facebook page or video, for example
 `/p/my-book?ref=maria-reel-12`. Revenue by ref shows in
 Admin → Analytics.
+
+## Policies (Admin → Policies)
+
+Five editable pages are served at `/policies/privacy`, `/policies/terms`,
+`/policies/refund`, `/policies/delivery` and `/policies/cookies`, linked
+in the storefront footer and at checkout. They ship with starter
+**templates that are not legal advice** — review and adapt each one for
+your business and jurisdiction, then remove the template notice. Every
+save bumps the policy version. Checkout requires the buyer to tick
+agreement to the Terms (with Refund and Delivery policies linked); the
+acceptance timestamp, Terms version and a hash of the Terms text are
+recorded on the order, and checkout rejects orders without acceptance.
+
+## Cookie consent & privacy (Settings → Privacy & consent)
+
+The consent banner is **on by default**. While it is on:
+
+- First-party analytics events and the Meta Pixel only run after the
+  visitor clicks **Accept**. Declining (or not choosing) keeps them off,
+  and attribution (`ref`/UTM) is not persisted in the browser.
+- The choice is stored in the visitor's browser (`shelfstack_consent`);
+  clearing site data asks again.
+- The buyer's consent choice is recorded on the order. Server-side
+  purchase measurement (Meta Conversions API) and the server-side
+  purchase analytics event are **skipped unless the buyer accepted**.
+  Events sent to `/api/events` without consent are dropped server-side
+  too, not just in the browser.
+
+Turning the banner off restores immediate analytics/Pixel firing. Only
+do that if you are sure it is lawful for your audience.
+
+**Analytics retention**: events older than the configured number of days
+(default 365; 0 = keep forever) are purged automatically by cron.
+Admin → Analytics also has a manual purge.
+
+**Customer data rights** (Admin → Customers): *Export JSON* downloads
+everything held about a customer — profile, orders, items, order-linked
+analytics events, checkout sessions, emails sent, suppression status.
+*Anonymise* scrubs email/name from the customer, their orders, checkout
+sessions and email records while retaining order totals for accounting.
+Use these for GDPR/CCPA access and deletion requests.
+
+**Unsubscribe**: marketing email carries a signed unsubscribe link
+(`/unsubscribe?email=…&token=…`). The link shows a confirmation page;
+confirming (or one-click POST) adds the address to the suppression list,
+and suppressed addresses are never emailed. Transactional order email to
+a suppressed address is recorded as `suppressed` in the outbox so you
+can see and fix it.
+
+## Tax & business details (Settings → Tax & business details)
+
+- **Prices include tax** on: the listed price already contains tax; the
+  tax portion is carved out (`tax = total × rate ÷ (100 + rate)`) and the
+  total does not change. Off: tax is added on top
+  (`tax = discounted subtotal × rate ÷ 100`). Discounts apply before tax.
+  All math is integer minor units, rounded half-up, recomputed
+  server-side; the breakdown is stored on each order.
+- **Tax rate %** and **label** (GST, VAT, Sales tax…) are a single flat
+  rate for the whole store. There is no per-country/per-state rate
+  lookup, no tax-ID validation and no filing.
+- **Business name, tax ID (GSTIN/VAT ID) and address** appear as invoice
+  details on the order-confirmation page and in the delivery email
+  (variables `{{business_name}}`, `{{business_tax_id}}`,
+  `{{business_address}}`, `{{tax_label}}`, `{{tax_amount}}`,
+  `{{order_total}}` are also available in the email template).
+
+**You own tax compliance.** Self-hosting makes you the merchant of
+record: registering for, collecting and remitting GST/VAT/sales tax in
+your buyers' jurisdictions is your responsibility, unlike marketplace
+platforms that handle it for you.

@@ -4,6 +4,7 @@
 
 import { connect } from "cloudflare:sockets";
 import { Env, getSettings } from "./core";
+import { unsubscribeUrl } from "./compliance";
 
 export const EMAIL_SETTING_KEYS = [
   "email_provider", // zeptomail_api | zeptomail_smtp | custom_smtp | gws_smtp
@@ -62,6 +63,7 @@ export async function enqueueEmail(
     textBody: string;
     kind?: string;
     orderId?: string | null;
+    origin?: string; // required for marketing mail (unsubscribe link)
   },
 ): Promise<string> {
   const suppressed = await env.DB.prepare(
@@ -71,6 +73,19 @@ export async function enqueueEmail(
     .first();
   const id = crypto.randomUUID();
   const status = suppressed ? "suppressed" : "queued";
+  // Marketing mail always carries a signed one-click unsubscribe link.
+  // Suppressed addresses (unsubscribed, bounced, complained) are never sent
+  // to, whatever the kind; transactional delivery to a suppressed address
+  // is recorded as suppressed so the seller can see and fix it.
+  let textBody = mail.textBody;
+  if ((mail.kind ?? "transactional") === "marketing") {
+    const link = mail.origin
+      ? await unsubscribeUrl(env, mail.origin, mail.to)
+      : "/unsubscribe (set origin when enqueueing marketing mail)";
+    if (!textBody.includes("/unsubscribe")) {
+      textBody += `\n\n---\nYou are receiving this because you bought from or subscribed to this store. Unsubscribe: ${link}`;
+    }
+  }
   await env.DB.prepare(
     `INSERT OR IGNORE INTO email_outbox
        (id, idempotency_key, to_email, subject, html_body, text_body, kind, status, order_id)
@@ -81,8 +96,8 @@ export async function enqueueEmail(
       mail.idempotencyKey,
       mail.to.toLowerCase(),
       mail.subject,
-      textToHtml(mail.textBody),
-      mail.textBody,
+      textToHtml(textBody),
+      textBody,
       mail.kind ?? "transactional",
       status,
       mail.orderId ?? null,

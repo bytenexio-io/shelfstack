@@ -34,7 +34,7 @@ Full guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ## What it does
 
-Phase 1 MVP (built, private testing):
+Phase 1 MVP + Milestone A policies & compliance (v0.2.1, private testing):
 
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
@@ -50,6 +50,20 @@ Phase 1 MVP (built, private testing):
 - Admin: dashboard, products, orders (resend delivery, mark refunded),
   customers, coupons, analytics, settings with encrypted secrets
 - TEST gateway for local funnel testing (off by default, clearly labelled)
+- Editable policy pages (privacy, terms, refunds, digital delivery, cookies)
+  with starter templates you must review; footer + checkout links; terms
+  acceptance recorded on each order with policy version and content hash
+- Cookie-consent banner (on by default): analytics and the Meta Pixel —
+  browser and server-side purchase — only run after the visitor accepts
+- GDPR/CCPA basics: per-customer JSON data export, customer anonymisation
+  (orders retained scrubbed for accounting), signed marketing unsubscribe
+  with suppression, analytics retention setting with automatic purge
+- Tax settings: prices include/exclude tax, single rate + label (GST/VAT/
+  sales tax) applied in checkout math; business/invoice details on the
+  order confirmation and delivery email. You remain merchant of record —
+  see the tax note below
+- Accessibility: semantic landmarks, skip link, labelled forms, visible
+  focus states, contrast-safe colours, product image alt text
 
 Roadmap: one-click upsells/downsells, Stripe + PhonePe, abandoned-checkout
 recovery, Gmail API OAuth, A/B testing, more templates, affiliates.
@@ -63,9 +77,12 @@ Workers Paid ($5/month) is the escape hatch if you outgrow it.
 
 ## Tax note
 
-Self-hosting means you are the merchant of record: VAT/sales-tax
+Self-hosting means you are the merchant of record: GST/VAT/sales-tax
 compliance for your buyers' countries is yours, unlike marketplace
-platforms that collect it for you. Price and register accordingly.
+platforms that collect it for you. Shelfstack applies the single tax rate
+you configure in Settings → Tax; it does not determine rates by buyer
+location, collect tax IDs, or file returns. Price, register and remit
+accordingly, and get professional advice for your situation.
 
 ## Licence
 

@@ -11,6 +11,7 @@ import {
   sha256Hex,
   timingSafeEqual,
 } from "./core";
+import { getComplianceSettings } from "./compliance";
 import {
   DEFAULT_TEMPLATE_BODY,
   DEFAULT_TEMPLATE_SUBJECT,
@@ -46,6 +47,14 @@ export interface OrderRow {
   gateway: string;
   gateway_order_id: string | null;
   checkout_session_id: string | null;
+  tax_minor: number;
+  tax_rate_percent: number;
+  tax_label: string;
+  prices_include_tax: number;
+  terms_accepted_at: string | null;
+  terms_policy_version: number | null;
+  terms_policy_hash: string;
+  consent_given: number | null;
   ref: string;
   utm_source: string;
   utm_medium: string;
@@ -131,18 +140,50 @@ export async function createGrantsAndEmail(
     "email_template_subject",
     "email_template_body",
   ]);
+  const biz = await getComplianceSettings(env);
+  const fmt = (minor: number) =>
+    `${order.currency} ${(minor / 100).toFixed(2)}`;
   const vars: Record<string, string> = {
     store_name: s.store_name || "My Store",
     customer_name: order.email.split("@")[0],
     customer_email: order.email,
     order_number: order.order_number,
     download_links: links.map((l) => `${l.filename}: ${l.url}`).join("\n"),
+    business_name: biz.businessName,
+    business_tax_id: biz.businessTaxId,
+    business_address: biz.businessAddress,
+    tax_label: order.tax_label || biz.taxLabel,
+    tax_amount: fmt(order.tax_minor ?? 0),
+    order_total: fmt(order.total_minor),
   };
+  let textBody = renderTemplate(
+    s.email_template_body || DEFAULT_TEMPLATE_BODY,
+    vars,
+  );
+  // Invoice/business details footer, unless the seller's template already
+  // includes them via variables.
+  if (
+    (biz.businessName || biz.businessTaxId || biz.businessAddress) &&
+    !(s.email_template_body || "").includes("{{business_")
+  ) {
+    const lines = [
+      "",
+      "---",
+      biz.businessName ? `Seller: ${biz.businessName}` : "",
+      biz.businessAddress ? biz.businessAddress : "",
+      biz.businessTaxId ? `Tax ID: ${biz.businessTaxId}` : "",
+      `Order ${order.order_number} total: ${fmt(order.total_minor)}` +
+        (order.tax_minor
+          ? ` (${order.prices_include_tax ? "includes" : "plus"} ${order.tax_label || biz.taxLabel} ${fmt(order.tax_minor)} at ${order.tax_rate_percent}%)`
+          : ""),
+    ].filter(Boolean);
+    textBody += `\n${lines.join("\n")}`;
+  }
   await enqueueEmail(env, {
     idempotencyKey: `delivery:${order.id}:${idempotencySuffix}`,
     to: order.email,
     subject: renderTemplate(s.email_template_subject || DEFAULT_TEMPLATE_SUBJECT, vars),
-    textBody: renderTemplate(s.email_template_body || DEFAULT_TEMPLATE_BODY, vars),
+    textBody,
     kind: "transactional",
     orderId: order.id,
   });
@@ -150,6 +191,12 @@ export async function createGrantsAndEmail(
 }
 
 async function sendMetaCapiPurchase(env: Env, order: OrderRow): Promise<void> {
+  // Consent: when the banner is enabled, server-side Purchase measurement
+  // only fires if the buyer accepted at checkout (consent_given = 1).
+  // Declined or unknown consent means no CAPI event. When the seller has
+  // disabled the banner, CAPI fires as before.
+  const compliance = await getComplianceSettings(env);
+  if (compliance.consentBannerEnabled && order.consent_given !== 1) return;
   const s = await getSettings(env, ["meta_pixel_id", "meta_capi_token"]);
   if (!s.meta_pixel_id || !s.meta_capi_token) return;
   try {
@@ -259,7 +306,9 @@ export async function completeOrder(
 
   const paidOrder = (await getOrder(env, order.id)) ?? order;
   await createGrantsAndEmail(env, paidOrder, origin, "initial");
-  await recordEvent(env, {
+  const compliance = await getComplianceSettings(env);
+  if (!compliance.consentBannerEnabled || paidOrder.consent_given === 1) {
+    await recordEvent(env, {
     event_type: "purchase",
     order_id: order.id,
     value_minor: order.total_minor,
@@ -271,7 +320,8 @@ export async function completeOrder(
       utm_campaign: order.utm_campaign,
     },
     meta: { gateway, order_number: order.order_number },
-  });
+    });
+  }
   await sendMetaCapiPurchase(env, paidOrder);
   return { alreadyPaid: false, order: paidOrder };
 }

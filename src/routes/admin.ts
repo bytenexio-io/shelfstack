@@ -28,6 +28,13 @@ import {
   testEmailConnection,
 } from "../lib/email";
 import {
+  COMPLIANCE_SETTING_KEYS,
+  getComplianceSettings,
+  listPolicies,
+  purgeOldEvents,
+  unsubscribeUrl,
+} from "../lib/compliance";
+import {
   PAYMENT_SETTING_KEYS,
   createGrantsAndEmail,
   getOrder,
@@ -174,7 +181,7 @@ admin.get("/admin", async (c) => {
           <div class="card"><div class="muted">Checkout → purchase</div><div class="stat">${conversion}%</div></div>
         </div>
         <div class="card" style="margin-top:22px"><h2 style="margin-top:0">Recent orders</h2>
-        ${recent.results.length ? `<table><tr><th>Order</th><th>Email</th><th>Status</th><th>Total</th><th>Gateway</th><th>Ref</th><th>Date</th></tr>
+        ${recent.results.length ? `<table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Total</th><th scope="col">Gateway</th><th scope="col">Ref</th><th scope="col">Date</th></tr>
           ${recent.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a></td><td>${esc(String(o.email))}</td><td>${statusBadge(String(o.status))}</td><td>${fmtMoney(Number(o.total_minor), String(o.currency))}</td><td>${esc(String(o.gateway))}</td><td>${esc(String(o.ref || "—"))}</td><td>${esc(String(o.created_at))}</td></tr>`).join("")}
           </table>` : "<p class='muted'>No orders yet. Share a product link with ?ref=your-source to start tracking.</p>"}
         </div>`,
@@ -198,6 +205,7 @@ interface ProductRow {
   faq_json: string;
   guarantee_text: string;
   image_key: string | null;
+  image_alt: string;
   price_minor: number;
   compare_at_minor: number | null;
   currency: string;
@@ -216,7 +224,7 @@ admin.get("/admin/products", async (c) => {
       title: "Products",
       active: "products",
       body: `<p><a class="btn" href="/admin/products/new">+ New product</a></p>
-      <div class="card"><table><tr><th>Title</th><th>Slug</th><th>Price</th><th>Status</th><th></th></tr>
+      <div class="card"><table><tr><th scope="col">Title</th><th scope="col">Slug</th><th scope="col">Price</th><th scope="col">Status</th><th scope="col"></th></tr>
       ${products.results.map((p) => `<tr><td><strong>${esc(p.title)}</strong></td><td>/p/${esc(p.slug)}</td><td>${fmtMoney(p.price_minor, p.currency)}</td><td>${statusBadge(p.status)}</td><td><a href="/admin/products/${p.id}">Edit</a> · <a href="/p/${esc(p.slug)}" target="_blank">View</a></td></tr>`).join("") || '<tr><td colspan="5" class="muted">No products yet.</td></tr>'}
       </table></div>`,
     }),
@@ -259,40 +267,42 @@ async function productForm(
   const isNew = !p?.id;
   return `<form method="post" action="${isNew ? "/admin/products" : `/admin/products/${p!.id}`}" enctype="multipart/form-data">
     <div class="card">
-      <label>Title</label><input name="title" required value="${esc(p?.title ?? "")}">
-      <label>Slug (URL)</label><input name="slug" value="${esc(p?.slug ?? "")}" placeholder="auto from title">
-      <label>Description</label><textarea name="description" rows="5">${esc(p?.description ?? "")}</textarea>
-      <label>Benefits (one per line)</label><textarea name="benefits" rows="4">${esc(p?.benefits ?? "")}</textarea>
-      <label>FAQ (one per line: Question | Answer)</label><textarea name="faq" rows="4">${esc(faqToLines(p?.faq_json ?? "[]"))}</textarea>
-      <label>Guarantee text</label><textarea name="guarantee_text" rows="2">${esc(p?.guarantee_text ?? "")}</textarea>
+      <label for="title">Title</label><input id="title" name="title" required value="${esc(p?.title ?? "")}">
+      <label for="slug">Slug (URL)</label><input id="slug" name="slug" value="${esc(p?.slug ?? "")}" placeholder="auto from title">
+      <label for="description">Description</label><textarea id="description" name="description" rows="5">${esc(p?.description ?? "")}</textarea>
+      <label for="benefits">Benefits (one per line)</label><textarea id="benefits" name="benefits" rows="4">${esc(p?.benefits ?? "")}</textarea>
+      <label for="faq">FAQ (one per line: Question | Answer)</label><textarea id="faq" name="faq" rows="4">${esc(faqToLines(p?.faq_json ?? "[]"))}</textarea>
+      <label for="guarantee_text">Guarantee text</label><textarea id="guarantee_text" name="guarantee_text" rows="2">${esc(p?.guarantee_text ?? "")}</textarea>
       <div class="grid cols2">
-        <div><label>Price</label><input name="price" required value="${p ? (p.price_minor! / 100).toFixed(2) : ""}" placeholder="14.99"></div>
-        <div><label>Compare-at price (optional)</label><input name="compare_at" value="${p?.compare_at_minor ? (p.compare_at_minor / 100).toFixed(2) : ""}" placeholder="19.99"></div>
-        <div><label>Currency</label><select name="currency">
+        <div><label for="price">Price</label><input id="price" name="price" required value="${p ? (p.price_minor! / 100).toFixed(2) : ""}" placeholder="14.99"></div>
+        <div><label for="compare_at">Compare-at price (optional)</label><input id="compare_at" name="compare_at" value="${p?.compare_at_minor ? (p.compare_at_minor / 100).toFixed(2) : ""}" placeholder="19.99"></div>
+        <div><label for="currency">Currency</label><select id="currency" name="currency">
           ${["USD", "INR", "EUR", "GBP"].map((cur) => `<option value="${cur}" ${p?.currency === cur ? "selected" : ""}>${cur}</option>`).join("")}
         </select></div>
-        <div><label>Status</label><select name="status">
+        <div><label for="status">Status</label><select id="status" name="status">
           ${["draft", "active", "archived"].map((s) => `<option value="${s}" ${p?.status === s ? "selected" : ""}>${s}</option>`).join("")}
         </select></div>
       </div>
-      <label>Product image (upload)</label><input type="file" name="image" accept="image/*">
+      <label for="image">Product image (upload)</label><input id="image" type="file" name="image" accept="image/*">
       ${p?.image_key ? `<p class="muted">Current image: ${esc(p.image_key)}</p>` : ""}
+      <label for="image_alt">Image alt text (for screen readers; blank uses the title)</label>
+      <input id="image_alt" name="image_alt" value="${esc(p?.image_alt ?? "")}" placeholder="Cover of the cookbook showing a bowl of lentil soup">
     </div>
     <div class="card" style="margin-top:18px">
       <h2 style="margin-top:0">Order bump</h2>
       <p class="muted">Offered as a checkbox at checkout, charged in the same payment.</p>
-      <label>Bump product</label><select name="bump_product_id">
+      <label for="bump_product_id">Bump product</label><select id="bump_product_id" name="bump_product_id">
         <option value="">No bump</option>
         ${others.results.map((o) => `<option value="${o.id}" ${p?.bump_product_id === o.id ? "selected" : ""}>${esc(o.title)}</option>`).join("")}
       </select>
-      <label>Bump price (blank = bump product's own price)</label>
-      <input name="bump_price" value="${p?.bump_price_minor ? (p.bump_price_minor / 100).toFixed(2) : ""}" placeholder="7.99">
-      <label>Bump headline</label><input name="bump_headline" value="${esc(p?.bump_headline ?? "")}" placeholder="Yes, add the companion guide">
+      <label for="bump_price">Bump price (blank = bump product's own price)</label>
+      <input id="bump_price" name="bump_price" value="${p?.bump_price_minor ? (p.bump_price_minor / 100).toFixed(2) : ""}" placeholder="7.99">
+      <label for="bump_headline">Bump headline</label><input id="bump_headline" name="bump_headline" value="${esc(p?.bump_headline ?? "")}" placeholder="Yes, add the companion guide">
     </div>
     <div class="card" style="margin-top:18px">
       <h2 style="margin-top:0">Deliverable files</h2>
-      ${files.length ? `<table><tr><th>File</th><th>Size</th></tr>${files.map((f) => `<tr><td>${esc(f.filename)}</td><td>${(f.size_bytes / 1024).toFixed(1)} KB</td></tr>`).join("")}</table>` : "<p class='muted'>No files yet. Buyers receive these as signed download links.</p>"}
-      <label>Add file (PDF, zip, audio…)</label><input type="file" name="deliverable">
+      ${files.length ? `<table><tr><th scope="col">File</th><th scope="col">Size</th></tr>${files.map((f) => `<tr><td>${esc(f.filename)}</td><td>${(f.size_bytes / 1024).toFixed(1)} KB</td></tr>`).join("")}</table>` : "<p class='muted'>No files yet. Buyers receive these as signed download links.</p>"}
+      <label for="deliverable">Add file (PDF, zip, audio…)</label><input id="deliverable" type="file" name="deliverable">
     </div>
     <p style="margin-top:22px"><button class="btn" type="submit">${isNew ? "Create product" : "Save product"}</button>
     <a class="btn secondary" href="/admin/products">Back</a></p>
@@ -380,6 +390,7 @@ function productFieldsFromForm(form: FormData) {
     bump_product_id: String(form.get("bump_product_id") ?? "") || null,
     bump_price_minor: bumpPriceRaw ? parseMoneyToMinor(bumpPriceRaw) : null,
     bump_headline: String(form.get("bump_headline") ?? ""),
+    image_alt: String(form.get("image_alt") ?? "").trim().slice(0, 300),
   };
 }
 
@@ -393,12 +404,12 @@ admin.post("/admin/products", async (c) => {
   try {
     await c.env.DB.prepare(
       `INSERT INTO products (id, slug, title, description, benefits, faq_json, guarantee_text,
-         price_minor, compare_at_minor, currency, status, bump_product_id, bump_price_minor, bump_headline)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         price_minor, compare_at_minor, currency, status, bump_product_id, bump_price_minor, bump_headline, image_alt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(id, f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
-        f.bump_price_minor, f.bump_headline)
+        f.bump_price_minor, f.bump_headline, f.image_alt)
       .run();
   } catch {
     return c.html(adminPage({ title: "New product", active: "products", body: "<p>That slug is already used by another product. Change the slug and try again.</p>" }), 400);
@@ -418,12 +429,12 @@ admin.post("/admin/products/:id", async (c) => {
     await c.env.DB.prepare(
       `UPDATE products SET slug = ?, title = ?, description = ?, benefits = ?, faq_json = ?,
          guarantee_text = ?, price_minor = ?, compare_at_minor = ?, currency = ?, status = ?,
-         bump_product_id = ?, bump_price_minor = ?, bump_headline = ?, updated_at = datetime('now')
+         bump_product_id = ?, bump_price_minor = ?, bump_headline = ?, image_alt = ?, updated_at = datetime('now')
        WHERE id = ?`,
     )
       .bind(f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
-        f.bump_price_minor, f.bump_headline, id)
+        f.bump_price_minor, f.bump_headline, f.image_alt, id)
       .run();
   } catch {
     return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>That slug is already used by another product.</p>" }), 400);
@@ -442,7 +453,7 @@ admin.get("/admin/orders", async (c) => {
     adminPage({
       title: "Orders",
       active: "orders",
-      body: `<div class="card"><table><tr><th>Order</th><th>Email</th><th>Status</th><th>Total</th><th>Gateway</th><th>Ref / UTM</th><th>Date</th></tr>
+      body: `<div class="card"><table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Total</th><th scope="col">Gateway</th><th scope="col">Ref / UTM</th><th scope="col">Date</th></tr>
       ${orders.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a></td><td>${esc(String(o.email))}</td><td>${statusBadge(String(o.status))}</td><td>${fmtMoney(Number(o.total_minor), String(o.currency))}</td><td>${esc(String(o.gateway))}</td><td>${esc(String(o.ref || o.utm_source || "—"))}</td><td>${esc(String(o.created_at))}</td></tr>`).join("") || '<tr><td colspan="7" class="muted">No orders yet.</td></tr>'}
       </table></div>`,
     }),
@@ -470,8 +481,9 @@ admin.get("/admin/orders/:id", async (c) => {
         <p><strong>Email:</strong> ${esc(order.email)} · <strong>Status:</strong> ${statusBadge(order.status)} ·
         <strong>Total:</strong> ${fmtMoney(order.total_minor, order.currency)}
         ${order.discount_minor ? `(discount ${fmtMoney(order.discount_minor, order.currency)}${order.coupon_code ? `, coupon ${esc(order.coupon_code)}` : ""})` : ""}</p>
+        <p class="muted">${order.tax_minor ? `${esc(order.tax_label || "Tax")} (${order.tax_rate_percent}%${order.prices_include_tax ? ", included in prices" : ", added at checkout"}): ${fmtMoney(order.tax_minor, order.currency)} · ` : ""}Terms: ${order.terms_accepted_at ? `accepted ${esc(order.terms_accepted_at)} UTC (policy v${order.terms_policy_version ?? "?"}, hash ${esc((order.terms_policy_hash || "").slice(0, 12))}…)` : "not recorded (legacy order)"} · Analytics consent: ${order.consent_given === 1 ? "accepted" : order.consent_given === 0 ? "declined" : "unknown"}</p>
         <p class="muted">Gateway: ${esc(order.gateway)} · Ref: ${esc(order.ref || "—")} · UTM: ${esc([order.utm_source, order.utm_medium, order.utm_campaign].filter(Boolean).join(" / ") || "—")} · ${esc(order.created_at)}</p>
-        <table><tr><th>Item</th><th>Price</th><th></th></tr>
+        <table><tr><th scope="col">Item</th><th scope="col">Price</th><th scope="col"></th></tr>
         ${items.results.map((i) => `<tr><td>${esc(i.title_snapshot)}</td><td>${fmtMoney(i.price_minor, order.currency)}</td><td>${i.is_bump ? '<span class="badge warn">bump</span>' : ""}</td></tr>`).join("")}
         </table>
         <div style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap">
@@ -482,7 +494,7 @@ admin.get("/admin/orders/:id", async (c) => {
         <p class="muted">Marking refunded here stops downloads and fixes analytics. The money refund itself is done in your PayPal/Razorpay dashboard (gateway refund API is Phase 2).</p>
       </div>
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Emails</h2>
-      ${emails.results.length ? `<table><tr><th>Status</th><th>Provider</th><th>Attempts</th><th>Error</th><th>Date</th></tr>
+      ${emails.results.length ? `<table><tr><th scope="col">Status</th><th scope="col">Provider</th><th scope="col">Attempts</th><th scope="col">Error</th><th scope="col">Date</th></tr>
         ${emails.results.map((e) => `<tr><td>${statusBadge(e.status)}</td><td>${esc(e.provider || "—")}</td><td>${e.attempts}</td><td>${esc(e.last_error || "—")}</td><td>${esc(e.created_at)}</td></tr>`).join("")}</table>` : "<p class='muted'>No emails for this order.</p>"}
       </div>`,
     }),
@@ -513,16 +525,94 @@ admin.post("/admin/orders/:id/refund", async (c) => {
 admin.get("/admin/customers", async (c) => {
   const customers = await c.env.DB.prepare(
     "SELECT * FROM customers ORDER BY total_spent_minor DESC LIMIT 200",
-  ).all<{ email: string; orders_count: number; total_spent_minor: number; created_at: string }>();
+  ).all<{ id: string; email: string; name: string; orders_count: number; total_spent_minor: number; created_at: string }>();
+  const anonymised = c.req.query("anonymised");
   return c.html(
     adminPage({
       title: "Customers",
       active: "customers",
-      body: `<div class="card"><table><tr><th>Email</th><th>Orders</th><th>Total spent (minor units, mixed currencies)</th><th>Since</th></tr>
-      ${customers.results.map((cu) => `<tr><td>${esc(cu.email)}</td><td>${cu.orders_count}</td><td>${cu.total_spent_minor}</td><td>${esc(cu.created_at)}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">No customers yet.</td></tr>'}
+      body: `${anonymised ? '<p class="badge">Customer anonymised. Orders retained without personal data.</p>' : ""}
+      <p class="muted">Privacy tools: export everything held about a customer as JSON, or anonymise them (email/name scrubbed everywhere; order totals retained for accounting). Use these for GDPR/CCPA access and deletion requests.</p>
+      <div class="card"><table><tr><th scope="col">Email</th><th scope="col">Orders</th><th scope="col">Total spent (minor units, mixed currencies)</th><th scope="col">Since</th><th scope="col">Privacy</th></tr>
+      ${customers.results.map((cu) => `<tr><td>${esc(cu.email)}</td><td>${cu.orders_count}</td><td>${cu.total_spent_minor}</td><td>${esc(cu.created_at)}</td>
+        <td><a href="/admin/customers/${cu.id}/export" aria-label="Export data for ${esc(cu.email)}">Export JSON</a>
+        <form method="post" action="/admin/customers/${cu.id}/anonymise" style="display:inline;margin-left:10px" onsubmit="return confirm('Anonymise ${esc(cu.email)}? Email and name are scrubbed from the customer, orders, checkout sessions and emails. Order totals stay for accounting. This cannot be undone.')">
+          <button class="btn danger small" type="submit" aria-label="Anonymise ${esc(cu.email)}">Anonymise</button></form></td></tr>`).join("") || '<tr><td colspan="5" class="muted">No customers yet.</td></tr>'}
       </table></div>`,
     }),
   );
+});
+
+async function customerExport(env: AppEnv["Bindings"], customerId: string, origin: string) {
+  const customer = await env.DB.prepare("SELECT * FROM customers WHERE id = ?")
+    .bind(customerId)
+    .first<Record<string, unknown>>();
+  if (!customer) return null;
+  const email = String(customer.email);
+  const orders = await env.DB.prepare(
+    "SELECT * FROM orders WHERE customer_id = ? OR email = ? ORDER BY created_at",
+  ).bind(customerId, email).all<Record<string, unknown>>();
+  const orderIds = orders.results.map((o) => String(o.id));
+  const items = orderIds.length
+    ? await env.DB.prepare(
+        `SELECT * FROM order_items WHERE order_id IN (${orderIds.map(() => "?").join(",")})`,
+      ).bind(...orderIds).all<Record<string, unknown>>()
+    : { results: [] };
+  const events = orderIds.length
+    ? await env.DB.prepare(
+        `SELECT * FROM events WHERE order_id IN (${orderIds.map(() => "?").join(",")}) ORDER BY created_at`,
+      ).bind(...orderIds).all<Record<string, unknown>>()
+    : { results: [] };
+  const checkoutSessions = await env.DB.prepare(
+    "SELECT * FROM checkout_sessions WHERE email = ? ORDER BY created_at",
+  ).bind(email).all<Record<string, unknown>>();
+  const emails = await env.DB.prepare(
+    "SELECT id, to_email, subject, text_body, kind, status, provider, created_at, sent_at FROM email_outbox WHERE to_email = ? ORDER BY created_at",
+  ).bind(email).all<Record<string, unknown>>();
+  const suppression = await env.DB.prepare(
+    "SELECT * FROM suppressions WHERE email = ?",
+  ).bind(email).first<Record<string, unknown>>();
+  return {
+    exported_at: new Date().toISOString(),
+    customer,
+    orders: orders.results,
+    order_items: items.results,
+    analytics_events_linked_to_orders: events.results,
+    checkout_sessions: checkoutSessions.results,
+    emails_sent: emails.results,
+    marketing_suppression: suppression ?? null,
+    unsubscribe_url: email.endsWith("@anonymised.invalid")
+      ? null
+      : await unsubscribeUrl(env, origin, email),
+    note: "Analytics events not linked to an order carry only a browser session id and campaign tags, with no email, so they cannot be attributed to this customer.",
+  };
+}
+
+admin.get("/admin/customers/:id/export", async (c) => {
+  const data = await customerExport(c.env, c.req.param("id"), new URL(c.req.url).origin);
+  if (!data) return c.json({ error: "Customer not found." }, 404);
+  c.header("Content-Disposition", `attachment; filename="customer-${c.req.param("id")}-export.json"`);
+  return c.json(data);
+});
+
+admin.post("/admin/customers/:id/anonymise", async (c) => {
+  const customer = await c.env.DB.prepare("SELECT id, email FROM customers WHERE id = ?")
+    .bind(c.req.param("id"))
+    .first<{ id: string; email: string }>();
+  if (!customer) return c.redirect("/admin/customers");
+  const scrubbed = `deleted-${customer.id}@anonymised.invalid`;
+  await c.env.DB.batch([
+    c.env.DB.prepare("UPDATE customers SET email = ?, name = '', updated_at = datetime('now') WHERE id = ?").bind(scrubbed, customer.id),
+    c.env.DB.prepare("UPDATE orders SET email = ?, updated_at = datetime('now') WHERE customer_id = ? OR email = ?").bind(scrubbed, customer.id, customer.email),
+    c.env.DB.prepare("UPDATE checkout_sessions SET email = ?, updated_at = datetime('now') WHERE email = ?").bind(scrubbed, customer.email),
+    c.env.DB.prepare("UPDATE email_outbox SET to_email = ?, subject = '[removed]', html_body = '[removed]', text_body = '[removed]' WHERE to_email = ?").bind(scrubbed, customer.email),
+    c.env.DB.prepare("UPDATE email_events SET email = ?, detail_json = '{}' WHERE email = ?").bind(scrubbed, customer.email),
+    c.env.DB.prepare("DELETE FROM suppressions WHERE email = ?").bind(customer.email),
+    c.env.DB.prepare("INSERT INTO audit_log (id, actor, action, detail) VALUES (?, ?, 'customer_anonymised', ?)").bind(
+      crypto.randomUUID(), c.get("admin")?.email ?? "admin", customer.id,
+    ),
+  ]);
+  return c.redirect("/admin/customers?anonymised=1");
 });
 
 admin.get("/admin/coupons", async (c) => {
@@ -536,16 +626,16 @@ admin.get("/admin/coupons", async (c) => {
       body: `<div class="card"><h2 style="margin-top:0">New coupon</h2>
         <form method="post" action="/admin/coupons">
           <div class="grid cols2">
-            <div><label>Code</label><input name="code" required placeholder="SAVE10"></div>
-            <div><label>Type</label><select name="kind"><option value="percent">Percent off</option><option value="fixed">Fixed amount off</option></select></div>
-            <div><label>Value (percent, or amount like 5.00)</label><input name="value" required placeholder="10"></div>
-            <div><label>Currency (fixed only)</label><select name="currency"><option>USD</option><option>INR</option><option>EUR</option><option>GBP</option></select></div>
-            <div><label>Max redemptions (blank = unlimited)</label><input name="max_redemptions" type="number" min="1"></div>
-            <div><label>Expires (YYYY-MM-DD, optional)</label><input name="expires_at" placeholder="2027-01-31"></div>
+            <div><label for="code">Code</label><input id="code" name="code" required placeholder="SAVE10"></div>
+            <div><label for="kind">Type</label><select id="kind" name="kind"><option value="percent">Percent off</option><option value="fixed">Fixed amount off</option></select></div>
+            <div><label for="value">Value (percent, or amount like 5.00)</label><input id="value" name="value" required placeholder="10"></div>
+            <div><label for="currency">Currency (fixed only)</label><select id="currency" name="currency"><option>USD</option><option>INR</option><option>EUR</option><option>GBP</option></select></div>
+            <div><label for="max_redemptions">Max redemptions (blank = unlimited)</label><input id="max_redemptions" name="max_redemptions" type="number" min="1"></div>
+            <div><label for="expires_at">Expires (YYYY-MM-DD, optional)</label><input id="expires_at" name="expires_at" placeholder="2027-01-31"></div>
           </div>
           <p style="margin-top:18px"><button class="btn" type="submit">Create coupon</button></p>
         </form></div>
-      <div class="card" style="margin-top:18px"><table><tr><th>Code</th><th>Discount</th><th>Redeemed</th><th>Active</th><th></th></tr>
+      <div class="card" style="margin-top:18px"><table><tr><th scope="col">Code</th><th scope="col">Discount</th><th scope="col">Redeemed</th><th scope="col">Active</th><th scope="col"></th></tr>
       ${coupons.results.map((cp) => `<tr><td><strong>${esc(String(cp.code))}</strong></td><td>${cp.kind === "percent" ? `${cp.value}%` : fmtMoney(Number(cp.value), String(cp.currency))}</td><td>${cp.redemptions}${cp.max_redemptions ? ` / ${cp.max_redemptions}` : ""}</td><td>${cp.active ? "yes" : "no"}</td>
         <td><form method="post" action="/admin/coupons/${cp.id}/toggle" style="margin:0"><button class="btn secondary small" type="submit">${cp.active ? "Deactivate" : "Activate"}</button></form></td></tr>`).join("") || '<tr><td colspan="5" class="muted">No coupons yet.</td></tr>'}
       </table></div>`,
@@ -613,30 +703,89 @@ admin.get("/admin/analytics", async (c) => {
        (SELECT COUNT(*) FROM order_items i JOIN orders o ON o.id = i.order_id WHERE i.is_bump = 1 AND o.status = 'paid') AS sold`,
   ).first<{ shown: number; taken: number; sold: number }>();
 
+  const compliance = await getComplianceSettings(c.env);
+  const purged = c.req.query("purged");
   return c.html(
     adminPage({
       title: "Analytics",
       active: "analytics",
-      body: `<div class="grid cols2">
+      body: `${purged !== null && purged !== undefined ? `<p class="badge">Purged ${esc(purged)} analytics event(s).</p>` : ""}
+      <div class="card" style="margin-bottom:18px"><h2 style="margin-top:0">Data retention</h2>
+        <p class="muted">Analytics events older than <strong>${compliance.analyticsRetentionDays} days</strong> are purged automatically by cron (change it in Settings → Privacy; 0 keeps events forever). You can also purge manually now:</p>
+        <form method="post" action="/admin/analytics/purge" onsubmit="return confirm('Delete analytics events older than the chosen age? Orders and revenue are not affected.')">
+          <label for="older_than_days">Delete events older than (days; 0 = all events up to now)</label>
+          <div style="display:flex;gap:10px;max-width:420px"><input id="older_than_days" name="older_than_days" type="number" min="0" step="any" value="${compliance.analyticsRetentionDays}">
+          <button class="btn secondary" type="submit">Purge now</button></div>
+        </form>
+      </div>
+      <div class="grid cols2">
         <div class="card"><h2 style="margin-top:0">Funnel events</h2>
-          <table><tr><th>Event</th><th>Count</th></tr>
+          <table><tr><th scope="col">Event</th><th scope="col">Count</th></tr>
           ${funnel.results.map((f) => `<tr><td>${esc(f.event_type)}</td><td>${f.n}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">No events yet.</td></tr>'}
           </table>
           <p class="muted">Order bump: shown ${bumpStats?.shown ?? 0} · checkbox ticked ${bumpStats?.taken ?? 0} · actually sold ${bumpStats?.sold ?? 0}</p>
         </div>
         <div class="card"><h2 style="margin-top:0">Revenue by ref / source</h2>
           <p class="muted">Add <code>?ref=page-or-video-name</code> to any product link to attribute sales.</p>
-          <table><tr><th>Source</th><th>Orders</th><th>Revenue</th></tr>
+          <table><tr><th scope="col">Source</th><th scope="col">Orders</th><th scope="col">Revenue</th></tr>
           ${byRef.results.map((r) => `<tr><td>${esc(r.source)}</td><td>${r.orders}</td><td>${fmtMoney(r.revenue, r.currency)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">No paid orders yet.</td></tr>'}
           </table>
         </div>
       </div>
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Top products</h2>
-        <table><tr><th>Product</th><th>Sales</th><th>Revenue</th></tr>
+        <table><tr><th scope="col">Product</th><th scope="col">Sales</th><th scope="col">Revenue</th></tr>
         ${topProducts.results.map((t) => `<tr><td>${esc(t.title)}</td><td>${t.sales}</td><td>${fmtMoney(t.revenue, t.currency)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">No sales yet.</td></tr>'}
         </table></div>`,
     }),
   );
+});
+
+admin.post("/admin/analytics/purge", async (c) => {
+  const form = await c.req.formData().catch(() => null);
+  const days = Number(form?.get("older_than_days") ?? NaN);
+  const compliance = await getComplianceSettings(c.env);
+  const useDays = Number.isFinite(days) && days >= 0 ? days : compliance.analyticsRetentionDays;
+  const purged = await purgeOldEvents(c.env, useDays);
+  return c.redirect(`/admin/analytics?purged=${purged}`);
+});
+
+// ---------- policies ----------
+
+admin.get("/admin/policies", async (c) => {
+  const policies = await listPolicies(c.env);
+  const saved = c.req.query("saved");
+  return c.html(
+    adminPage({
+      title: "Policies",
+      active: "policies",
+      body: `${saved ? `<p class="badge">Saved ${esc(saved)}. Its version was bumped.</p>` : ""}
+      <p class="muted">These pages are linked in the storefront footer and at checkout. The starter text is a <strong>template, not legal advice</strong> — review and adapt each policy for your business and jurisdiction, then remove the template notice. Saving bumps the version; the Terms version and content hash each buyer accepts are recorded on their order.</p>
+      ${policies.map((pol) => `<div class="card" style="margin-top:18px">
+        <h2 style="margin-top:0">${esc(pol.title)} <span class="badge grey">v${pol.version}</span></h2>
+        <p class="muted">Public page: <a href="/policies/${esc(pol.slug)}" target="_blank" rel="noopener">/policies/${esc(pol.slug)}</a> · Last updated ${esc(pol.updated_at)} UTC. Blank line = new paragraph; a line starting with ## is a heading; lines starting with - form a list.</p>
+        <form method="post" action="/admin/policies/${esc(pol.slug)}">
+          <label for="title-${esc(pol.slug)}">Title</label>
+          <input id="title-${esc(pol.slug)}" name="title" required value="${esc(pol.title)}">
+          <label for="body-${esc(pol.slug)}">${esc(pol.title)} text</label>
+          <textarea id="body-${esc(pol.slug)}" name="body" rows="14" required>${esc(pol.body)}</textarea>
+          <p style="margin-top:16px"><button class="btn" type="submit">Save ${esc(pol.title)}</button></p>
+        </form>
+      </div>`).join("")}`,
+    }),
+  );
+});
+
+admin.post("/admin/policies/:slug", async (c) => {
+  const slug = c.req.param("slug");
+  const form = await c.req.formData();
+  const title = String(form.get("title") ?? "").trim().slice(0, 120);
+  const body = String(form.get("body") ?? "").trim();
+  if (!title || !body) return c.redirect("/admin/policies");
+  await listPolicies(c.env); // ensure seeded before update
+  await c.env.DB.prepare(
+    "UPDATE policies SET title = ?, body = ?, version = version + 1, updated_at = datetime('now') WHERE slug = ?",
+  ).bind(title, body, slug).run();
+  return c.redirect(`/admin/policies?saved=${encodeURIComponent(slug)}`);
 });
 
 // ---------- settings ----------
@@ -646,23 +795,35 @@ const SETTINGS_FORM_KEYS = [
   "currency",
   ...EMAIL_SETTING_KEYS,
   ...PAYMENT_SETTING_KEYS,
+  ...COMPLIANCE_SETTING_KEYS,
 ];
+
+const CHECKBOX_SETTING_KEYS = new Set([
+  "test_mode",
+  "paypal_enabled",
+  "razorpay_enabled",
+  "consent_banner_enabled",
+  "tax_prices_include_tax",
+]);
 
 admin.get("/admin/settings", async (c) => {
   const s = await getSettings(c.env, SETTINGS_FORM_KEYS);
   const secretField = (key: string, label: string) => `
-    <label>${label}</label>
-    <input name="${key}" type="password" autocomplete="off"
+    <label for="${key}">${label}</label>
+    <input id="${key}" name="${key}" type="password" autocomplete="off"
       placeholder="${s[key] ? `Saved: ${esc(maskSecret(s[key]))} — leave blank to keep` : "Not set"}">`;
-  const textField = (key: string, label: string, placeholder = "") => `
-    <label>${label}</label><input name="${key}" value="${esc(s[key] ?? "")}" placeholder="${esc(placeholder)}">`;
+  const textField = (key: string, label: string, placeholder = "", fallback = "") => `
+    <label for="${key}">${label}</label><input id="${key}" name="${key}" value="${esc(s[key] || fallback)}" placeholder="${esc(placeholder)}">`;
   const selectField = (key: string, label: string, options: Array<[string, string]>) => `
-    <label>${label}</label><select name="${key}">
+    <label for="${key}">${label}</label><select id="${key}" name="${key}">
       ${options.map(([v, l]) => `<option value="${v}" ${s[key] === v ? "selected" : ""}>${l}</option>`).join("")}
     </select>`;
-  const checkField = (key: string, label: string) => `
-    <div style="margin:14px 0"><label style="display:inline;font-weight:500;margin:0">
-      <input type="checkbox" name="${key}" value="1" ${s[key] === "1" ? "checked" : ""} style="width:auto"> ${label}</label></div>`;
+  // Hidden marker lets the POST handler tell "checkbox present but
+  // unchecked" apart from "field not in this form submission".
+  const checkField = (key: string, label: string, defaultOn = false) => `
+    <div style="margin:14px 0"><input type="hidden" name="_checkbox_${key}" value="1">
+    <input type="checkbox" id="${key}" name="${key}" value="1" ${(defaultOn ? s[key] !== "0" : s[key] === "1") ? "checked" : ""} style="width:auto">
+    <label for="${key}" style="display:inline;font-weight:500;margin:0">${label}</label></div>`;
 
   return c.html(
     adminPage({
@@ -705,10 +866,10 @@ admin.get("/admin/settings", async (c) => {
           <button class="btn secondary" type="button" id="dnsCheck">Check SPF / DKIM / DMARC</button>
         </div>
         <div id="emailTestResult" style="margin-top:14px"></div>
-        <label>Delivery email subject</label>
-        <input name="email_template_subject" value="${esc(s.email_template_subject || DEFAULT_TEMPLATE_SUBJECT)}">
-        <label>Delivery email body — variables: {{store_name}} {{customer_name}} {{order_number}} {{download_links}}</label>
-        <textarea name="email_template_body" rows="9">${esc(s.email_template_body || DEFAULT_TEMPLATE_BODY)}</textarea>
+        <label for="email_template_subject">Delivery email subject</label>
+        <input id="email_template_subject" name="email_template_subject" value="${esc(s.email_template_subject || DEFAULT_TEMPLATE_SUBJECT)}">
+        <label for="email_template_body">Delivery email body — variables: {{store_name}} {{customer_name}} {{order_number}} {{download_links}} {{business_name}} {{business_tax_id}} {{business_address}} {{tax_label}} {{tax_amount}} {{order_total}}</label>
+        <textarea id="email_template_body" name="email_template_body" rows="9">${esc(s.email_template_body || DEFAULT_TEMPLATE_BODY)}</textarea>
       </div>
 
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">PayPal</h2>
@@ -732,6 +893,27 @@ admin.get("/admin/settings", async (c) => {
         ${textField("meta_pixel_id", "Pixel ID")}
         ${secretField("meta_capi_token", "Conversions API access token")}
         <p class="muted">Browser Pixel + server Conversions API purchase events, deduplicated by order ID.</p>
+      </div>
+
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Tax &amp; business details</h2>
+        <p class="muted"><strong>You own tax compliance.</strong> Self-hosting means you are the merchant of record: registering for, collecting and remitting GST/VAT/sales tax in your buyers' jurisdictions is your responsibility. Shelfstack only applies the single rate below to checkout math — it does not determine rates by location or file anything.</p>
+        ${checkField("tax_prices_include_tax", "Prices include tax (tax is carved out of the listed price; otherwise tax is added on top at checkout)")}
+        <div class="grid cols2">
+          <div><label for="tax_rate_percent">Tax rate % (0 = no tax)</label>
+          <input id="tax_rate_percent" name="tax_rate_percent" type="number" min="0" max="100" step="0.01" value="${esc(s.tax_rate_percent || "0")}"></div>
+          <div>${textField("tax_label", "Tax label", "GST / VAT / Sales tax", "Tax")}</div>
+          <div>${textField("business_name", "Business / legal name (shown on invoices)", "Your Business Ltd")}</div>
+          <div>${textField("business_tax_id", "GSTIN / VAT ID / tax ID", "22AAAAA0000A1Z5")}</div>
+        </div>
+        <label for="business_address">Business address (shown on order confirmation and delivery email)</label>
+        <textarea id="business_address" name="business_address" rows="3">${esc(s.business_address ?? "")}</textarea>
+      </div>
+
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Privacy &amp; consent</h2>
+        ${checkField("consent_banner_enabled", "<strong>Cookie consent banner</strong> — analytics events and the Meta Pixel (browser and server-side purchase) only run after the visitor accepts. Recommended on.", true)}
+        <label for="analytics_retention_days">Analytics retention (days; older events purged by cron; 0 = keep forever)</label>
+        <input id="analytics_retention_days" name="analytics_retention_days" type="number" min="0" step="1" value="${esc(s.analytics_retention_days || "365")}" style="max-width:220px">
+        <p class="muted">Policy pages (privacy, terms, refunds, delivery, cookies) are edited under <a href="/admin/policies">Admin → Policies</a>. Customer data export and anonymisation live under <a href="/admin/customers">Admin → Customers</a>.</p>
       </div>
 
       <p style="margin-top:22px"><button class="btn" type="submit">Save settings</button></p>
@@ -762,12 +944,15 @@ admin.get("/admin/settings", async (c) => {
 
 admin.post("/admin/settings", async (c) => {
   const form = await c.req.formData();
-  const checkboxKeys = new Set(["test_mode", "paypal_enabled", "razorpay_enabled"]);
   for (const key of SETTINGS_FORM_KEYS) {
-    if (checkboxKeys.has(key)) {
+    if (CHECKBOX_SETTING_KEYS.has(key)) {
+      // Only touch checkboxes that were part of this submission (marker),
+      // so partial form posts never silently flip unrelated toggles.
+      if (!form.has(`_checkbox_${key}`) && !form.has(key)) continue;
       await setSetting(c.env, key, form.get(key) === "1" ? "1" : "0");
       continue;
     }
+    if (!form.has(key)) continue; // partial save: leave other settings alone
     const value = String(form.get(key) ?? "").trim();
     if (SECRET_SETTING_KEYS.has(key) && value === "") continue; // keep existing
     await setSetting(c.env, key, value);

@@ -9,6 +9,7 @@ import {
 } from "./lib/core";
 import { simplePage } from "./lib/html";
 import { processOutboxMessage } from "./lib/email";
+import { getComplianceSettings, purgeOldEvents } from "./lib/compliance";
 import { store } from "./routes/store";
 import { admin } from "./routes/admin";
 
@@ -194,8 +195,9 @@ export default {
   },
 
   // Cron: re-queue stuck emails, mark stale checkout sessions abandoned,
-  // prune expired sessions. Abandoned-checkout recovery emails and
-  // analytics rollups land in Phase 2.
+  // prune expired sessions, purge analytics events past the retention
+  // setting (0 days = keep forever). Abandoned-checkout recovery emails
+  // and analytics rollups land in Phase 2.
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
     try {
       const stuck = await env.DB.prepare(
@@ -213,6 +215,10 @@ export default {
         ),
         env.DB.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')"),
       ]);
+      const compliance = await getComplianceSettings(env);
+      if (compliance.analyticsRetentionDays > 0) {
+        await purgeOldEvents(env, compliance.analyticsRetentionDays);
+      }
     } catch {
       // Cron failures must not crash the Worker; next run retries.
     }
