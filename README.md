@@ -32,17 +32,27 @@ gateways, your customer data.
 
 Full guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
-## What it does (roadmap)
+## What it does
 
-- Digital products with signed, expiring download delivery
-- Shopify-style section-based product page templates
-- Funnel selling: order bumps, one-click upsells where the gateway allows,
-  downsells, cross-sell
-- Your own gateways: PayPal, Razorpay, Stripe, PhonePe
-- Configurable email: ZeptoMail, manual SMTP, Google Workspace, and more
-- First-party analytics with per-source and per-video revenue attribution,
-  Meta Pixel + Conversions API
-- Coupons, bundles, abandoned-checkout recovery, affiliates
+Phase 1 MVP (built, private testing):
+
+- Digital products with signed, expiring download delivery (72h, 5 downloads)
+- Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
+- Order bump at checkout, charged in the same payment
+- Coupons (percent / fixed, expiry, redemption caps), totals recomputed server-side
+- Your own gateways: PayPal (Orders API, sandbox/live) and Razorpay (UPI/cards),
+  signature-verified webhooks, idempotent order completion
+- Configurable email: ZeptoMail API, ZeptoMail SMTP, custom SMTP,
+  Google Workspace SMTP; outbox with queue retries, suppression list,
+  SPF/DKIM/DMARC checker, editable delivery template
+- First-party analytics with per-source and per-video revenue attribution
+  (`?ref=` + UTM), Meta Pixel + Conversions API with deduplication
+- Admin: dashboard, products, orders (resend delivery, mark refunded),
+  customers, coupons, analytics, settings with encrypted secrets
+- TEST gateway for local funnel testing (off by default, clearly labelled)
+
+Roadmap: one-click upsells/downsells, Stripe + PhonePe, abandoned-checkout
+recovery, Gmail API OAuth, A/B testing, more templates, affiliates.
 
 ## Architecture
 
