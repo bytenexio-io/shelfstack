@@ -5,7 +5,7 @@
   // deployer's account. For manual deploys, create the resources and
   // fill in the real IDs (see docs/DEPLOYMENT.md).
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "shelfstack",
+  "name": "shelfstacks",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
@@ -26,20 +26,20 @@
     {
       "binding": "DB",
       "database_name": "shelfstack-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "1cb6c73b-04f4-4b0f-a31e-e159345cf0d7",
       "migrations_dir": "migrations"
     }
   ],
   "r2_buckets": [
     {
       "binding": "FILES",
-      "bucket_name": "shelfstack-files"
+      "bucket_name": "shelfstack-files","preview_bucket_name": "shelfstack-files"
     }
   ],
   "kv_namespaces": [
     {
       "binding": "CACHE",
-      "id": "00000000000000000000000000000000"
+      "id": "9e9358d01c364a90a7f05702251164d6"
     }
   ],
   "queues": {
