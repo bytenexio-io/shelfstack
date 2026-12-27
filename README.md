@@ -1,6 +1,6 @@
 # Shelfstack (working name)
 
-It's an open-source, self-hosted digital product store with funnel selling and
+Test It's an open-source, self-hosted digital product store with funnel selling and
 proper analytics — a Payhip/Gumroad alternative you own, deployed free on
 your own Cloudflare account. 0% platform fee. Your products, your payment
 gateways, your customer data.
