@@ -7,12 +7,21 @@ export interface Env {
   EMAIL_QUEUE: Queue;
   MASTER_ENCRYPTION_KEY: string;
   APP_VERSION: string;
+  // Optional one-time setup token (secret). When set, /api/setup
+  // requires it; when unset, setup is only open for 30 minutes after
+  // first boot (see index.ts + docs/DEPLOYMENT.md).
+  SETUP_TOKEN?: string;
+  // Optional bearer token for detailed /api/health?detail=1 checks
+  // by external monitors. Admin session also unlocks detail.
+  HEALTH_TOKEN?: string;
 }
 
 export interface AdminUser {
   id: string;
   email: string;
   sessionId?: string; // hashed session id of the current session
+  // When this session last proved the password (login / step-up).
+  authenticatedAt?: string | null;
 }
 
 export type AppEnv = {
@@ -24,7 +33,7 @@ export type AppEnv = {
 // deploy orphans HTML rendered by the previous build (old markup /
 // stylesheet links) instead of serving it for the cache TTL.
 // Bump with every release, alongside package.json APP_VERSION.
-export const HTML_CACHE_BUILD = "0.11.0";
+export const HTML_CACHE_BUILD = "0.12.0";
 
 export function esc(s: string): string {
   return s
@@ -122,13 +131,22 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-// PBKDF2-SHA256 via WebCrypto. Iteration count is tuned for the Workers
-// free-plan CPU budget; raise it if the instance runs on Workers Paid.
-export const PBKDF2_ITERATIONS = 100_000;
+// PBKDF2-SHA256 via WebCrypto, versioned hash format:
+//   current: "pbkdf2-sha256$v2$600000$<hex>" (OWASP-recommended count)
+//   legacy:  bare hex at 100_000 iterations (pre-v0.12.0)
+// verifyPassword accepts both; login rehashes legacy/weak hashes to
+// the current format (rehash-on-login), so raising the count never
+// locks the owner out. Note the CPU cost: one 600k derivation per
+// login/step-up only — well inside Workers Paid limits and a
+// deliberate, rare cost on the free plan.
+export const PBKDF2_ITERATIONS = 600_000;
+export const PBKDF2_LEGACY_ITERATIONS = 100_000;
+const PBKDF2_FORMAT_PREFIX = "pbkdf2-sha256$v2$";
 
-export async function hashPassword(
+async function derivePbkdf2Hex(
   password: string,
   saltHex: string,
+  iterations: number,
 ): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -142,12 +160,88 @@ export async function hashPassword(
       name: "PBKDF2",
       hash: "SHA-256",
       salt: fromHex(saltHex) as BufferSource,
-      iterations: PBKDF2_ITERATIONS,
+      iterations,
     },
     key,
     256,
   );
   return toHex(bits);
+}
+
+export async function hashPassword(
+  password: string,
+  saltHex: string,
+): Promise<string> {
+  const hex = await derivePbkdf2Hex(password, saltHex, PBKDF2_ITERATIONS);
+  return `${PBKDF2_FORMAT_PREFIX}${PBKDF2_ITERATIONS}$${hex}`;
+}
+
+export function passwordHashNeedsRehash(stored: string): boolean {
+  if (!stored.startsWith(PBKDF2_FORMAT_PREFIX)) return true;
+  const iterations = Number(stored.split("$")[2]);
+  return !Number.isFinite(iterations) || iterations < PBKDF2_ITERATIONS;
+}
+
+export async function verifyPassword(
+  password: string,
+  saltHex: string,
+  stored: string,
+): Promise<boolean> {
+  if (stored.startsWith(PBKDF2_FORMAT_PREFIX)) {
+    const parts = stored.split("$");
+    const iterations = Number(parts[2]);
+    const expectedHex = parts[3] ?? "";
+    if (!Number.isFinite(iterations) || iterations < 1 || !expectedHex) {
+      return false;
+    }
+    const actual = await derivePbkdf2Hex(password, saltHex, iterations);
+    return timingSafeEqual(actual, expectedHex);
+  }
+  // Legacy bare-hex hash at the old iteration count.
+  const actual = await derivePbkdf2Hex(
+    password,
+    saltHex,
+    PBKDF2_LEGACY_ITERATIONS,
+  );
+  return timingSafeEqual(actual, stored);
+}
+
+// ---------- KV mirrors (zero-D1 cache HIT path) ----------
+// Small non-secret flags mirrored to KV so the edge-cache HIT path
+// and the setup gate never need a D1 read. D1 remains the source of
+// truth; every writer updates the mirror, and readers fall back to
+// D1 (and re-mirror) when a key is absent (e.g. first deploy after
+// upgrading, before any settings save).
+export const KV_MIRROR_KEYS = {
+  cacheVersion: "ss:cache_version",
+  setupDone: "ss:setup_done",
+  demoActive: "ss:demo_active",
+  cspExtras: "ss:csp_extras",
+  geo: "ss:geo",
+  setupFirstBootAt: "ss:setup_first_boot_at",
+} as const;
+
+export async function kvMirrorGet(
+  env: Env,
+  key: string,
+): Promise<string | null> {
+  try {
+    return await env.CACHE.get(key);
+  } catch {
+    return null;
+  }
+}
+
+export async function kvMirrorSet(
+  env: Env,
+  key: string,
+  value: string,
+): Promise<void> {
+  try {
+    await env.CACHE.put(key, value);
+  } catch {
+    // Mirror is an optimisation; D1 fallback covers a failed write.
+  }
 }
 
 // ---------- settings with encrypted secrets ----------
@@ -317,8 +411,8 @@ export async function createSession(
     .replace("T", " ")
     .slice(0, 19);
   await env.DB.prepare(
-    `INSERT INTO sessions (id, admin_user_id, expires_at, ip_hash, user_agent, last_seen_at)
-     VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+    `INSERT INTO sessions (id, admin_user_id, expires_at, ip_hash, user_agent, last_seen_at, authenticated_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
   )
     .bind(
       tokenHash,
@@ -339,12 +433,25 @@ export async function sessionAdmin(
   if (!token) return null;
   const tokenHash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    `SELECT a.id AS id, a.email AS email, s.id AS sessionId FROM sessions s
+    `SELECT a.id AS id, a.email AS email, s.id AS sessionId,
+            s.authenticated_at AS authenticatedAt FROM sessions s
      JOIN admin_users a ON a.id = s.admin_user_id
      WHERE s.id = ? AND s.expires_at > datetime('now')`,
   )
     .bind(tokenHash)
-    .first<AdminUser>();
+    .first<AdminUser>()
+    .catch(async () =>
+      // Pre-0012 database (migrations not applied yet): no step-up
+      // timestamp, treated as stale so sensitive actions re-auth.
+      env.DB.prepare(
+        `SELECT a.id AS id, a.email AS email, s.id AS sessionId FROM sessions s
+         JOIN admin_users a ON a.id = s.admin_user_id
+         WHERE s.id = ? AND s.expires_at > datetime('now')`,
+      )
+        .bind(tokenHash)
+        .first<AdminUser>()
+        .catch(() => null),
+    );
   if (row) {
     // Throttled last-seen touch for the session list (max one write
     // per session per 5 minutes).
@@ -368,6 +475,34 @@ export async function destroySession(
   await env.DB.prepare("DELETE FROM sessions WHERE id = ?")
     .bind(await sha256Hex(token))
     .run();
+}
+
+// Step-up authentication: sensitive admin actions (gateway/email
+// secrets, backup export, API keys, password change, custom code,
+// refunds) require the password to have been proved within the last
+// 10 minutes, by login or by step-up re-entry.
+export const STEP_UP_WINDOW_MS = 10 * 60_000;
+
+export function sessionAuthFresh(
+  admin: AdminUser | undefined | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!admin?.authenticatedAt) return false;
+  const at = Date.parse(`${admin.authenticatedAt.replace(" ", "T")}Z`);
+  return Number.isFinite(at) && nowMs - at <= STEP_UP_WINDOW_MS;
+}
+
+export async function markSessionAuthenticated(
+  env: Env,
+  sessionId: string | undefined,
+): Promise<void> {
+  if (!sessionId) return;
+  await env.DB.prepare(
+    "UPDATE sessions SET authenticated_at = datetime('now') WHERE id = ?",
+  )
+    .bind(sessionId)
+    .run()
+    .catch(() => undefined);
 }
 
 export function sessionCookie(token: string, secure: boolean): string {

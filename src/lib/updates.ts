@@ -16,12 +16,16 @@ export const UPDATE_SETTING_KEYS = [
 ];
 
 export const DEFAULT_UPDATE_REPO = "shinchan1907/shelfstack";
-// Keep in sync with package.json / wrangler.jsonc APP_VERSION; only
-// used when the APP_VERSION var is missing from the environment.
-export const FALLBACK_APP_VERSION = "0.11.0";
+// Single source of truth for the release version, kept in sync with
+// package.json. Deliberately NOT read from the APP_VERSION var in
+// wrangler.jsonc: forks keep their own wrangler.jsonc (resource IDs)
+// across Sync-fork updates, so a var there would go stale and could
+// conflict. The var remains in wrangler.jsonc for compatibility but
+// is ignored.
+export const FALLBACK_APP_VERSION = "0.12.0";
 
-export function appVersion(env: Env): string {
-  return env.APP_VERSION || FALLBACK_APP_VERSION;
+export function appVersion(_env: Env): string {
+  return FALLBACK_APP_VERSION;
 }
 
 // ---------- semver ----------

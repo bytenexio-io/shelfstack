@@ -243,7 +243,32 @@ outbound webhooks (v0.11.0):
   status/HTTP code/attempts, replay and test ping. Payloads never
   contain secrets, gateway payment IDs or license keys
 
-Roadmap: Gmail API OAuth, affiliates.
+Roadmap: see `docs/ROADMAP.md` (blueprint status, next/later).
+
+## Releasing (maintainers)
+
+The admin update notice compares the running version against the
+latest GitHub **release** of the configured repo, so releases must be
+tagged — a push to `main` alone never triggers the banner. For the
+first release (and every release after):
+
+1. Bump the version in `package.json` **and** `FALLBACK_APP_VERSION`
+   in `src/lib/updates.ts` (keep them identical; `wrangler.jsonc` is
+   deliberately not versioned so fork syncs stay conflict-free).
+2. Add the `CHANGELOG.md` entry.
+3. Verify: `npm run typecheck`, fresh migrations, `npm run smoke`,
+   `npm run secret-scan`, `npm run check-docs`.
+4. Push to `main`, then create the release, e.g.
+   `gh release create v0.12.0 --title "Shelfstack v0.12.0" --notes-file <changelog excerpt>`
+   (tag format `vX.Y.Z`, matching `package.json`).
+5. Deployed stores see the banner within a day (or via Settings →
+   Updates → Check now) and update by syncing their fork.
+
+First-run safety: set a `SETUP_TOKEN` secret before sharing a fresh
+deployment URL, or finish setup within 30 minutes of first boot —
+see `docs/DEPLOYMENT.md`. Public `/api/health` is shallow
+(ok/version) for uptime checks; detailed health needs admin auth or
+`HEALTH_TOKEN`.
 
 ## Architecture
 

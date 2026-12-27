@@ -151,7 +151,14 @@ export async function paypalCreateOrder(
 export async function paypalCaptureOrder(
   env: Env,
   gatewayOrderId: string,
-): Promise<{ status: string; captureId: string; customId: string; vaultId: string }> {
+): Promise<{
+  status: string;
+  captureId: string;
+  customId: string;
+  vaultId: string;
+  amountMinor: number | null;
+  currency: string;
+}> {
   const s = await getSettings(env, PAYPAL_SETTING_KEYS);
   const { data } = await paypalApi(
     s,
@@ -161,11 +168,23 @@ export async function paypalCaptureOrder(
   const units = data.purchase_units as
     | Array<{
         custom_id?: string;
-        payments?: { captures?: Array<{ id: string; status: string }> };
+        amount?: { currency_code?: string; value?: string };
+        payments?: {
+          captures?: Array<{
+            id: string;
+            status: string;
+            amount?: { currency_code?: string; value?: string };
+          }>;
+        };
       }>
     | undefined;
   const unit = units?.[0];
   const capture = unit?.payments?.captures?.[0];
+  const paidAmount = capture?.amount ?? unit?.amount;
+  const amountMinor =
+    paidAmount?.value !== undefined && Number.isFinite(Number(paidAmount.value))
+      ? Math.round(Number(paidAmount.value) * 100)
+      : null;
   let vaultId = vaultIdFromOrder(data);
   if (!vaultId && s.paypal_vault_enabled === "1" && capture?.status === "COMPLETED") {
     // The vault token is reliably present on a fresh GET of the order.
@@ -176,6 +195,8 @@ export async function paypalCaptureOrder(
     captureId: capture?.id ?? "",
     customId: unit?.custom_id ?? "",
     vaultId,
+    amountMinor,
+    currency: (paidAmount?.currency_code ?? "").toUpperCase(),
   };
 }
 
@@ -208,7 +229,13 @@ export async function paypalChargeVault(
   env: Env,
   order: PaypalOrderLike,
   vaultId: string,
-): Promise<{ captureId: string }> {
+): Promise<{
+  captureId: string;
+  amountMinor: number | null;
+  currency: string;
+  customId: string;
+  gatewayOrderId: string;
+}> {
   const s = await getSettings(env, PAYPAL_SETTING_KEYS);
   const created = await paypalApi(
     s,
@@ -241,7 +268,13 @@ export async function paypalChargeVault(
   if (capture.status !== "COMPLETED" || !capture.captureId) {
     throw new Error(`PayPal one-click capture status: ${capture.status}`);
   }
-  return { captureId: capture.captureId };
+  return {
+    captureId: capture.captureId,
+    amountMinor: capture.amountMinor,
+    currency: capture.currency,
+    customId: capture.customId,
+    gatewayOrderId: String(created.data.id),
+  };
 }
 
 // Refund a capture. amountMinor null = full remaining refund (PayPal

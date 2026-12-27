@@ -535,7 +535,20 @@ export async function createChildOrder(
 }
 
 export type ChargeOutcome =
-  | { kind: "paid"; gateway: string; paymentId: string }
+  | {
+      kind: "paid";
+      gateway: string;
+      paymentId: string;
+      // Amount binding for completeOrder (shape mirrors
+      // VerifiedPayment in lib/payments.ts; duplicated to avoid a
+      // circular import).
+      verified?: {
+        amountMinor: number | null;
+        currency: string;
+        gatewayOrderId?: string;
+        orderReference?: string;
+      };
+    }
   | { kind: "redirect"; url: string }
   | {
       kind: "razorpay";
@@ -570,13 +583,22 @@ export async function chargeChildOrder(
   if (gateway === "stripe") {
     if (parent.stripe_customer_id && parent.stripe_payment_method_id) {
       try {
-        const { paymentIntentId } = await stripeChargeSavedCard(
+        const charge = await stripeChargeSavedCard(
           env,
           child,
           parent.stripe_customer_id,
           parent.stripe_payment_method_id,
         );
-        return { kind: "paid", gateway: "stripe", paymentId: paymentIntentId };
+        return {
+          kind: "paid",
+          gateway: "stripe",
+          paymentId: charge.paymentIntentId,
+          verified: {
+            amountMinor: charge.amountMinor,
+            currency: charge.currency,
+            orderReference: charge.orderReference || child.id,
+          },
+        };
       } catch {
         // Decline / SCA: fall through to hosted checkout below.
       }
@@ -596,8 +618,18 @@ export async function chargeChildOrder(
   if (gateway === "paypal") {
     if (parent.paypal_vault_id) {
       try {
-        const { captureId } = await paypalChargeVault(env, child, parent.paypal_vault_id);
-        return { kind: "paid", gateway: "paypal", paymentId: captureId };
+        const charge = await paypalChargeVault(env, child, parent.paypal_vault_id);
+        return {
+          kind: "paid",
+          gateway: "paypal",
+          paymentId: charge.captureId,
+          verified: {
+            amountMinor: charge.amountMinor,
+            currency: charge.currency,
+            gatewayOrderId: charge.gatewayOrderId,
+            orderReference: charge.customId || child.id,
+          },
+        };
       } catch {
         // Vault charge refused: fall through to normal PayPal checkout.
       }

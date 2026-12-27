@@ -31,6 +31,7 @@ import {
   paypalCreateOrder,
   postPaymentUrl,
   razorpayCreateOrder,
+  razorpayFetchPayment,
   razorpayVerifyPaymentSignature,
   thankYouUrl,
 } from "../lib/payments";
@@ -89,6 +90,8 @@ import {
   logWebhook,
   processWebhookPayload,
   verifyWebhook,
+  webhookAlreadySeen,
+  webhookDedupeKey,
 } from "../lib/webhooks";
 import {
   COUNTDOWN_SCRIPT,
@@ -395,6 +398,9 @@ async function cachedResponse(
     path: string;
     contentType?: string;
     bypass?: boolean;
+    // Caller did no D1 work before this wrapper (KV mirrors only),
+    // so a HIT is a genuine zero-D1 response.
+    zeroD1Hit?: boolean;
     render: () => Promise<{
       body: string;
       ttlCapSeconds?: number;
@@ -430,6 +436,7 @@ async function cachedResponse(
         "Cache-Control": PAGE_CACHE_CONTROL,
         ETag: etag,
         "X-Shelfstack-Cache": "HIT",
+        ...(opts.zeroD1Hit ? { "X-Shelfstack-D1": "0" } : {}),
       },
     });
   }
@@ -546,17 +553,23 @@ store.get("/", async (c) => {
   // resolves to a regional/converted price for this visitor.
   let geoPersonalised = Boolean(geo.chosenCurrency);
   if (!geoPersonalised && geoSettings.enabled && geo.group !== "UNKNOWN") {
-    const rule = await c.env.DB.prepare(
-      "SELECT id FROM geo_pricing_rules WHERE active = 1 AND country_group = ? LIMIT 1",
-    )
-      .bind(geo.group)
-      .first<{ id: string }>()
-      .catch(() => null);
-    geoPersonalised = Boolean(rule);
+    if (geoSettings.activeRuleGroups) {
+      // KV mirror: no D1 read on the cache HIT path.
+      geoPersonalised = geoSettings.activeRuleGroups.includes(geo.group);
+    } else {
+      const rule = await c.env.DB.prepare(
+        "SELECT id FROM geo_pricing_rules WHERE active = 1 AND country_group = ? LIMIT 1",
+      )
+        .bind(geo.group)
+        .first<{ id: string }>()
+        .catch(() => null);
+      geoPersonalised = Boolean(rule);
+    }
   }
   return cachedResponse(c, {
     path: "/",
     bypass: geoPersonalised,
+    zeroD1Hit: true,
     render: async () => {
       const ch = await chrome(c.env);
       const { name, pixelId, consentEnabled, compliance, theme } = ch;
@@ -767,6 +780,36 @@ store.get("/robots.txt", async (c) => {
 });
 
 store.get("/p/:slug", async (c) => {
+  // Zero-D1 HIT fast path: when nothing personalises this request
+  // (no preview, no currency cookie, no geo rule for the visitor's
+  // group per the KV mirror), serve the edge-cached PDP before any
+  // D1 read. A/B products never enter the shared cache (bypass at
+  // render time), so a HIT can never be a variant page.
+  if (!c.req.query("preview_template")) {
+    const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
+    const personalised =
+      Boolean(geo.chosenCurrency) ||
+      (geoSettings.enabled &&
+        geo.group !== "UNKNOWN" &&
+        (geoSettings.activeRuleGroups
+          ? geoSettings.activeRuleGroups.includes(geo.group)
+          : geoSettings.hasActiveRules === true));
+    if (!personalised) {
+      const version = await cacheVersion(c.env);
+      const hit = await edgeCacheGet(version, `/p/${c.req.param("slug")}`);
+      if (hit) {
+        return new Response(await hit.text(), {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": PAGE_CACHE_CONTROL,
+            ETag: hit.headers.get("etag") ?? "",
+            "X-Shelfstack-Cache": "HIT",
+            "X-Shelfstack-D1": "0",
+          },
+        });
+      }
+    }
+  }
   const p = await c.env.DB.prepare("SELECT * FROM products WHERE slug = ?")
     .bind(c.req.param("slug"))
     .first<ProductRow>();
@@ -1571,6 +1614,7 @@ store.get("/checkout/:slug", async (c) => {
   </script>`;
   return c.html(storePage({
     minimalChrome: true,
+    sensitive: true,
     title: `Checkout · ${p.title}`,
     storeName: name,
     pixelId,
@@ -1951,8 +1995,19 @@ store.post("/api/checkout/test-complete", async (c) => {
   const form = await c.req.formData().catch(() => null);
   const orderId = String(form?.get("orderId") ?? "");
   const origin = new URL(c.req.url).origin;
-  const { order } = await completeOrder(c.env, orderId, "test", `test_${crypto.randomUUID()}`, origin);
+  // The TEST gateway completes only test-mode, pending, TEST-gateway
+  // orders — never a real-gateway order that happens to be pending.
+  const existing = await getOrder(c.env, orderId);
+  if (!existing) return c.json({ error: "Order not found." }, 404);
+  if (existing.gateway !== "test") {
+    return c.json({ error: "Test gateway cannot complete this order." }, 403);
+  }
+  if (existing.status !== "pending" && existing.status !== "paid") {
+    return c.json({ error: "Order is not pending." }, 409);
+  }
+  const { order, mismatch } = await completeOrder(c.env, orderId, "test", `test_${crypto.randomUUID()}`, origin);
   if (!order) return c.json({ error: "Order not found." }, 404);
+  if (mismatch) return c.json({ error: "Test gateway cannot complete this order." }, 403);
   return c.redirect(await postPaymentUrl(c.env, origin, order));
 });
 
@@ -1967,14 +2022,23 @@ store.get("/checkout/paypal/return", async (c) => {
   try {
     const capture = await paypalCaptureOrder(c.env, paypalOrderId);
     if (capture.status === "COMPLETED") {
-      const { order: paid } = await completeOrder(
+      const { order: paid, mismatch } = await completeOrder(
         c.env,
         orderId,
         "paypal",
         capture.captureId,
         origin,
         { paypalVaultId: capture.vaultId },
+        {
+          amountMinor: capture.amountMinor,
+          currency: capture.currency,
+          gatewayOrderId: paypalOrderId,
+          orderReference: capture.customId,
+        },
       );
+      if (mismatch) {
+        return c.html(simplePage("Payment issue", `<h1>Payment does not match this order.</h1><p>Contact support with order ${esc(order.order_number)}. No download was issued.</p>`), 400);
+      }
       return c.redirect(await postPaymentUrl(c.env, origin, paid ?? order));
     }
     return c.html(
@@ -2005,7 +2069,33 @@ store.post("/api/checkout/razorpay/verify", async (c) => {
   );
   if (!ok) return c.json({ error: "Payment signature verification failed." }, 400);
   const origin = new URL(c.req.url).origin;
-  const { order: paid } = await completeOrder(c.env, order.id, "razorpay", body.razorpay_payment_id ?? "", origin);
+  // Signature proves the payment belongs to that Razorpay order; the
+  // amount binding comes from a server-side payment fetch. Fail
+  // closed: the signed webhook can still complete the order.
+  let payment;
+  try {
+    payment = await razorpayFetchPayment(c.env, body.razorpay_payment_id ?? "");
+  } catch {
+    return c.json(
+      { error: "Payment confirmation is still pending. Your download email will arrive once Razorpay confirms — please do not pay again." },
+      502,
+    );
+  }
+  if (payment.status !== "captured" && payment.status !== "authorized") {
+    return c.json({ error: `Payment status: ${payment.status || "unknown"}.` }, 400);
+  }
+  const { order: paid, mismatch } = await completeOrder(
+    c.env, order.id, "razorpay", body.razorpay_payment_id ?? "", origin, {},
+    {
+      amountMinor: payment.amountMinor,
+      currency: payment.currency,
+      gatewayOrderId: payment.gatewayOrderId || (body.razorpay_order_id ?? ""),
+      orderReference: payment.orderReference || order.id,
+    },
+  );
+  if (mismatch) {
+    return c.json({ error: "Payment does not match this order. Contact support with your order number." }, 400);
+  }
   return c.json({ ok: true, redirectUrl: await postPaymentUrl(c.env, origin, paid ?? order) });
 });
 
@@ -2023,7 +2113,7 @@ store.get("/checkout/stripe/return", async (c) => {
       return c.html(simplePage("Payment issue", "<h1>Payment does not match this order.</h1><p>Contact support with your order number.</p>"), 400);
     }
     if (info.paymentStatus === "paid") {
-      const { order: paid } = await completeOrder(
+      const { order: paid, mismatch } = await completeOrder(
         c.env,
         orderId,
         "stripe",
@@ -2033,7 +2123,16 @@ store.get("/checkout/stripe/return", async (c) => {
           stripeCustomerId: info.customerId,
           stripePaymentMethodId: info.paymentMethodId,
         },
+        {
+          amountMinor: info.amountMinor,
+          currency: info.currency,
+          gatewayOrderId: info.id,
+          orderReference: info.orderId,
+        },
       );
+      if (mismatch) {
+        return c.html(simplePage("Payment issue", `<h1>Payment does not match this order.</h1><p>Contact support with order ${esc(order.order_number)}. No download was issued.</p>`), 400);
+      }
       return c.redirect(await postPaymentUrl(c.env, origin, paid ?? order));
     }
     return c.html(
@@ -2058,10 +2157,17 @@ store.get("/checkout/phonepe/return", async (c) => {
     // The redirect alone never proves payment: always ask PhonePe.
     const status = await phonepeCheckStatus(c.env, order.order_number);
     if (status.state === "COMPLETED") {
-      if (status.amountMinor !== null && status.amountMinor !== order.total_minor) {
+      const { order: paid, mismatch } = await completeOrder(
+        c.env, orderId, "phonepe", status.transactionId, origin, {},
+        {
+          amountMinor: status.amountMinor,
+          currency: "INR",
+          orderReference: order.order_number,
+        },
+      );
+      if (mismatch) {
         return c.html(simplePage("Payment issue", `<h1>Payment amount does not match this order.</h1><p>Contact support with order ${esc(order.order_number)}.</p>`), 400);
       }
-      const { order: paid } = await completeOrder(c.env, orderId, "phonepe", status.transactionId, origin);
       return c.redirect(await postPaymentUrl(c.env, origin, paid ?? order));
     }
     if (status.state === "FAILED") {
@@ -2091,7 +2197,7 @@ store.get("/thank-you/:orderId", async (c) => {
   const exp = Number(c.req.query("exp") ?? 0);
   const sig = c.req.query("sig") ?? "";
   const expected = await hmacSha256Hex(c.env.MASTER_ENCRYPTION_KEY, `${orderId}.${exp}`);
-  if (!timingSafeEqual(expected, sig) || exp < Date.now()) {
+  if (!timingSafeEqual(expected, sig) || exp < Date.now() || exp > Date.now() + 73 * 3600_000) {
     return c.html(simplePage("Link expired", "<h1>This link has expired</h1><p>Use the download links in your email, or contact support.</p>"), 403);
   }
   const order = await getOrder(c.env, orderId);
@@ -2195,6 +2301,7 @@ store.get("/thank-you/:orderId", async (c) => {
       : "";
   return c.html(
     storePage({
+      sensitive: true,
       title: "Thank you",
       storeName: name,
       pixelId,
@@ -2267,7 +2374,7 @@ store.post("/thank-you/:orderId/resend", async (c) => {
   const exp = Number(c.req.query("exp") ?? 0);
   const sig = c.req.query("sig") ?? "";
   const expected = await hmacSha256Hex(c.env.MASTER_ENCRYPTION_KEY, `${orderId}.${exp}`);
-  if (!timingSafeEqual(expected, sig) || exp < Date.now()) {
+  if (!timingSafeEqual(expected, sig) || exp < Date.now() || exp > Date.now() + 73 * 3600_000) {
     return c.html(simplePage("Link expired", "<h1>This link has expired</h1><p>Use the download links in your email, or contact support.</p>"), 403);
   }
   if (await tooMany(c, "download")) {
@@ -2372,11 +2479,17 @@ store.get("/download/:token", async (c) => {
     serveContentType = grant.content_type;
   }
   if (!obj) return c.html(simplePage("File missing", "<h1>File not found</h1><p>Contact support.</p>"), 404);
-  await c.env.DB.prepare(
-    "UPDATE download_grants SET download_count = download_count + 1 WHERE id = ?",
+  // Atomic redemption: concurrent requests cannot exceed the cap.
+  const claim = await c.env.DB.prepare(
+    `UPDATE download_grants SET download_count = download_count + 1
+     WHERE id = ? AND download_count < max_downloads
+       AND revoked_at IS NULL AND expires_at >= datetime('now')`,
   )
     .bind(grant.id)
     .run();
+  if ((claim.meta.changes ?? 0) === 0) {
+    return c.html(simplePage("Limit reached", "<h1>Download limit reached</h1><p>Contact support and we will resend your link.</p>"), 410);
+  }
   return new Response(obj.body, {
     headers: {
       "Content-Type": serveContentType,
@@ -2949,6 +3062,7 @@ store.post("/free/confirm/:token", async (c) => {
   const ch = await chrome(c.env);
   return c.html(
     storePage({
+      sensitive: true,
       title: "Your free download",
       storeName: ch.name,
       pixelId: ch.pixelId,
@@ -3002,9 +3116,14 @@ store.get("/free/download/:token", async (c) => {
   }
   const obj = await c.env.FILES.get(grant.r2_key);
   if (!obj) return c.html(simplePage("File missing", "<h1>File not found</h1><p>Contact support.</p>"), 404);
-  await c.env.DB.prepare(
-    "UPDATE lead_download_grants SET download_count = download_count + 1 WHERE id = ?",
+  const claim = await c.env.DB.prepare(
+    `UPDATE lead_download_grants SET download_count = download_count + 1
+     WHERE id = ? AND download_count < max_downloads
+       AND revoked_at IS NULL AND expires_at >= datetime('now')`,
   ).bind(grant.id).run();
+  if ((claim.meta.changes ?? 0) === 0) {
+    return c.html(simplePage("Limit reached", "<h1>Download limit reached</h1><p>Sign up again on the download page for a fresh link.</p>"), 410);
+  }
   return new Response(obj.body, {
     headers: {
       "Content-Type": grant.content_type,
@@ -3311,6 +3430,7 @@ function funnelOfferPage(opts: {
     </div>
   </main>`;
   return storePage({
+    sensitive: true,
     title: offer.headline || offer.product.title,
     storeName: opts.storeName,
     pixelId: opts.pixelId,
@@ -3406,7 +3526,16 @@ store.post("/funnel/:sessionId/accept", async (c) => {
   try {
     const outcome = await chargeChildOrder(c.env, ctx.parent, child, offer, origin);
     if (outcome.kind === "paid") {
-      await completeOrder(c.env, child.id, outcome.gateway, outcome.paymentId, origin);
+      const { mismatch } = await completeOrder(
+        c.env, child.id, outcome.gateway, outcome.paymentId, origin, {},
+        outcome.verified,
+      );
+      if (mismatch) {
+        return c.html(
+          simplePage("Payment issue", `<h1>Payment does not match this add-on.</h1><p>Contact support with your order number. Your original order is unaffected.</p>`),
+          400,
+        );
+      }
       await setStepStatus(c.env, ctx.session.id, step, "accepted");
       await recordFunnelEvent(c.env, ctx.parent, step, "accepted", offer);
       return c.redirect(
@@ -3423,6 +3552,7 @@ store.post("/funnel/:sessionId/accept", async (c) => {
     const { name, pixelId, consentEnabled } = ch;
     return c.html(
       storePage({
+        sensitive: true,
         title: `Confirm payment · ${offer.product.title}`,
         storeName: name,
         pixelId,
@@ -3540,6 +3670,87 @@ store.post("/api/__test/gateway-helpers", async (c) => {
     action?: string;
     payload?: Record<string, unknown>;
   };
+  // Authenticated test-mode probes for the P0 hardening smoke checks
+  // (step-up ageing, legacy password hash). Test mode + a valid admin
+  // session are both required; these never exist on a live store.
+  if (
+    body.action === "age-session" ||
+    body.action === "legacy-password-hash" ||
+    body.action === "password-hash-format"
+  ) {
+    const admin = await sessionAdmin(c.env, c.req.header("cookie"));
+    if (!admin?.sessionId) return c.json({ error: "Unauthorized" }, 401);
+    if (body.action === "age-session") {
+      await c.env.DB.prepare(
+        "UPDATE sessions SET authenticated_at = datetime('now', '-11 minutes') WHERE id = ?",
+      ).bind(admin.sessionId).run();
+      return c.json({ ok: true });
+    }
+    if (body.action === "password-hash-format") {
+      const row = await c.env.DB.prepare(
+        "SELECT password_hash FROM admin_users WHERE id = ?",
+      ).bind(admin.id).first<{ password_hash: string }>();
+      return c.json({
+        format: row?.password_hash.startsWith("pbkdf2-sha256$v2$")
+          ? "v2"
+          : "legacy",
+      });
+    }
+    // legacy-password-hash: downgrade own hash to the pre-v0.12
+    // bare-hex 100k format so smoke can prove login + rehash.
+    const password = String(body.payload?.password ?? "");
+    const row = await c.env.DB.prepare(
+      "SELECT password_salt FROM admin_users WHERE id = ?",
+    ).bind(admin.id).first<{ password_salt: string }>();
+    if (!row || !password) return c.json({ error: "Bad request" }, 400);
+    const { PBKDF2_LEGACY_ITERATIONS, fromHex, toHex } = await import("../lib/core");
+    const key = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"],
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2", hash: "SHA-256",
+        salt: fromHex(row.password_salt) as BufferSource,
+        iterations: PBKDF2_LEGACY_ITERATIONS,
+      },
+      key, 256,
+    );
+    await c.env.DB.prepare(
+      "UPDATE admin_users SET password_hash = ? WHERE id = ?",
+    ).bind(toHex(bits), admin.id).run();
+    return c.json({ ok: true });
+  }
+  if (body.action === "pending-order") {
+    // Test-mode only: a pending order bound to a real gateway, so
+    // signed fake webhooks can be smoked without calling the gateway
+    // to create a checkout. Never exists outside test mode.
+    const slug = String(body.payload?.slug ?? "");
+    const email = String(body.payload?.email ?? "pending@example.com");
+    const gateway = String(body.payload?.gateway ?? "");
+    if (!["paypal", "razorpay", "stripe", "phonepe"].includes(gateway)) {
+      return c.json({ error: "Bad gateway" }, 400);
+    }
+    const product = await c.env.DB.prepare(
+      "SELECT id, title, price_minor, currency FROM products WHERE slug = ?",
+    ).bind(slug).first<{ id: string; title: string; price_minor: number; currency: string }>();
+    if (!product) return c.json({ error: "Product not found" }, 404);
+    const totalMinor = Number(body.payload?.totalMinor ?? product.price_minor);
+    const currency = String(body.payload?.currency ?? product.currency);
+    const orderId = crypto.randomUUID();
+    const orderNumber = `SS-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO orders (id, order_number, email, status, subtotal_minor,
+           total_minor, currency, gateway)
+         VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)`,
+      ).bind(orderId, orderNumber, email, totalMinor, totalMinor, currency, gateway),
+      c.env.DB.prepare(
+        `INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).bind(crypto.randomUUID(), orderId, product.id, product.title, totalMinor),
+    ]);
+    return c.json({ orderId, orderNumber, totalMinor, currency });
+  }
   if (body.action === "phonepe-v1-checksum") {
     const base64Payload = base64EncodeUtf8(JSON.stringify(body.payload ?? {}));
     const checksum = await phonepeV1Checksum(
@@ -3588,6 +3799,15 @@ for (const gateway of ["paypal", "razorpay", "stripe", "phonepe", "zeptomail"] a
         return c.json({ ok: true }, 400);
       }
     }
+    // Webhook inbox dedupe: a verified event id is processed once.
+    // Redeliveries are acknowledged without re-running the handler
+    // (admin replay remains available for failed rows).
+    const dedupeKey = verified
+      ? webhookDedupeKey(gateway, c.req.raw.headers, raw)
+      : "";
+    if (dedupeKey && (await webhookAlreadySeen(c.env, dedupeKey))) {
+      return c.json({ ok: true, duplicate: true });
+    }
     let outcome;
     try {
       outcome = await processWebhookPayload(c.env, gateway, raw, origin);
@@ -3599,8 +3819,8 @@ for (const gateway of ["paypal", "razorpay", "stripe", "phonepe", "zeptomail"] a
     }
     await logWebhook(
       c.env, gateway, outcome.eventType, outcome.externalId,
-      verified, outcome.processed, raw, outcome.error,
-    );
+      verified, outcome.processed, raw, outcome.error, dedupeKey,
+    ).catch(() => undefined);
     return c.json({ ok: true });
   });
 }

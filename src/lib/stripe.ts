@@ -214,6 +214,8 @@ export interface StripeSessionInfo {
   paymentIntentId: string;
   paymentMethodId: string;
   orderId: string;
+  amountMinor: number | null;
+  currency: string;
 }
 
 export async function stripeRetrieveSession(
@@ -248,6 +250,14 @@ export async function stripeRetrieveSession(
           : (pi?.payment_method?.id ?? "")
         : "",
     orderId: metadata?.order_id ?? String(data.client_reference_id ?? ""),
+    amountMinor:
+      typeof data.amount_total === "number"
+        ? fromStripeAmount(
+            data.amount_total,
+            String(data.currency ?? "").toUpperCase(),
+          )
+        : null,
+    currency: String(data.currency ?? "").toUpperCase(),
   };
 }
 
@@ -286,7 +296,12 @@ export async function stripeChargeSavedCard(
   order: StripeOrderLike,
   customerId: string,
   paymentMethodId: string,
-): Promise<{ paymentIntentId: string }> {
+): Promise<{
+  paymentIntentId: string;
+  amountMinor: number | null;
+  currency: string;
+  orderReference: string;
+}> {
   const { status, data } = await stripeApi(
     env,
     "POST",
@@ -311,7 +326,21 @@ export async function stripeChargeSavedCard(
       `Card payment needs another step (status: ${String(data.status ?? "unknown")}).`,
     );
   }
-  return { paymentIntentId: String(data.id) };
+  const metadata = data.metadata as { order_id?: string } | undefined;
+  return {
+    paymentIntentId: String(data.id),
+    amountMinor:
+      typeof data.amount_received === "number"
+        ? fromStripeAmount(
+            data.amount_received,
+            String(data.currency ?? "").toUpperCase(),
+          )
+        : typeof data.amount === "number"
+          ? fromStripeAmount(data.amount, String(data.currency ?? "").toUpperCase())
+          : null,
+    currency: String(data.currency ?? "").toUpperCase(),
+    orderReference: metadata?.order_id ?? "",
+  };
 }
 
 export async function stripeRefundPaymentIntent(

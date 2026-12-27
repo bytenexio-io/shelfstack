@@ -9,10 +9,75 @@
 3. Name the project and set `MASTER_ENCRYPTION_KEY`
    (`openssl rand -base64 32`). Never change this key after setup — it
    encrypts the gateway and email credentials you save in admin settings.
+   Also set `SETUP_TOKEN` (another random secret) if the deploy flow
+   lets you add secrets up front — see "First-run setup security".
 4. Cloudflare clones the repo to your GitHub, provisions D1, R2, KV and
    the email queue from `wrangler.jsonc`, runs database migrations via
    the `deploy` script, and deploys the Worker.
-5. Visit the `*.workers.dev` URL and finish the setup wizard.
+5. Visit the `*.workers.dev` URL and finish the setup wizard
+   **immediately** — see the setup window below.
+
+## First-run setup security
+
+The first visitor to a fresh deployment could otherwise claim the
+admin account, so setup is gated:
+
+- **Recommended:** set a `SETUP_TOKEN` secret on the Worker before
+  (or immediately after) deploying, before sharing the URL:
+  `wrangler secret put SETUP_TOKEN` (any long random value). The
+  setup page then requires that token, with no time limit.
+- **Without a token**, setup is only open for **30 minutes after
+  first boot** (recorded in KV + D1), rate-limited, with a warning on
+  the page. Finish setup as soon as the deploy completes.
+- If the window closes first, setup locks. Recovery: set
+  `SETUP_TOKEN` as above, redeploy (or wait for the secret to
+  propagate), reload `/setup`, and enter the token.
+- Exactly one admin account can ever be created; a second setup
+  attempt is rejected even with the token. You can remove
+  `SETUP_TOKEN` after setup, or leave it — it does nothing once an
+  admin exists.
+
+## Health checks
+
+`GET /api/health` is public and shallow — `{"ok":true,"version":"…"}`
+only, no database reads — so external uptime monitors can poll it
+freely. Detailed health (migration level, which integrations are
+configured, never secret values) lives at `GET /api/health?detail=1`
+and requires an admin session or a `HEALTH_TOKEN` secret sent as
+`x-health-token: …` (or `Authorization: Bearer …`).
+
+## TEST MODE warning
+
+TEST MODE enables a simulated gateway that completes checkouts for
+free and issues real download links. TEST orders are segregated and
+never count as revenue, but anyone who finds the store while it is on
+can take your products. Enabling it while a live gateway is
+configured therefore needs an explicit confirmation in Settings.
+Turn it off before selling, and check Admin → Orders
+(`?gateway=test`) if you suspect it was left on.
+
+## CI minutes and storage caution
+
+`.github/workflows/ci.yml` runs on pushes to `main` and pull
+requests: secret scan, typecheck, docs check, migrations from
+scratch, and the full smoke suite against a local Worker. It is one
+lean job with no artifact uploads and npm caching only, but it still
+consumes GitHub Actions minutes (the smoke run takes a few minutes)
+and a little cache storage. On free plans that quota is finite, and
+**every fork inherits the workflow** — if you fork Shelfstack and do
+not need CI, disable Actions in your fork (Settings → Actions) or
+delete the workflow, so syncs do not burn your minutes. Do not add
+artifact uploads or a build matrix without checking the quota impact
+for fork owners.
+
+## Queue / DLQ visibility
+
+Email and background jobs run on Cloudflare Queues. Queue and
+dead-letter-queue depths are not readable from inside the Worker;
+check Workers → Queues in the Cloudflare dashboard. Admin → Ops
+shows the needs-attention panel (flagged orders, failed webhooks,
+stuck email, cron heartbeat), and poison queue messages are written
+to the Ops error log on their final attempt instead of vanishing.
 
 ## Custom domain
 

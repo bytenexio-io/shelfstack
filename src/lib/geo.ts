@@ -31,7 +31,7 @@
 // - Everything resolves server-side at PDP/checkout/quote/create; the
 //   client never sends a price or a currency that is trusted.
 
-import { Env, esc, getSettings, parseCookies } from "./core";
+import { Env, KV_MIRROR_KEYS, esc, getSettings, kvMirrorGet, parseCookies } from "./core";
 
 export const GEO_SETTING_KEYS = [
   "geo_pricing_enabled",
@@ -138,9 +138,32 @@ export interface GeoSettings {
   switcherEnabled: boolean;
   defaultCharm: string;
   testMode: boolean;
+  // From the KV mirror: any active geo rule exists (HIT-path check).
+  hasActiveRules?: boolean;
+  activeRuleGroups?: string[];
 }
 
 export async function getGeoSettings(env: Env): Promise<GeoSettings> {
+  // KV mirror first (zero-D1 cache HIT path); D1 fallback re-mirrors
+  // on the next cache bump.
+  const mirrored = await kvMirrorGet(env, KV_MIRROR_KEYS.geo);
+  if (mirrored) {
+    try {
+      const parsed = JSON.parse(mirrored) as GeoSettings;
+      return {
+        enabled: parsed.enabled !== false,
+        switcherEnabled: parsed.switcherEnabled !== false,
+        defaultCharm: CHARM_OPTIONS.some((o) => o.id === parsed.defaultCharm)
+          ? parsed.defaultCharm
+          : "none",
+        testMode: parsed.testMode === true,
+        hasActiveRules: parsed.hasActiveRules === true,
+        activeRuleGroups: Array.isArray(parsed.activeRuleGroups) ? parsed.activeRuleGroups : undefined,
+      };
+    } catch {
+      // fall through to D1
+    }
+  }
   const s = await getSettings(env, [...GEO_SETTING_KEYS, "test_mode"]);
   return {
     // Default on: inert until the owner adds a rule or a rate.

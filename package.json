@@ -1,4 +1,31 @@
 {
+  "name": "shelfstack",
+  "version": "0.12.0",
+  "description": "Open-source self-hosted digital product store with funnels and analytics, deployed on Cloudflare. Working name, private development.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "dev": "wrangler dev",
+    "smoke": "node scripts/smoke.mjs",
+    "typecheck": "tsc --noEmit",
+    "check-docs": "node scripts/check-docs.mjs",
+    "secret-scan": "node scripts/secret-scan.mjs"
+  },
+  "dependencies": {
+    "hono": "^4.6.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241218.0",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.0.0"
+  },
   "cloudflare": {
     "bindings": {
       "CACHE": {
@@ -17,31 +44,5 @@
         "description": "Random 32+ character secret used to encrypt gateway and email credentials stored in settings. Generate one with `openssl rand -base64 32`. Do not change it after setup or saved credentials cannot be decrypted."
       }
     }
-  },
-  "dependencies": {
-    "hono": "^4.6.0"
-  },
-  "description": "Open-source self-hosted digital product store with funnels and analytics, deployed on Cloudflare. Working name, private development.",
-  "devDependencies": {
-    "@cloudflare/workers-types": "^4.20241218.0",
-    "typescript": "^5.7.0",
-    "wrangler": "^4.0.0"
-  },
-  "engines": {
-    "node": ">=20"
-  },
-  "name": "shelfstack",
-  "private": true,
-  "scripts": {
-    "build": "tsc --noEmit",
-    "db:migrate:local": "wrangler d1 migrations apply DB --local",
-    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
-    "dev": "wrangler dev",
-    "smoke": "node scripts/smoke.mjs",
-    "typecheck": "tsc --noEmit",
-    "check-docs": "node scripts/check-docs.mjs"
-  },
-  "type": "module",
-  "version": "0.11.0"
+  }
 }

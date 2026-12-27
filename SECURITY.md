@@ -2,13 +2,20 @@
 
 Please report vulnerabilities privately to the repository owner instead
 of opening a public issue. Include reproduction steps and the affected
-version (`APP_VERSION` in the admin footer / `/api/health`).
+version (admin footer / `/api/health`).
 
 ## Security invariants
 
 - Admin is never publicly accessible; authentication is required from
-  first setup. Passwords are PBKDF2-SHA256 hashed; sessions are random
-  tokens stored hashed, in HttpOnly SameSite=Lax cookies.
+  first setup. Passwords are PBKDF2-SHA256 hashed (600k iterations,
+  versioned format, legacy hashes rehashed on login); sessions are
+  random tokens stored hashed, in HttpOnly SameSite=Lax cookies.
+- First-run setup is gated by a `SETUP_TOKEN` secret when set, else a
+  30-minute first-boot window; exactly one admin can ever exist.
+- A payment only completes an order when the gateway-proved amount,
+  currency and order reference exactly match that pending order;
+  mismatches flag needs-attention and never deliver. Completion is
+  atomic and one gateway transaction settles at most one order.
 - Payment, email and Turnstile credentials are encrypted at rest
   (AES-GCM with `MASTER_ENCRYPTION_KEY`) and only ever shown masked.
   They are never included in backups/exports or the audit log.
@@ -83,9 +90,9 @@ version (`APP_VERSION` in the admin footer / `/api/health`).
   guarded.
 - **Reliability**: webhook log with replay, order reconciliation
   (stale pending orders, payment-amount mismatches), structured
-  `error_log` with an Ops viewer, extended `/api/health` (DB/KV/R2/
-  queue, migration level, email/payment/Turnstile configured flags —
-  never secret values), checkout idempotency keys (duplicate returns
+  `error_log` with an Ops viewer and request IDs, shallow public
+  `/api/health` (ok/version) with detailed health behind admin auth
+  or `HEALTH_TOKEN`, checkout idempotency keys (duplicate returns
   the original order; key reuse for a different checkout is a 409),
   and timeouts on all outbound gateway/email/captcha calls.
 - **Custom CSS/JS (owner code)**: custom CSS is sanitised on save and
@@ -108,3 +115,28 @@ version (`APP_VERSION` in the admin footer / `/api/health`).
   `npm audit` before deploying and keep the lockfile current;
   secret-scan any fork before pushing (`.dev.vars` is git-ignored and
   must never be committed).
+
+## Controls (v0.12.0 P0 hardening)
+
+- **Step-up auth**: gateway/email secret or config changes, custom
+  code, backup/data exports and import, API key create/revoke,
+  webhook secrets, refunds and password/2FA changes require the
+  password to have been proved within 10 minutes (login or re-entry;
+  `x-stepup-password` header for API calls).
+- **Sensitive-page script exclusion**: custom code, GTM, preset and
+  custom pixels and theme custom JS/CSS never render on checkout,
+  thank-you, funnel, download-confirmation or admin pages. CSP is
+  per-surface: tracker origins and the custom-code `https:` exception
+  exist only on the storefront; checkout keeps only gateway and
+  Turnstile origins; admin is self + nonce + Turnstile.
+- **TEST gateway**: enabling TEST MODE over a live gateway requires
+  explicit confirmation. TEST orders never count as revenue
+  (dashboard/analytics/CSV/customer totals) and the simulated gateway
+  cannot complete a real-gateway order, nor vice versa.
+- **Downloads**: grant redemption is atomic against the download cap;
+  grants are mint-capped per order; signed thank-you links expire
+  and reject far-future expiries.
+- **Ops visibility**: needs-attention panel (flagged orders, failed
+  webhooks, stuck email outbox, cron heartbeat), structured JSON
+  request/error logs with `X-Request-Id`. Queue/DLQ depth is
+  Cloudflare-dashboard-only.

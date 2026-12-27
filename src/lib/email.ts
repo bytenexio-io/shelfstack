@@ -396,6 +396,15 @@ export async function processOutboxMessage(
       attempts: number;
     }>();
   if (!row || row.status === "sent" || row.status === "suppressed") return "skip";
+  // Atomic claim: only one queue delivery sends a given outbox row.
+  // A claim older than 10 minutes is reclaimable (crashed sender).
+  const claim = await env.DB.prepare(
+    `UPDATE email_outbox SET status = 'sending', claimed_at = datetime('now'),
+       updated_at = datetime('now')
+     WHERE id = ? AND (status = 'queued'
+       OR (status = 'sending' AND (claimed_at IS NULL OR claimed_at < datetime('now', '-10 minutes'))))`,
+  ).bind(row.id).run().catch(() => null);
+  if (!claim || (claim.meta.changes ?? 0) === 0) return "skip";
   try {
     const { provider, messageId } = await sendViaProvider(env, {
       to: row.to_email,

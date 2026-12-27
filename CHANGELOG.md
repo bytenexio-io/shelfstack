@@ -3,6 +3,92 @@
 All notable changes to Shelfstack are documented here. The project is in
 early public development; versions are pre-1.0 and may change without notice.
 
+## 0.12.0 — P0 hardening (payment binding, setup defence, step-up auth)
+
+Security/correctness release. Migration `0012_p0_hardening.sql`.
+Smoke suite extended to 558 checks.
+
+- **Payment amount-binding**: every completion path (PayPal capture +
+  webhook, Razorpay verify + webhook, Stripe return + webhook,
+  PhonePe return + callback, funnel one-click charges) now verifies
+  the gateway-proved paid amount, currency and order reference
+  exactly match the pending order before completing. A mismatch
+  (e.g. a cheap payment substituted for an expensive order) never
+  completes or delivers; the order is flagged needs-attention with
+  the reason in Admin → Ops. Razorpay verify now also fetches the
+  payment server-side. The TEST gateway can only complete
+  TEST-gateway orders, and real gateways cannot complete TEST orders.
+- **Atomic completion**: pending → paid is a compare-and-swap; unique
+  indexes on payment transaction + idempotency key mean one gateway
+  transaction settles at most one order. Webhook deliveries are
+  deduplicated by gateway event id. Double-complete is smoke-tested
+  concurrently.
+- **Setup takeover defence**: set a `SETUP_TOKEN` secret before first
+  visit and setup requires it. Without a token, setup is only open
+  for 30 minutes after first boot (recorded in KV + D1), rate-limited,
+  with an on-page warning; after that it locks until `SETUP_TOKEN` is
+  set. Exactly one admin can ever be created (unique index).
+- **TEST gateway guard**: enabling TEST MODE while a live gateway is
+  configured requires an explicit confirmation checkbox, with a
+  warning that anyone could then check out free. TEST orders are
+  segregated everywhere: dashboard/analytics/CSV revenue excludes
+  them, customer lifetime totals ignore them, and the orders list
+  filters/badges them (`?gateway=test`).
+- **Sensitive pages**: custom code, GTM, preset/custom pixels and
+  theme custom JS/CSS are stripped from checkout, thank-you, funnel,
+  download-confirmation and admin pages, and CSP is tightened per
+  surface (tracker origins and integration extras only on the
+  storefront; checkout keeps only the gateway/Turnstile origins it
+  needs).
+- **Step-up auth**: sensitive admin actions (gateway/email secret or
+  config changes, custom code, backup/data exports + import, API key
+  create/revoke, webhook secrets, refunds, password/2FA changes)
+  require the password to have been proved within 10 minutes;
+  otherwise a re-entry page (or `x-stepup-password` header for API
+  calls) gates the action.
+- **Download hardening**: grant redemption is an atomic conditional
+  update (concurrent downloads cannot exceed the cap), download
+  grants are mint-capped per order (thank-you reload farming stops
+  and flags the order), and signed thank-you links reject
+  far-future expiries as well as expired ones.
+- **Health endpoint**: public `GET /api/health` is now shallow
+  (`{ok, version}` only, no D1 reads — safe for external uptime
+  checks). Detailed health (migration level, configured summary)
+  requires an admin session or a `HEALTH_TOKEN` secret via
+  `x-health-token` / Bearer, at `/api/health?detail=1`.
+- **Ops needs-attention**: Admin → Ops opens with a needs-attention
+  panel — flagged orders with reasons, verified-but-unprocessed
+  webhooks, failed/stuck email outbox, cron heartbeat with staleness
+  warning. Queue/DLQ depth is not readable from inside the Worker;
+  the panel says so and points at the Cloudflare dashboard, and
+  poison queue messages are logged to the error log on their final
+  attempt. Every response carries `X-Request-Id`; structured JSON
+  request/error logs include it, and the error log shows it.
+- **Cache**: steady-state home/PDP cache HITs do zero D1 reads (KV
+  mirrors for cache version, setup state, demo flag, CSP extras and
+  geo rules; PDP early-HIT fast path) and say so via
+  `X-Shelfstack-D1: 0`. Personalised (geo/currency/preview) requests
+  still bypass.
+- **Password hashing**: PBKDF2-SHA256 raised to 600,000 iterations
+  with a versioned hash format; legacy 100k hashes still log in and
+  are rehashed transparently. Login/step-up only — expect a
+  noticeable but one-off CPU cost there (Workers Paid recommended
+  if login latency matters).
+- **CI**: GitHub Actions workflow (secret scan, typecheck, docs
+  check, migrations-from-scratch, full smoke against a local
+  Worker). One lean job, no artifacts — see the minutes/storage
+  caution in `docs/DEPLOYMENT.md`.
+- Version is single-sourced from code + `package.json`; the
+  `APP_VERSION` var in `wrangler.jsonc` is ignored so fork syncs
+  never conflict on it.
+
+Known limits: PayPal webhook verification calls PayPal's API, so a
+signed fake PayPal webhook cannot be smoked locally (binding is
+covered via the shared completion path + capture extraction; test
+against PayPal sandbox before relying on it). DLQ depth needs the
+Cloudflare dashboard. Dispute/chargeback handling and settlement
+reconciliation are not in this release — see `docs/ROADMAP.md`.
+
 ## 0.11.0 — World-class UI/UX overhaul v2 ("independent shop counter")
 
 - Design language in `docs/UI-AUDIT-V2.md` (24 expert lenses): warm

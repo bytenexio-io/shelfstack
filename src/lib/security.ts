@@ -52,12 +52,24 @@ export async function logError(
   path: string,
   method: string,
   status = 500,
+  requestId = "",
 ): Promise<void> {
+  const message = err instanceof Error ? err.message : String(err);
+  console.log(
+    JSON.stringify({
+      level: "error",
+      event: "error",
+      request_id: requestId || undefined,
+      method,
+      path,
+      status,
+      message: message.slice(0, 300),
+    }),
+  );
   try {
-    const message = err instanceof Error ? err.message : String(err);
     const stack = err instanceof Error ? (err.stack ?? "") : "";
     await env.DB.prepare(
-      "INSERT INTO error_log (id, message, stack, path, method, status) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO error_log (id, message, stack, path, method, status, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
       .bind(
         crypto.randomUUID(),
@@ -66,6 +78,7 @@ export async function logError(
         path.slice(0, 300),
         method,
         status,
+        requestId,
       )
       .run();
   } catch {
@@ -219,23 +232,59 @@ export interface CspExtrasInput {
   customCode?: boolean;
 }
 
+export type CspSurface = "storefront" | "sensitive" | "admin";
+
+export function cspSurfaceForPath(path: string): CspSurface {
+  if (path.startsWith("/admin") || path === "/setup") return "admin";
+  if (
+    /^\/(checkout|thank-you|funnel|download|free\/download|free\/confirm|test-checkout|recover|reorder)(\/|$)/.test(
+      path,
+    )
+  ) {
+    return "sensitive";
+  }
+  return "storefront";
+}
+
 export function contentSecurityPolicy(
   nonce: string,
   https: boolean,
   extras: CspExtrasInput = {},
+  surface: CspSurface = "storefront",
 ): string {
   const join = (base: string, more: string[] = []) =>
     [base, ...more].filter(Boolean).join(" ");
-  const custom = extras.customCode ? "https:" : "";
+  // Integration extras (GTM/pixels/custom code) never apply on
+  // sensitive or admin surfaces, whatever the caller computed.
+  const effectiveExtras = surface === "storefront" ? extras : {};
+  const custom = effectiveExtras.customCode ? "https:" : "";
+  const gatewayScripts =
+    surface === "admin"
+      ? "https://challenges.cloudflare.com"
+      : surface === "sensitive"
+        ? "https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
+        : "https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://connect.facebook.net https://challenges.cloudflare.com";
   const directives = [
     "default-src 'self'",
-    `script-src 'self' 'nonce-${nonce}' https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://connect.facebook.net https://challenges.cloudflare.com ${join("", extras.script)} ${custom}`.trim(),
+    `script-src 'self' 'nonce-${nonce}' ${gatewayScripts} ${join("", effectiveExtras.script)} ${custom}`.trim(),
     `style-src 'self' 'nonce-${nonce}'`,
     "style-src-attr 'unsafe-inline'",
-    `img-src 'self' data: blob: https://www.facebook.com https://www.paypalobjects.com https://checkout.razorpay.com https://api.razorpay.com ${join("", extras.img)} ${custom}`.trim(),
+    surface === "admin"
+      ? "img-src 'self' data: blob:"
+      : surface === "sensitive"
+        ? "img-src 'self' data: blob: https://www.paypalobjects.com https://checkout.razorpay.com https://api.razorpay.com"
+        : `img-src 'self' data: blob: https://www.facebook.com https://www.paypalobjects.com https://checkout.razorpay.com https://api.razorpay.com ${join("", effectiveExtras.img)} ${custom}`.trim(),
     "font-src 'self' data:",
-    `connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://www.facebook.com https://connect.facebook.net https://challenges.cloudflare.com ${join("", extras.connect)} ${custom}`.trim(),
-    `frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com https://www.facebook.com ${join("", extras.frame)}`.trim(),
+    surface === "admin"
+      ? "connect-src 'self' https://challenges.cloudflare.com"
+      : surface === "sensitive"
+        ? "connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
+        : `connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://www.facebook.com https://connect.facebook.net https://challenges.cloudflare.com ${join("", effectiveExtras.connect)} ${custom}`.trim(),
+    surface === "admin"
+      ? "frame-src https://challenges.cloudflare.com"
+      : surface === "sensitive"
+        ? "frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
+        : `frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com https://www.facebook.com ${join("", effectiveExtras.frame)}`.trim(),
     "form-action 'self' https://www.paypal.com https://www.sandbox.paypal.com https://api.razorpay.com https://checkout.razorpay.com https://checkout.stripe.com https://mercury.phonepe.com https://mercury-uat.phonepe.com",
     "frame-ancestors 'none'",
     "base-uri 'self'",
@@ -256,7 +305,12 @@ export function securityHeaders(
   const https = requestUrl.startsWith("https://");
   const path = new URL(requestUrl).pathname;
   const headers: Record<string, string> = {
-    "Content-Security-Policy": contentSecurityPolicy(nonce, https, extras),
+    "Content-Security-Policy": contentSecurityPolicy(
+      nonce,
+      https,
+      extras,
+      cspSurfaceForPath(path),
+    ),
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": path.startsWith("/admin")

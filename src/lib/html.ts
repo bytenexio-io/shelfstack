@@ -828,7 +828,26 @@ export function storePage(opts: {
   imageFallback?: boolean;
   /** Checkout: slim header, no distractions. */
   minimalChrome?: boolean;
+  /**
+   * Sensitive surface (checkout, thank-you, download, funnel):
+   * owner custom code/JS/CSS, GTM, GA4 and every pixel (Meta,
+   * preset, custom) are stripped, whatever the caller passed.
+   * PCI SAQ-A posture: no third-party/owner script near payment
+   * or delivery. Server-side purchase events still fire.
+   */
+  sensitive?: boolean;
 }): string {
+  if (opts.sensitive) {
+    opts = {
+      ...opts,
+      pixelId: "",
+      integrations: undefined,
+      metaEmailHash: undefined,
+      theme: opts.theme
+        ? { ...opts.theme, customJs: "", customJsEnabled: false, customCss: "" }
+        : opts.theme,
+    };
+  }
   const consentEnabled = opts.consentEnabled !== false;
   const banner = consentEnabled
     ? `<div class="consent-banner" id="shelfstack-consent" role="region" aria-label="Cookie consent" hidden>
