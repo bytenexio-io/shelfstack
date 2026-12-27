@@ -140,6 +140,7 @@ export const RATE_LIMITS = {
   funnel: { limit: 60, windowSeconds: 600 },
   recover: { limit: 30, windowSeconds: 3600 },
   licenseApi: { limit: 60, windowSeconds: 600 },
+  leadMagnet: { limit: 30, windowSeconds: 3600 },
 } as const;
 
 // ---------- CSRF ----------

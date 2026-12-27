@@ -690,3 +690,40 @@ Admin → Licenses, and fills automatically when you add keys).
   free all seats, set/clear expiry. A **full refund revokes** the
   order's keys and activations; a partial refund leaves them live,
   exactly like download grants.
+
+## Lead magnets (Admin → Leads)
+
+Create a product, set its type to **Lead magnet (free)**, price 0,
+attach the free file as the deliverable, and set it active. The
+landing page is `/free/<slug>` (store theme + the product's template);
+Admin → Leads shows a copy-paste embeddable form for other websites
+(it posts to the CORS-open `/api/free/<slug>/subscribe` endpoint and
+captures ref/UTM from the host page URL).
+
+- **Capture**: honeypot field, per-IP rate limit, and Turnstile when
+  enabled in Settings → Security (the embed snippet includes the
+  widget automatically then). Signup is **double opt-in**: a hashed,
+  48-hour confirm token is emailed; the link opens a confirm page
+  (mail-scanner safe) and confirming delivers signed download links
+  (72 hours, 5 downloads) on screen and by email. Resending rotates
+  the token. Duplicate signups never create a second lead.
+- **Sequence**: per magnet, steps with a delay in days after
+  confirmation (e.g. 0 / 1 / 3), editable subject/body with variables
+  `{{first_name}}`, `{{name}}`, `{{email}}`, `{{store_name}}`,
+  `{{magnet_title}}`, `{{magnet_url}}`, `{{product_title}}`,
+  `{{product_url}}`, `{{store_url}}`. Cron sends due steps every 15
+  minutes (or use "Run sequence check now"); each step sends at most
+  once per lead, through the marketing route, so the unsubscribe
+  link and suppression list always apply. Body links are
+  click-tracked. Set **Site URL** in Settings so cron-built links
+  point at your store.
+- **Stopping**: unsubscribing stops all sequence mail immediately.
+  Purchase stopping is per magnet (product form): any product, only
+  the related product, or never. Conversion is recorded on the lead
+  at their first paid order regardless of the stop rule.
+- **Analytics**: Admin → Leads shows views (consented visitors
+  only), opt-in rate, confirm rate, sequence sent/clicks and
+  conversions per magnet, plus the lead list with status/magnet/
+  search filters, CSV export and delete. An explicit cookie-consent
+  decline strips ref/UTM from the lead record and suppresses
+  analytics events for that lead.

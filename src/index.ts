@@ -22,6 +22,7 @@ import { simplePage } from "./lib/html";
 import { processOutboxMessage } from "./lib/email";
 import { getComplianceSettings, purgeOldEvents } from "./lib/compliance";
 import { runAbandonedRecovery } from "./lib/abandoned";
+import { runLeadSequences } from "./lib/leads";
 import { getIntegrations, integrationCspExtras } from "./lib/integrations";
 import { runAnalyticsRollup } from "./lib/analytics";
 import { store } from "./routes/store";
@@ -76,7 +77,7 @@ app.use("*", async (c, next) => {
   // whatever a handler set. Public pages (home/PDP/policy/sitemap/
   // robots/media) set their own cache headers in the store routes.
   if (
-    /^\/(admin|checkout|thank-you|funnel|download|test-checkout|recover|reorder|unsubscribe|setup)(\/|$)/.test(
+    /^\/(admin|checkout|thank-you|funnel|download|free|test-checkout|recover|reorder|unsubscribe|setup)(\/|$)/.test(
       c.req.path,
     ) ||
     c.req.path.startsWith("/api/")
@@ -439,6 +440,7 @@ export default {
         await purgeOldEvents(env, compliance.analyticsRetentionDays);
       }
       await runAbandonedRecovery(env, "").catch(() => undefined);
+      await runLeadSequences(env, "").catch(() => undefined);
       await runAnalyticsRollup(env).catch(() => undefined);
     } catch {
       // Cron failures must not crash the Worker; next run retries.

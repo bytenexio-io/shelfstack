@@ -58,6 +58,15 @@ import {
 } from "../lib/experiments";
 import { verifyRecoveryLink } from "../lib/abandoned";
 import {
+  confirmLead,
+  getMagnetBySlug,
+  isLeadMagnet,
+  markLeadsUnsubscribed,
+  resendConfirm,
+  signupLead,
+  verifyClick,
+} from "../lib/leads";
+import {
   phonepeCheckStatus,
   phonepeCreatePayment,
   phonepeV1Checksum,
@@ -174,6 +183,11 @@ interface ProductRow {
   availability_text: string;
   license_enabled: number;
   license_seats: number;
+  lead_magnet_enabled: number;
+  lead_headline: string;
+  lead_button_text: string;
+  lead_stop_mode: string;
+  lead_related_product_id: string | null;
   updated_at: string;
 }
 
@@ -524,11 +538,12 @@ store.get("/", async (c) => {
       let products = await kvCatalogGet<ProductRow[]>(c.env, version);
       if (!products) {
         const rows = await c.env.DB.prepare(
-          "SELECT * FROM products WHERE status = 'active' ORDER BY created_at DESC",
+          "SELECT * FROM products WHERE status = 'active' AND lead_magnet_enabled = 0 ORDER BY created_at DESC",
         ).all<ProductRow>();
         products = rows.results;
         await kvCatalogPut(c.env, version, products);
       }
+      products = products.filter((p) => !isLeadMagnet(p));
       const globalCd = await getCountdownForProduct(c.env, null);
       const firstImages = await firstImagesForProducts(c.env, products);
       const cards = (
@@ -634,8 +649,8 @@ store.get("/sitemap.xml", async (c) => {
       const ch = await chrome(c.env);
       const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
       const products = await c.env.DB.prepare(
-        "SELECT slug, updated_at FROM products WHERE status = 'active' ORDER BY updated_at DESC",
-      ).all<{ slug: string; updated_at: string }>();
+        "SELECT slug, updated_at, lead_magnet_enabled FROM products WHERE status = 'active' ORDER BY updated_at DESC",
+      ).all<{ slug: string; updated_at: string; lead_magnet_enabled: number }>();
       const policies = await c.env.DB.prepare(
         "SELECT slug, updated_at FROM policies ORDER BY slug",
       )
@@ -651,7 +666,7 @@ store.get("/sitemap.xml", async (c) => {
         `<url><loc>${esc(origin)}/</loc></url>`,
         ...products.results.map(
           (p) =>
-            `<url><loc>${esc(origin)}/p/${esc(p.slug)}</loc><lastmod>${lastmod(p.updated_at)}</lastmod></url>`,
+            `<url><loc>${esc(origin)}${p.lead_magnet_enabled ? "/free" : "/p"}/${esc(p.slug)}</loc><lastmod>${lastmod(p.updated_at)}</lastmod></url>`,
         ),
         ...policies.results.map(
           (p) =>
@@ -708,6 +723,7 @@ store.get("/p/:slug", async (c) => {
   if (p.status !== "active" && !isPreview) {
     return c.html(simplePage("Not found", "<h1>Product not found</h1>"), 404);
   }
+  if (isLeadMagnet(p) && !isPreview) return c.redirect(`/free/${p.slug}`);
   const template = isPreview
     ? previewTemplate
     : ["classic", "minimal", "bold"].includes(p.template)
@@ -1145,6 +1161,7 @@ store.get("/checkout/:slug", async (c) => {
     .bind(c.req.param("slug"))
     .first<ProductRow>();
   if (!p) return c.html(simplePage("Not found", "<h1>Product not found</h1>"), 404);
+  if (isLeadMagnet(p)) return c.redirect(`/free/${p.slug}`);
   c.header("Cache-Control", NO_STORE_CACHE_CONTROL);
   const ch = await chrome(c.env);
   const { name, pixelId, consentEnabled, turnstile, theme } = ch;
@@ -1368,6 +1385,9 @@ store.post("/api/checkout/quote", async (c) => {
     .bind(body.slug ?? "")
     .first<ProductRow>();
   if (!p) return c.json({ error: "Product not found." }, 404);
+  if (isLeadMagnet(p)) {
+    return c.json({ error: "This is a free lead magnet. Sign up on its download page instead of checking out." }, 400);
+  }
   const assignment = assignVariant(p, c.req.header("cookie"), false, false);
   const countdown = await getCountdownForProduct(c.env, p.id);
   const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
@@ -1417,6 +1437,9 @@ store.post("/api/checkout/create", async (c) => {
     .bind(body.slug ?? "")
     .first<ProductRow>();
   if (!p) return c.json({ error: "Product not found." }, 404);
+  if (isLeadMagnet(p)) {
+    return c.json({ error: "This is a free lead magnet. Sign up on its download page instead of checking out." }, 400);
+  }
   const gateway = body.gateway ?? "";
   if (body.termsAccepted !== true) {
     return c.json(
@@ -2256,6 +2279,7 @@ const ALLOWED_EVENTS = new Set([
   "checkout_start",
   "bump_shown",
   "bump_taken",
+  "lead_magnet_view",
 ]);
 
 store.post("/api/events", async (c) => {
@@ -2301,6 +2325,385 @@ store.post("/api/events", async (c) => {
     });
   }
   return c.json({ ok: true, recorded, dropped: events.length - recorded });
+});
+
+
+// ---------- lead magnets (Increment G) ----------
+//
+// Hosted landing page /free/:slug (theme-aware, template variants),
+// CORS-open subscribe/resend endpoints for the embeddable form,
+// scanner-safe double opt-in confirmation (GET shows a button, POST
+// confirms), signed free-file downloads, and click-tracking
+// redirects for sequence emails.
+
+const LEAD_CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "content-type",
+};
+
+function leadJson(
+  c: { json: (data: unknown, status?: number) => Response; header: (k: string, v: string) => void },
+  data: Record<string, unknown>,
+  status = 200,
+): Response {
+  for (const [k, v] of Object.entries(LEAD_CORS)) c.header(k, v);
+  return c.json(data, status as never);
+}
+
+store.get("/free/:slug", async (c) => {
+  const magnet = await getMagnetBySlug(c.env, c.req.param("slug"));
+  if (!magnet) {
+    return c.html(simplePage("Not found", "<h1>This free download is not available</h1>"), 404);
+  }
+  const ch = await chrome(c.env);
+  const { name, pixelId, consentEnabled, turnstile, theme } = ch;
+  const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
+  const subscribed = c.req.query("subscribed") === "1";
+  const headline = magnet.lead_headline || magnet.title;
+  const benefits = magnet.benefits.split("\n").map((b) => b.trim()).filter(Boolean);
+  const template = ["classic", "minimal", "bold"].includes(magnet.template)
+    ? magnet.template
+    : "classic";
+  const form = subscribed
+    ? `<div class="ok" style="display:block" role="status"><strong>Almost there.</strong> Check your inbox and click the confirmation link to get your free download.</div>`
+    : `<form id="lead-form" method="post" action="/api/free/${esc(magnet.slug)}/subscribe">
+        <label for="lead-name">Your name (optional)</label>
+        <input id="lead-name" name="name" autocomplete="name" maxlength="120">
+        <label for="lead-email">Email address</label>
+        <input id="lead-email" name="email" type="email" required autocomplete="email" placeholder="you@example.com">
+        <input type="text" name="website" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px" aria-hidden="true">
+        ${turnstileWidgetHtml(turnstile)}
+        <button class="btn" style="width:100%;margin-top:20px;font-size:17px;padding:15px" type="submit">${esc(magnet.lead_button_text || "Send me the free download")}</button>
+        <p class="muted" style="text-align:center">Free. We email a confirmation link first (double opt-in), then your download. Unsubscribe anytime.</p>
+        <div class="err" id="lead-err" role="alert"></div>
+        <div class="ok" id="lead-ok" role="status"></div>
+      </form>
+      <script>
+      (function(){
+        var form = document.getElementById('lead-form');
+        form.addEventListener('submit', function(e){
+          e.preventDefault();
+          var err = document.getElementById('lead-err');
+          var ok = document.getElementById('lead-ok');
+          err.style.display = 'none'; ok.style.display = 'none';
+          var consent = window.__shelfstackConsent ? __shelfstackConsent() : null;
+          var attr = window.__shelfstackAttr || {};
+          var q = new URLSearchParams(location.search);
+          var tracked = consent === 'accepted';
+          var data = {
+            email: document.getElementById('lead-email').value,
+            name: document.getElementById('lead-name').value,
+            website: form.website.value,
+            source: 'landing',
+            consent: consent,
+            ref: tracked ? (q.get('ref') || attr.ref || '') : '',
+            utm_source: tracked ? (q.get('utm_source') || attr.utm_source || '') : '',
+            utm_medium: tracked ? (q.get('utm_medium') || attr.utm_medium || '') : '',
+            utm_campaign: tracked ? (q.get('utm_campaign') || attr.utm_campaign || '') : ''
+          };
+          var ts = form.querySelector('[name="cf-turnstile-response"]');
+          if (ts) data.turnstileToken = ts.value;
+          fetch(form.action, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(data)})
+            .then(function(r){ return r.json().then(function(d){ return {status:r.status, d:d}; }); })
+            .then(function(res){
+              if (res.d.ok) { ok.textContent = res.d.message; ok.style.display = 'block'; form.reset(); }
+              else { err.textContent = res.d.error || 'Something went wrong. Please try again.'; err.style.display = 'block'; }
+            })
+            .catch(function(){ err.textContent = 'Something went wrong. Please try again.'; err.style.display = 'block'; });
+        });
+      })();
+      </script>`;
+  const inner = `
+    <span class="badge">Free download</span>
+    <h1 style="margin:14px 0 10px${template === "bold" ? ";font-size:42px" : ""}">${esc(headline)}</h1>
+    ${magnet.image_key ? `<img src="/media/${esc(magnet.image_key)}" alt="${esc(magnet.image_alt || magnet.title)}" width="1200" height="900" style="width:100%;height:auto;border-radius:14px;margin:10px 0">` : ""}
+    <div class="ss-richtext">${renderRichText(magnet.description)}</div>
+    ${benefits.length ? `<ul style="line-height:1.9;font-size:16px">${benefits.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}
+    ${form}`;
+  const body = template === "minimal"
+    ? `<main class="wrap" id="main" tabindex="-1" style="max-width:640px;padding-top:40px;padding-bottom:48px"><div class="card">${inner}</div></main>`
+    : template === "bold"
+      ? `<main class="wrap" id="main" tabindex="-1" style="max-width:760px;padding-top:28px;padding-bottom:48px"><div class="tpl-bold-hero">${inner}</div></main>`
+      : `<main class="wrap" id="main" tabindex="-1" style="max-width:680px;padding-top:40px;padding-bottom:48px"><div class="card">${inner}</div></main>`;
+  return c.html(
+    storePage({
+      title: `${headline} · ${name}`,
+      storeName: name,
+      pixelId,
+      consentEnabled,
+      theme,
+      ...chromeProps(ch),
+      preconnect: ch.preconnect,
+      extraHead: seoHead({
+        title: `${headline} · ${name}`,
+        description: richTextPlain(magnet.description, 160) || `Get ${magnet.title} free from ${name}.`,
+        canonical: `${origin}/free/${magnet.slug}`,
+      }),
+      body: `${body}
+<script>window.__shelfstackTrack && __shelfstackTrack('lead_magnet_view', {product_id: ${JSON.stringify(magnet.id)}});</script>`,
+    }),
+  );
+});
+
+async function leadRequestBody(c: {
+  req: {
+    header: (name: string) => string | undefined;
+    json: () => Promise<unknown>;
+    formData: () => Promise<FormData>;
+  };
+}): Promise<Record<string, unknown>> {
+  const contentType = c.req.header("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    return ((await c.req.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+  }
+  const form = await c.req.formData().catch(() => null);
+  const out: Record<string, unknown> = {};
+  if (form) for (const [k, v] of form.entries()) out[k] = String(v);
+  return out;
+}
+
+for (const action of ["subscribe", "resend"]) {
+  store.options(`/api/free/:slug/${action}`, (c) => c.body(null, 204, LEAD_CORS));
+}
+
+store.post("/api/free/:slug/subscribe", async (c) => {
+  if (await tooMany(c, "leadMagnet")) {
+    return leadJson(c, { ok: false, error: "Too many signups. Please wait and try again." }, 429);
+  }
+  const magnet = await getMagnetBySlug(c.env, c.req.param("slug"));
+  if (!magnet) return leadJson(c, { ok: false, error: "This free download is not available." }, 404);
+  const body = await leadRequestBody(c);
+  const wantsHtml = (c.req.header("accept") ?? "").includes("text/html") &&
+    !(c.req.header("content-type") ?? "").includes("application/json");
+  // Honeypot: real visitors never fill the hidden field. Answer with
+  // a fake success and create nothing, so bots learn nothing.
+  if (String(body.website ?? body.company_website ?? "").trim()) {
+    if (wantsHtml) return c.redirect(`/free/${magnet.slug}?subscribed=1`);
+    return leadJson(c, { ok: true, status: "pending", message: "Check your inbox to confirm your email." });
+  }
+  const email = String(body.email ?? "").trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    if (wantsHtml) return c.redirect(`/free/${magnet.slug}?error=email`);
+    return leadJson(c, { ok: false, error: "Enter a valid email address." }, 400);
+  }
+  const turnstile = await verifyTurnstile(
+    c.env,
+    String(body.turnstileToken ?? body["cf-turnstile-response"] ?? ""),
+    c.req.raw.headers,
+  );
+  if (!turnstile.ok) {
+    return leadJson(c, { ok: false, error: turnstile.detail }, 400);
+  }
+  // Cookie-consent respect: an explicit decline strips campaign
+  // attribution from the lead record.
+  const declined = body.consent === "declined" || body.consent === false || body.consent === "0";
+  const origin = new URL(c.req.url).origin;
+  const result = await signupLead(c.env, magnet, {
+    email,
+    name: String(body.name ?? ""),
+    source: String(body.source ?? "landing"),
+    ref: declined ? "" : String(body.ref ?? ""),
+    utm_source: declined ? "" : String(body.utm_source ?? ""),
+    utm_medium: declined ? "" : String(body.utm_medium ?? ""),
+    utm_campaign: declined ? "" : String(body.utm_campaign ?? ""),
+    consent: (body.consent as string | boolean | null) ?? null,
+    testExpiresInSeconds:
+      typeof body._test_expires_in_seconds === "number"
+        ? body._test_expires_in_seconds
+        : undefined,
+  }, origin);
+  if (wantsHtml) return c.redirect(`/free/${magnet.slug}?subscribed=1`);
+  return leadJson(c, {
+    ok: true,
+    status: result.status,
+    leadId: result.leadId,
+    message:
+      result.status === "already_confirmed"
+        ? "You are already confirmed — check your inbox for the download link."
+        : "Check your inbox and click the confirmation link to get your free download.",
+    ...(result.testConfirmUrl ? { testConfirmUrl: result.testConfirmUrl } : {}),
+  });
+});
+
+store.post("/api/free/:slug/resend", async (c) => {
+  if (await tooMany(c, "leadMagnet")) {
+    return leadJson(c, { ok: false, error: "Too many requests. Please wait and try again." }, 429);
+  }
+  const magnet = await getMagnetBySlug(c.env, c.req.param("slug"));
+  if (!magnet) return leadJson(c, { ok: false, error: "This free download is not available." }, 404);
+  const body = await leadRequestBody(c);
+  const email = String(body.email ?? "").trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    return leadJson(c, { ok: false, error: "Enter a valid email address." }, 400);
+  }
+  const result = await resendConfirm(
+    c.env, magnet, email, new URL(c.req.url).origin,
+  );
+  return leadJson(c, {
+    ok: true,
+    status: result.status,
+    message: "If that email signed up, a fresh confirmation link is on its way.",
+    ...(result.testConfirmUrl ? { testConfirmUrl: result.testConfirmUrl } : {}),
+  });
+});
+
+// Double opt-in confirmation. GET only shows a button (mail scanners
+// prefetch links); POST confirms and delivers the free file.
+store.get("/free/confirm/:token", async (c) => {
+  const token = c.req.param("token");
+  return c.html(
+    simplePage(
+      "Confirm your free download",
+      `<h1>Confirm your email</h1>
+       <p>Click below to confirm and get your free download. We will also email you the download links.</p>
+       <form method="post" action="/free/confirm/${esc(token)}">
+         <button class="btn" style="width:100%" type="submit">Confirm and get my free download</button>
+       </form>`,
+    ),
+  );
+});
+
+store.post("/free/confirm/:token", async (c) => {
+  if (await tooMany(c, "leadMagnet")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many attempts</h1><p>Please wait and try your link again.</p>"), 429);
+  }
+  const origin = new URL(c.req.url).origin;
+  const result = await confirmLead(c.env, c.req.param("token"), origin);
+  if (!result.ok) {
+    const resend = result.reason === "expired" && result.magnetSlug
+      ? `<p>This confirmation link has expired. Enter your email for a fresh one:</p>
+         <form id="resend-form" method="post" action="/api/free/${esc(result.magnetSlug)}/resend">
+           <label for="resend-email">Email address</label>
+           <input id="resend-email" name="email" type="email" required>
+           <button class="btn" style="width:100%;margin-top:16px" type="submit">Resend confirmation link</button>
+           <div class="ok" id="resend-ok" role="status"></div>
+         </form>
+         <script>
+         document.getElementById('resend-form').addEventListener('submit', function(e){
+           e.preventDefault();
+           fetch(this.action, {method:'POST', headers:{'content-type':'application/json'},
+             body: JSON.stringify({email: document.getElementById('resend-email').value})})
+             .then(function(r){ return r.json(); })
+             .then(function(d){ var ok = document.getElementById('resend-ok'); ok.textContent = d.message || 'Sent.'; ok.style.display = 'block'; });
+         });
+         </script>`
+      : `<p>This confirmation link is invalid or has already been used. Sign up again from the download page to get a fresh link.</p>`;
+    return c.html(
+      simplePage("Confirmation link problem", `<h1>${result.reason === "expired" ? "Link expired" : "Invalid link"}</h1>${resend}`),
+      result.reason === "expired" ? 410 : 400,
+    );
+  }
+  const ch = await chrome(c.env);
+  return c.html(
+    storePage({
+      title: "Your free download",
+      storeName: ch.name,
+      pixelId: ch.pixelId,
+      consentEnabled: ch.consentEnabled,
+      theme: ch.theme,
+      ...chromeProps(ch),
+      preconnect: ch.preconnect,
+      extraHead: '<meta name="robots" content="noindex,nofollow">',
+      body: `<main class="wrap" id="main" tabindex="-1" style="max-width:640px;padding-top:40px;padding-bottom:48px">
+        <div class="card" style="text-align:center">
+          <span class="badge">Confirmed</span>
+          <h1 style="margin:14px 0 8px">Your free download is ready</h1>
+          <p class="muted">${esc(result.magnet.title)} · links also sent to ${esc(result.lead.email)}</p>
+          ${result.links.length
+            ? result.links.map((l) => `<p><a class="btn" style="width:100%" href="${esc(l.url)}">⬇ Download ${esc(l.filename)}</a></p>`).join("")
+            : "<p>Your file is being prepared — it will arrive by email shortly.</p>"}
+          <p class="muted">Links are valid for 72 hours, up to 5 downloads each.</p>
+        </div>
+      </main>`,
+    }),
+  );
+});
+
+store.get("/free/download/:token", async (c) => {
+  if (await tooMany(c, "download")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many download attempts</h1><p>Please wait and try your link again.</p>"), 429);
+  }
+  const tokenHash = await sha256Hex(c.req.param("token"));
+  const grant = await c.env.DB.prepare(
+    `SELECT g.id, g.max_downloads, g.download_count, g.expires_at, g.revoked_at,
+            f.r2_key, f.filename, f.content_type
+     FROM lead_download_grants g
+     JOIN product_files f ON f.id = g.product_file_id
+     WHERE g.token_hash = ?`,
+  )
+    .bind(tokenHash)
+    .first<{
+      id: string; max_downloads: number; download_count: number;
+      expires_at: string; revoked_at: string | null;
+      r2_key: string; filename: string; content_type: string;
+    }>();
+  if (!grant) return c.html(simplePage("Invalid link", "<h1>Download link not found</h1>"), 404);
+  if (grant.revoked_at) {
+    return c.html(simplePage("Not available", "<h1>This download is no longer available</h1>"), 403);
+  }
+  if (grant.expires_at < new Date().toISOString().slice(0, 19).replace("T", " ")) {
+    return c.html(simplePage("Link expired", "<h1>Download link expired</h1><p>Sign up again on the download page for a fresh link.</p>"), 410);
+  }
+  if (grant.download_count >= grant.max_downloads) {
+    return c.html(simplePage("Limit reached", "<h1>Download limit reached</h1><p>Sign up again on the download page for a fresh link.</p>"), 410);
+  }
+  const obj = await c.env.FILES.get(grant.r2_key);
+  if (!obj) return c.html(simplePage("File missing", "<h1>File not found</h1><p>Contact support.</p>"), 404);
+  await c.env.DB.prepare(
+    "UPDATE lead_download_grants SET download_count = download_count + 1 WHERE id = ?",
+  ).bind(grant.id).run();
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": grant.content_type,
+      "Content-Disposition": `attachment; filename="${grant.filename.replaceAll('"', "")}"`,
+      "Cache-Control": "private, no-store",
+    },
+  });
+});
+
+// Sequence email click tracking: signed redirect, counts the click
+// on the send row, analytics event only with the lead's consent.
+store.get("/r/lead/:sendId", async (c) => {
+  const sendId = c.req.param("sendId");
+  const target = c.req.query("u") ?? "";
+  const sig = c.req.query("sig") ?? "";
+  if (!(await verifyClick(c.env, sendId, target, sig))) {
+    return c.html(simplePage("Invalid link", "<h1>This link is invalid</h1>"), 400);
+  }
+  const send = await c.env.DB.prepare(
+    `SELECT s.id, s.product_id, l.consent_given, l.ref, l.utm_source,
+            l.utm_medium, l.utm_campaign, l.id AS lead_id
+     FROM lead_sequence_sends s JOIN leads l ON l.id = s.lead_id
+     WHERE s.id = ?`,
+  )
+    .bind(sendId)
+    .first<{
+      id: string; product_id: string; consent_given: number | null;
+      ref: string; utm_source: string; utm_medium: string;
+      utm_campaign: string; lead_id: string;
+    }>();
+  if (send) {
+    await c.env.DB.prepare(
+      `UPDATE lead_sequence_sends SET click_count = click_count + 1,
+         first_clicked_at = COALESCE(first_clicked_at, datetime('now')),
+         last_clicked_at = datetime('now')
+       WHERE id = ?`,
+    ).bind(sendId).run();
+    const compliance = await getComplianceSettings(c.env);
+    if (!compliance.consentBannerEnabled || send.consent_given === 1) {
+      await recordEvent(c.env, {
+        event_type: "lead_sequence_click",
+        product_id: send.product_id,
+        attribution: {
+          ref: send.ref, utm_source: send.utm_source,
+          utm_medium: send.utm_medium, utm_campaign: send.utm_campaign,
+        },
+        meta: { lead_id: send.lead_id, send_id: sendId },
+      }).catch(() => undefined);
+    }
+  }
+  return c.redirect(target, 302);
 });
 
 // ---------- policy pages ----------
@@ -2477,6 +2880,7 @@ store.post("/unsubscribe", async (c) => {
   )
     .bind(email)
     .run();
+  await markLeadsUnsubscribed(c.env, email);
   return c.html(
     simplePage(
       "Unsubscribed",

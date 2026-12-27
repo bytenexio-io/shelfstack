@@ -31,6 +31,7 @@ import {
   ensureLicenseAssignments,
   listOrderLicenseKeys,
 } from "./licenses";
+import { convertLeadsForOrder } from "./leads";
 import {
   ensureFunnelSession,
   funnelUrl,
@@ -362,6 +363,7 @@ export async function completeOrder(
     // License assignment is idempotent; a retry after a crash between
     // payment and assignment fills any missing slots.
     await ensureLicenseAssignments(env, order).catch(() => undefined);
+    await convertLeadsForOrder(env, order).catch(() => undefined);
     return { alreadyPaid: true, order: (await getOrder(env, orderId)) ?? order };
   }
 
@@ -483,6 +485,7 @@ export async function completeOrder(
   }
   // Server-side Purchase: Meta CAPI + GA4 Measurement Protocol,
   // consent-gated, deduped, health-logged (lib/integrations.ts).
+  await convertLeadsForOrder(env, paidOrder).catch(() => undefined);
   await dispatchServerPurchase(env, paidOrder).catch(() => undefined);
   return { alreadyPaid: false, order: paidOrder };
 }

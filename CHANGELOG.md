@@ -3,6 +3,50 @@
 All notable changes to Shelfstack are documented here. The project is in
 private development; versions are pre-1.0 and may change without notice.
 
+## 0.7.0 — Increment G: Lead magnet funnel
+
+- Lead magnet product type (product form: headline, button text,
+  stop-on-purchase rule any/related/never, related product; free
+  file = deliverable files). Magnets are hidden from the storefront
+  grid, `/p/<slug>` and checkout redirect to the landing page, and
+  quote/checkout creation reject them.
+- Hosted landing page `/free/<slug>` (store theme, classic/minimal/
+  bold templates, benefits, consent-gated view tracking) plus a
+  copy-paste embeddable form snippet in Admin → Leads posting to the
+  CORS-open subscribe endpoint (UTM/ref captured from the host page).
+- Capture: honeypot (fake success, nothing stored), per-IP rate
+  limit, optional Turnstile. Double opt-in with SHA-256-hashed
+  48-hour confirm tokens (scanner-safe confirm page, resend rotates
+  the token); duplicate signups are idempotent per magnet + email;
+  unsubscribed leads must confirm again before marketing resumes.
+- Instant delivery after confirmation: signed download grants
+  (72 hours, 5 downloads, hashed tokens) shown on the confirm page
+  and emailed. Leads table records email, magnet, source/ref/UTM,
+  status (pending/confirmed/unsubscribed/converted) and timestamps;
+  Admin → Leads lists/filters/searches them, exports CSV
+  (formula-injection guarded, auth-required) and deletes leads.
+- Automated sequence per magnet: configurable steps (delay days,
+  editable subject/body, template variables), sent by cron or the
+  admin runner through the marketing provider route — signed
+  unsubscribe link and suppression list always applied, links
+  click-tracked via signed redirects. Each step sends at most once
+  per lead. Unsubscribe stops everything; purchase stops per the
+  magnet rule. Lead-to-customer conversion is stamped on the first
+  paid order from the lead email.
+- Analytics per magnet: landing views (consented only), opt-in rate,
+  confirm rate, sequence sent/clicks, conversions. Server events
+  respect the lead's cookie consent; an explicit decline strips
+  campaign attribution from the lead record.
+- Backup export/import round-trips magnet settings and sequence
+  steps (leads are personal data: CSV export only). Customer data
+  export includes lead signups; anonymisation scrubs them.
+- Migration `0009_increment_g.sql`. Nothing is seeded.
+- Smoke suite extended from 356 to 390 checks (landing/honeypot/CORS,
+  double opt-in expiry/resend/single-use, duplicate signup, signed
+  free download, sequence scheduling/no-double-send, click tracking,
+  unsubscribe + any/related purchase stop rules, conversion, CSV
+  auth/filter/delete, analytics, backup round-trip).
+
 ## 0.6.0 — Increment F: Geo/PPP pricing + license keys
 
 - Geo/PPP pricing (Admin → Geo pricing): per-product or store-wide

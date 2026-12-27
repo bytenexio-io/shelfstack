@@ -302,6 +302,7 @@ export function adminPage(opts: {
     ["coupons", "/admin/coupons", "Coupons"],
     ["pricing", "/admin/pricing", "Geo pricing"],
     ["licenses", "/admin/licenses", "Licenses"],
+    ["leads", "/admin/leads", "Leads"],
     ["theme", "/admin/theme", "Theme"],
     ["testimonials", "/admin/testimonials", "Testimonials"],
     ["countdowns", "/admin/countdowns", "Countdowns"],

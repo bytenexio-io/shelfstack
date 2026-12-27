@@ -31,6 +31,12 @@
 // constraint, bump + funnel geo prices, revenue by country) and
 // license keys (pool generate/import, assignment uniqueness, seats,
 // checksum, revoke/reissue, expiry, pending fill, refund revocation).
+// Increment G: lead magnets (landing, honeypot, CORS embed endpoint,
+// double opt-in confirm/expiry/resend/single-use, duplicate signup,
+// signed free download, sequence 0/1/3 scheduling + no double-send,
+// click tracking + open-redirect guard, unsubscribe/purchase stop
+// rules incl. related, conversion tracking, CSV auth/filter/delete,
+// analytics, backup round-trip).
 // Milestone A: policy pages + footer links + admin edit, terms acceptance
 // (rejection + recorded version/hash), cookie-consent gating (banner
 // markup, pixel loader, server event drop), tax math both modes with exact
@@ -233,7 +239,7 @@ check("security headers present (nosniff, frame, referrer, permissions)",
   (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
 const health2 = await (await req("/api/health", { auth: false })).json();
 check("extended health: migration level + configured summary, no secrets",
-  health2.ok === true && String(health2.migrationLevel).includes("0008") &&
+  health2.ok === true && String(health2.migrationLevel).includes("0009") &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -2589,6 +2595,288 @@ check("audit log records geo + license actions",
     .every((action) => auditF.includes(action)));
 // Clear any switcher cookie state in the jar for later checks.
 await req("/currency?currency=auto&next=/", { auth: false });
+
+
+// ---------- Increment G: lead magnet funnel ----------
+const magnet = await createProduct({
+  title: `Free Starter Guide ${runId}`, slug: `free-guide-${runId}`,
+  description: "A free starter guide.", benefits: "Quick wins\nChecklist",
+  price: "0.00", currency: "USD", status: "active",
+  product_type: "lead_magnet",
+  lead_headline: `Get the free starter guide ${runId}`,
+  lead_button_text: "Send my free guide",
+  lead_stop_mode: "any", lead_related_product_id: main.id,
+}, "FREE GUIDE FILE CONTENT");
+check("lead magnet product created", magnet.status === 302 && Boolean(magnet.id));
+const landing = await (await req(`/free/free-guide-${runId}?ref=smoke-reel&utm_source=instagram`, { auth: false })).text();
+check("landing page renders headline, form, honeypot, consent-gated view tracking",
+  landing.includes(`Get the free starter guide ${runId}`) &&
+  landing.includes('id="lead-form"') && landing.includes('name="website"') &&
+  landing.includes("lead_magnet_view") && landing.includes("Send my free guide"));
+const homeAfterMagnet = await (await req("/", { auth: false })).text();
+check("lead magnet hidden from storefront grid",
+  !homeAfterMagnet.includes(`Free Starter Guide ${runId}`));
+const magnetPdp = await req(`/p/free-guide-${runId}`, { auth: false });
+check("magnet PDP redirects to landing page",
+  magnetPdp.status === 302 &&
+  (magnetPdp.headers.get("location") ?? "").includes(`/free/free-guide-${runId}`));
+const magnetCheckout = await req("/api/checkout/create", {
+  auth: false, method: "POST",
+  // Distinct test IP: the suite is near the checkout-create limit.
+  headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+  body: JSON.stringify({
+    slug: `free-guide-${runId}`, email: "magnet-buyer@example.com",
+    gateway: "test", termsAccepted: true,
+    idempotencyKey: `smoke-${runId}-magnet-checkout`,
+  }),
+});
+check("lead magnet cannot be checked out", magnetCheckout.status === 400);
+const viewEvent = await (await req("/api/events", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    consent: true,
+    events: [{ event_type: "lead_magnet_view", product_id: magnet.id, session_id: `smoke-${runId}`, ref: "smoke-reel" }],
+  }),
+})).json();
+const viewNoConsent = await (await req("/api/events", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    consent: false,
+    events: [{ event_type: "lead_magnet_view", product_id: magnet.id, session_id: `smoke-${runId}-nc` }],
+  }),
+})).json();
+check("landing view recorded with consent, dropped without",
+  viewEvent.recorded === 1 && viewNoConsent.recorded === 0 && viewNoConsent.dropped === 1);
+
+async function leadSubscribe(slug, payload) {
+  const res = await req(`/api/free/${slug}/subscribe`, {
+    auth: false, method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return { status: res.status, headers: res.headers, json: await res.json().catch(() => ({})) };
+}
+async function leadConfirm(confirmUrl) {
+  const path = new URL(confirmUrl, base).pathname;
+  const page = await req(path, { auth: false });
+  const pageText = await page.text();
+  const res = await req(path, {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({}),
+  });
+  return { pageStatus: page.status, pageText, status: res.status, text: await res.text() };
+}
+async function leadsCsv(query = "") {
+  const res = await req(`/admin/leads/export.csv${query}`);
+  return { status: res.status, text: await res.text() };
+}
+async function buyLead(slug, email, ip) {
+  const create = await (await fetch(`${base}/api/checkout/create`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      slug, email, gateway: "test", termsAccepted: true, consent: "accepted",
+      idempotencyKey: `smoke-${runId}-${Math.random().toString(36).slice(2)}`,
+    }),
+  })).json();
+  const complete = await fetch(`${base}/api/checkout/test-complete`, {
+    method: "POST", redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": ip },
+    body: new URLSearchParams({ orderId: create.orderId }),
+  });
+  return { create, status: complete.status };
+}
+async function sequenceRun(simulateDaysAhead) {
+  const res = await req("/admin/api/leads/run-sequence", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ simulateDaysAhead }),
+  });
+  return res.json();
+}
+
+const corsPreflight = await fetch(`${base}/api/free/free-guide-${runId}/subscribe`, {
+  method: "OPTIONS", redirect: "manual",
+});
+check("subscribe endpoint answers CORS preflight for embeds",
+  corsPreflight.status === 204 &&
+  corsPreflight.headers.get("access-control-allow-origin") === "*");
+const honeypot = await leadSubscribe(`free-guide-${runId}`, {
+  email: "honeypot-bot@example.com", website: "http://spam.example",
+});
+const honeypotCsv = await leadsCsv("?q=honeypot-bot@example.com");
+check("honeypot signup fake-succeeds and stores nothing",
+  honeypot.status === 200 && honeypot.json.ok === true &&
+  !honeypotCsv.text.includes("honeypot-bot@example.com"));
+const badLeadEmail = await leadSubscribe(`free-guide-${runId}`, { email: "not-an-email" });
+check("invalid lead email rejected", badLeadEmail.status === 400);
+
+const lead1 = await leadSubscribe(`free-guide-${runId}`, {
+  email: "lead1@example.com", name: "Lead One", source: "landing",
+  consent: "accepted", ref: "smoke-reel", utm_source: "instagram",
+  utm_medium: "reel", utm_campaign: "launch",
+});
+check("signup creates pending lead with confirm link (test mode)",
+  lead1.status === 200 && lead1.json.status === "pending" &&
+  Boolean(lead1.json.leadId) && Boolean(lead1.json.testConfirmUrl));
+const lead1Dup = await leadSubscribe(`free-guide-${runId}`, {
+  email: "lead1@example.com", source: "landing", consent: "accepted",
+});
+const lead1Csv = await leadsCsv("?q=lead1@example.com");
+check("duplicate pending signup is idempotent (one lead row)",
+  lead1Dup.json.status === "already_pending" &&
+  lead1Dup.json.leadId === lead1.json.leadId &&
+  lead1Csv.text.split("lead1@example.com").length === 2 &&
+  lead1Csv.text.includes("smoke-reel") && lead1Csv.text.includes("instagram"));
+
+// Expired + invalid confirm tokens, resend rotation.
+const expiredLead = await leadSubscribe(`free-guide-${runId}`, {
+  email: "lead-expired@example.com", _test_expires_in_seconds: -60,
+});
+const expiredConfirm = await leadConfirm(expiredLead.json.testConfirmUrl);
+check("expired confirm token rejected with 410",
+  expiredConfirm.status === 410 && expiredConfirm.text.includes("Link expired"));
+const invalidConfirm = await leadConfirm(`${base}/free/confirm/${"b".repeat(64)}`);
+check("invalid confirm token rejected", invalidConfirm.status === 400);
+const resent = await (await req(`/api/free/free-guide-${runId}/resend`, {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ email: "lead-expired@example.com" }),
+})).json();
+const oldTokenConfirm = await leadConfirm(expiredLead.json.testConfirmUrl);
+check("resend rotates token (old link dead, new link issued)",
+  Boolean(resent.testConfirmUrl) &&
+  resent.testConfirmUrl !== expiredLead.json.testConfirmUrl &&
+  oldTokenConfirm.status === 400);
+
+// Confirm lead1 end-to-end (GET is scanner-safe, POST confirms).
+const confirm1 = await leadConfirm(lead1Dup.json.testConfirmUrl);
+const downloadMatch = confirm1.text.match(/href="(?:https?:\/\/[^"]+)?(\/free\/download\/[a-f0-9]+)"/);
+check("confirm page is scanner-safe and POST delivers download links",
+  confirm1.pageText.includes("Confirm and get my free download") &&
+  confirm1.status === 200 && confirm1.text.includes("Your free download is ready") &&
+  Boolean(downloadMatch));
+const freeDownload = await req(downloadMatch[1], { auth: false });
+check("free file downloads via signed grant",
+  freeDownload.status === 200 &&
+  (await freeDownload.text()).includes("FREE GUIDE FILE CONTENT"));
+const confirmAgain = await leadConfirm(lead1Dup.json.testConfirmUrl);
+check("confirm token is single-use", confirmAgain.status === 400);
+const lead1After = await leadSubscribe(`free-guide-${runId}`, {
+  email: "lead1@example.com",
+});
+check("duplicate signup after confirmation reports already_confirmed",
+  lead1After.json.status === "already_confirmed");
+
+// Sequence steps 0/1/3 + admin page (analytics, embed snippet).
+for (const [delay, subject] of [[0, "Welcome {{first_name}}"], [1, "Day 1 tips"], [3, "Day 3: ready for more?"]]) {
+  const res = await postForm("/admin/leads/steps", {
+    product_id: magnet.id, delay_days: String(delay), subject,
+    body: `Hi {{first_name}},\n\nAbout {{magnet_title}} from {{store_name}}.\n\nNext step: {{product_url}}`,
+    active: "1",
+  });
+  if (res.status !== 302) check(`sequence step day ${delay} created`, false, `status ${res.status}`);
+}
+const leadsAdmin = await (await req("/admin/leads")).text();
+check("admin leads shows analytics, embed snippet and steps",
+  leadsAdmin.includes("Lead magnet analytics") &&
+  leadsAdmin.includes("Opt-in rate") && leadsAdmin.includes("Confirm rate") &&
+  leadsAdmin.includes("shelfstack-lead-form") &&
+  leadsAdmin.includes(`/api/free/free-guide-${runId}/subscribe`) &&
+  leadsAdmin.includes("Day 3: ready for more?") &&
+  leadsAdmin.includes("lead1@example.com"));
+
+const seqRun0 = await sequenceRun(0);
+check("sequence day 0 sends on confirmation day",
+  seqRun0.links.some((l) => l.leadId === lead1.json.leadId));
+const seqRun0Again = await sequenceRun(0);
+check("sequence step never double-sends",
+  !seqRun0Again.links.some((l) => l.leadId === lead1.json.leadId));
+const clickRes = await req(new URL(seqRun0.links[0].clickUrl, base).pathname +
+  new URL(seqRun0.links[0].clickUrl, base).search, { auth: false });
+check("sequence click tracking redirects to the product",
+  clickRes.status === 302 &&
+  (clickRes.headers.get("location") ?? "").includes(`/p/cookbook-${runId}`));
+const badClick = await req(`/r/lead/${seqRun0.links[0].sendId}?u=${encodeURIComponent("https://evil.example.com")}&sig=${"c".repeat(64)}`, { auth: false });
+check("click redirect rejects unsigned targets (no open redirect)",
+  badClick.status === 400);
+
+// Lead2 confirms, gets day 0+1, unsubscribes, then must stop.
+const lead2 = await leadSubscribe(`free-guide-${runId}`, { email: "lead2@example.com" });
+await leadConfirm(lead2.json.testConfirmUrl);
+const seqRun1 = await sequenceRun(1);
+check("sequence day 1 sends after one day (both leads)",
+  seqRun1.links.filter((l) => l.leadId === lead1.json.leadId).length === 1 &&
+  seqRun1.links.filter((l) => l.leadId === lead2.json.leadId).length === 2);
+await postForm(`/admin/leads/${lead2.json.leadId}/unsubscribe`, {});
+
+// Lead3 buys before day 3: purchase (stop=any) stops the sequence.
+const lead3 = await leadSubscribe(`free-guide-${runId}`, { email: "lead3@example.com" });
+await leadConfirm(lead3.json.testConfirmUrl);
+await buyLead(`cookbook-${runId}`, "lead3@example.com", "203.0.113.11");
+const seqRun10 = await sequenceRun(10);
+check("unsubscribe and purchase both stop later sequence steps",
+  seqRun10.links.some((l) => l.leadId === lead1.json.leadId) &&
+  !seqRun10.links.some((l) => l.leadId === lead2.json.leadId) &&
+  !seqRun10.links.some((l) => l.leadId === lead3.json.leadId),
+  JSON.stringify(seqRun10.links.map((l) => l.leadId)));
+const lead3Csv = await leadsCsv("?q=lead3@example.com");
+check("lead-to-customer conversion tracked on purchase",
+  lead3Csv.text.includes('"converted"'));
+
+// Related-product stop rule on a second magnet.
+const magnet2 = await createProduct({
+  title: `Free Checklist ${runId}`, slug: `free-checklist-${runId}`,
+  description: "A free checklist.", price: "0.00", currency: "USD",
+  status: "active", product_type: "lead_magnet",
+  lead_stop_mode: "related", lead_related_product_id: bump.id,
+}, "FREE CHECKLIST CONTENT");
+await postForm("/admin/leads/steps", {
+  product_id: magnet2.id, delay_days: "0", subject: "Checklist welcome",
+  body: "Hi {{first_name}}, your checklist tips. {{product_url}}", active: "1",
+});
+const lead4 = await leadSubscribe(`free-checklist-${runId}`, { email: "lead4@example.com" });
+await leadConfirm(lead4.json.testConfirmUrl);
+await buyLead(`cookbook-${runId}`, "lead4@example.com", "203.0.113.12"); // unrelated purchase
+const lead5 = await leadSubscribe(`free-checklist-${runId}`, { email: "lead5@example.com" });
+await leadConfirm(lead5.json.testConfirmUrl);
+await buyLead(`companion-${runId}`, "lead5@example.com", "203.0.113.13"); // related purchase
+const seqRelated = await sequenceRun(0);
+check("related stop rule: unrelated purchase keeps sequence, related stops it",
+  seqRelated.links.some((l) => l.leadId === lead4.json.leadId) &&
+  !seqRelated.links.some((l) => l.leadId === lead5.json.leadId));
+
+// CSV export auth + filters + delete.
+const csvUnauth = await req("/admin/leads/export.csv", { auth: false });
+check("leads CSV export requires admin auth",
+  csvUnauth.status === 302 &&
+  (csvUnauth.headers.get("location") ?? "").includes("/admin/login"));
+const csvUnsub = await leadsCsv("?status=unsubscribed");
+check("leads CSV filters by status",
+  csvUnsub.text.includes("lead2@example.com") &&
+  !csvUnsub.text.includes("lead1@example.com") &&
+  csvUnsub.text.startsWith("email,name,magnet,status"));
+const leadDel = await leadSubscribe(`free-guide-${runId}`, { email: "lead-delete@example.com" });
+await postForm(`/admin/leads/${leadDel.json.leadId}/delete`, {});
+const csvDeleted = await leadsCsv("?q=lead-delete@example.com");
+check("admin can delete a lead", !csvDeleted.text.includes("lead-delete@example.com"));
+
+// Analytics numbers + backup round-trip + audit.
+const leadsAdminAfter = await (await req("/admin/leads")).text();
+const magnetRow = leadsAdminAfter.split(`Free Starter Guide ${runId}`)[1]?.slice(0, 600) ?? "";
+check("analytics counts views, leads, sequence sent/clicks, conversions",
+  /<td>[1-9]\d*<\/td>/.test(magnetRow) && leadsAdminAfter.includes("Sequence sent"));
+const backupG = JSON.parse(await (await req("/admin/data/export.json")).text());
+check("backup includes magnet config + sequence steps, excludes leads",
+  backupG.products.some((p) => p.slug === `free-guide-${runId}` && p.product_type === "lead_magnet") &&
+  Array.isArray(backupG.lead_sequence_steps) && backupG.lead_sequence_steps.length >= 4 &&
+  !("leads" in backupG));
+const importG = await doImport(backupG);
+check("backup re-import upserts lead sequence steps",
+  importG.json.counts.leadStepsUpserted >= 4,
+  JSON.stringify(importG.json.counts));
+const auditG = await (await req("/admin/security/audit")).text();
+check("audit log records lead actions",
+  ["lead_step_created", "lead_sequence_run", "leads_csv_export", "lead_deleted"]
+    .every((action) => auditG.includes(action)));
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

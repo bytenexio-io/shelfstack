@@ -304,7 +304,7 @@ export function registerAdminOps(admin: Admin): void {
   });
 
   admin.get("/admin/data/export.json", async (c) => {
-    const [products, orders, customers, coupons, policies, settingsRows, testimonials, countdowns, pages, customPixels, productImages, geoRules, exchangeRates] =
+    const [products, orders, customers, coupons, policies, settingsRows, testimonials, countdowns, pages, customPixels, productImages, geoRules, exchangeRates, leadSteps] =
       await Promise.all([
         c.env.DB.prepare("SELECT * FROM products ORDER BY created_at").all<Record<string, unknown>>(),
         c.env.DB.prepare("SELECT * FROM orders ORDER BY created_at").all<Record<string, unknown>>(),
@@ -319,6 +319,7 @@ export function registerAdminOps(admin: Admin): void {
         c.env.DB.prepare("SELECT * FROM product_images ORDER BY product_id, sort_order").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
         c.env.DB.prepare("SELECT * FROM geo_pricing_rules ORDER BY created_at").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
         c.env.DB.prepare("SELECT * FROM exchange_rates ORDER BY from_currency, to_currency").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
+        c.env.DB.prepare("SELECT * FROM lead_sequence_steps ORDER BY product_id, delay_days, sort_order").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
       ]);
     const slugById = new Map(products.results.map((p) => [String(p.id), String(p.slug)]));
     const settings: Record<string, string> = {};
@@ -353,6 +354,7 @@ export function registerAdminOps(admin: Admin): void {
           downsell_product_slug: slugOf(p.downsell_product_id),
           upsell2_product_slug: slugOf(p.upsell2_product_id),
           cross_sell_product_slug: slugOf(p.cross_sell_product_id),
+          lead_related_product_slug: slugOf(p.lead_related_product_id),
         };
       }),
       // Saved-instrument token IDs are credential-like: never exported.
@@ -389,8 +391,14 @@ export function registerAdminOps(admin: Admin): void {
         product_slug: r.product_id ? (slugById.get(String(r.product_id)) ?? null) : null,
       })),
       exchange_rates: exchangeRates.results,
+      // Sequence step definitions only; leads themselves are personal
+      // data and are exported separately as CSV from Admin -> Leads.
+      lead_sequence_steps: leadSteps.results.map((s) => ({
+        ...s,
+        product_slug: slugById.get(String(s.product_id)) ?? null,
+      })),
       settings,
-      note: "Secrets (gateway/email/Turnstile credentials, GA4 API secret, Meta CAPI token, 2FA) and license keys (encrypted at rest, credential-like) are intentionally excluded. Import restores products, coupons, testimonials, countdowns, custom pages, custom pixels, geo pricing rules and exchange rates. Product image files live in R2 and are not imported.",
+      note: "Secrets (gateway/email/Turnstile credentials, GA4 API secret, Meta CAPI token, 2FA) and license keys (encrypted at rest, credential-like) are intentionally excluded. Import restores products, coupons, testimonials, countdowns, custom pages, custom pixels, geo pricing rules, exchange rates and lead sequence steps. Product image files live in R2 and are not imported.",
     };
     await audit(c.env, actor(c), "backup_export", `${products.results.length} products, ${orders.results.length} orders`);
     c.header(
@@ -467,6 +475,7 @@ export function registerAdminOps(admin: Admin): void {
       customPixelsCreated: 0, customPixelsSkipped: 0,
       geoRulesUpserted: 0, geoRulesSkipped: 0,
       exchangeRatesUpserted: 0, exchangeRatesSkipped: 0,
+      leadStepsUpserted: 0, leadStepsSkipped: 0,
     };
     const str = (v: unknown, max = 10000) => String(v ?? "").slice(0, max);
     const int = (v: unknown) => {
@@ -493,7 +502,7 @@ export function registerAdminOps(admin: Admin): void {
         status,
         p.bump_price_minor === null || p.bump_price_minor === undefined ? null : int(p.bump_price_minor),
         str(p.bump_headline, 300), str(p.image_alt, 300),
-        str(p.product_type) === "bundle" ? "bundle" : "standard",
+        ["bundle", "lead_magnet"].includes(str(p.product_type)) ? str(p.product_type) : "standard",
         p.upsell_price_minor === null || p.upsell_price_minor === undefined ? null : int(p.upsell_price_minor),
         str(p.upsell_headline, 300),
         p.downsell_price_minor === null || p.downsell_price_minor === undefined ? null : int(p.downsell_price_minor),
@@ -518,6 +527,10 @@ export function registerAdminOps(admin: Admin): void {
         p.license_expiry_days === null || p.license_expiry_days === undefined ? null : int(p.license_expiry_days),
         str(p.license_prefix, 8).toUpperCase().replace(/[^A-Z0-9]/g, ""),
         p.license_auto_generate === 0 || p.license_auto_generate === false ? 0 : 1,
+        str(p.product_type) === "lead_magnet" || p.lead_magnet_enabled === 1 ? 1 : 0,
+        str(p.lead_headline, 200),
+        str(p.lead_button_text, 80),
+        ["any", "related", "never"].includes(str(p.lead_stop_mode)) ? str(p.lead_stop_mode) : "any",
       ];
       const existing = await c.env.DB.prepare("SELECT id FROM products WHERE slug = ?")
         .bind(slug).first<{ id: string }>();
@@ -535,6 +548,7 @@ export function registerAdminOps(admin: Admin): void {
              show_testimonials=?, meta_title=?, meta_description=?,
              availability_text=?, license_enabled=?, license_seats=?,
              license_expiry_days=?, license_prefix=?, license_auto_generate=?,
+             lead_magnet_enabled=?, lead_headline=?, lead_button_text=?, lead_stop_mode=?,
              updated_at=datetime('now') WHERE slug=?`,
         ).bind(...fields, slug).run();
         counts.productsUpdated++;
@@ -549,8 +563,9 @@ export function registerAdminOps(admin: Admin): void {
              ab_headline, ab_price_minor, template, show_benefits, show_faq,
              show_guarantee, show_testimonials, meta_title, meta_description,
              availability_text, license_enabled, license_seats,
-             license_expiry_days, license_prefix, license_auto_generate)
-           VALUES (${Array(39).fill("?").join(", ")})`,
+             license_expiry_days, license_prefix, license_auto_generate,
+             lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode)
+           VALUES (${Array(43).fill("?").join(", ")})`,
         ).bind(crypto.randomUUID(), slug, ...fields).run();
         counts.productsCreated++;
       }
@@ -582,12 +597,13 @@ export function registerAdminOps(admin: Admin): void {
           .bind(target)
           .first<{ id: string; product_type: string }>();
         // Never import a bundle-in-bundle link.
-        if (row && row.product_type !== "bundle") bundleIds.push(row.id);
+        if (row && row.product_type !== "bundle" && row.product_type !== "lead_magnet") bundleIds.push(row.id);
       }
       await c.env.DB.prepare(
         `UPDATE products SET bump_product_id = ?, upsell_product_id = ?,
            downsell_product_id = ?, upsell2_product_id = ?,
-           cross_sell_product_id = ?, bundle_product_ids = ?
+           cross_sell_product_id = ?, bundle_product_ids = ?,
+           lead_related_product_id = ?
          WHERE slug = ?`,
       )
         .bind(
@@ -597,6 +613,7 @@ export function registerAdminOps(admin: Admin): void {
           await idBySlug(p.upsell2_product_slug),
           await idBySlug(p.cross_sell_product_slug),
           JSON.stringify(bundleIds),
+          await idBySlug(p.lead_related_product_slug),
           slug,
         )
         .run();
@@ -910,6 +927,36 @@ export function registerAdminOps(admin: Admin): void {
       ).bind(from, to, rate).run().catch(() => undefined);
       counts.exchangeRatesUpserted++;
     }
+    const importLeadSteps = Array.isArray((data as { lead_sequence_steps?: unknown }).lead_sequence_steps)
+      ? ((data as { lead_sequence_steps: Array<Record<string, unknown>> }).lead_sequence_steps)
+      : [];
+    for (const step of importLeadSteps.slice(0, 1000)) {
+      const productId = step.product_slug ? await idBySlug(step.product_slug) : null;
+      const delayDays = int(step.delay_days);
+      const subject = str(step.subject, 200).trim();
+      const body = str(step.body, 20000).trim();
+      if (!productId || delayDays === null || delayDays < 0 || delayDays > 365 || !subject || !body) {
+        counts.leadStepsSkipped++;
+        continue;
+      }
+      const active = step.active === 0 || step.active === false ? 0 : 1;
+      const existingStep = await c.env.DB.prepare(
+        "SELECT id FROM lead_sequence_steps WHERE product_id = ? AND delay_days = ? AND subject = ?",
+      ).bind(productId, delayDays, subject).first<{ id: string }>().catch(() => null);
+      if (existingStep) {
+        await c.env.DB.prepare(
+          `UPDATE lead_sequence_steps SET body = ?, active = ?,
+             sort_order = ?, updated_at = datetime('now') WHERE id = ?`,
+        ).bind(body, active, int(step.sort_order) ?? 0, existingStep.id).run().catch(() => undefined);
+      } else {
+        await c.env.DB.prepare(
+          `INSERT INTO lead_sequence_steps (id, product_id, delay_days, subject, body, active, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(crypto.randomUUID(), productId, delayDays, subject, body, active, int(step.sort_order) ?? 0)
+          .run().catch(() => undefined);
+      }
+      counts.leadStepsUpserted++;
+    }
     const summary =
       `products ${counts.productsCreated} created, ${counts.productsUpdated} updated, ${counts.productsSkipped} skipped; ` +
       `coupons ${counts.couponsCreated} created, ${counts.couponsUpdated} updated, ${counts.couponsSkipped} skipped; ` +
@@ -918,7 +965,8 @@ export function registerAdminOps(admin: Admin): void {
       `pages ${counts.pagesUpserted} upserted, ${counts.pagesSkipped} skipped; ` +
       `custom pixels ${counts.customPixelsCreated} created, ${counts.customPixelsSkipped} skipped; ` +
       `geo rules ${counts.geoRulesUpserted} upserted, ${counts.geoRulesSkipped} skipped; ` +
-      `exchange rates ${counts.exchangeRatesUpserted} upserted, ${counts.exchangeRatesSkipped} skipped`;
+      `exchange rates ${counts.exchangeRatesUpserted} upserted, ${counts.exchangeRatesSkipped} skipped; ` +
+      `lead steps ${counts.leadStepsUpserted} upserted, ${counts.leadStepsSkipped} skipped`;
     await audit(c.env, actor(c), "backup_import", summary);
     await bumpCacheVersion(c.env);
     if ((c.req.header("accept") ?? "").includes("application/json")) {

@@ -63,6 +63,7 @@ import { registerAdminCustomize } from "./admin_customize";
 import { registerAdminIntegrations } from "./admin_integrations";
 import { registerAdminContent } from "./admin_content";
 import { registerAdminPricingLicenses } from "./admin_pricing_licenses";
+import { registerAdminLeads } from "./admin_leads";
 import { listOrderLicenseKeys, revokeOrderLicenses } from "../lib/licenses";
 import { cleanRichTextForSave, richTextField } from "../lib/richtext";
 import {
@@ -433,6 +434,11 @@ interface ProductRow {
   license_expiry_days: number | null;
   license_prefix: string;
   license_auto_generate: number;
+  lead_magnet_enabled: number;
+  lead_headline: string;
+  lead_button_text: string;
+  lead_stop_mode: string;
+  lead_related_product_id: string | null;
 }
 
 admin.get("/admin/products", async (c) => {
@@ -580,11 +586,12 @@ async function productForm(
       <h2 style="margin-top:0">Bundle</h2>
       <p class="muted">A bundle has its own price and delivers its own files plus every included product\'s files. Bundles cannot contain other bundles.</p>
       <label for="product_type">Product type</label><select id="product_type" name="product_type">
-        <option value="standard" ${p?.product_type !== "bundle" ? "selected" : ""}>Standard product</option>
+        <option value="standard" ${p?.product_type !== "bundle" && p?.product_type !== "lead_magnet" ? "selected" : ""}>Standard product</option>
         <option value="bundle" ${p?.product_type === "bundle" ? "selected" : ""}>Bundle</option>
+        <option value="lead_magnet" ${p?.product_type === "lead_magnet" ? "selected" : ""}>Lead magnet (free download for an email)</option>
       </select>
       <fieldset><legend>Included products (bundles only)</legend>
-      ${others.results.filter((o) => o.product_type !== "bundle").map((o) => `<div style="margin:8px 0"><input type="checkbox" id="bundle-${o.id}" name="bundle_product_ids" value="${o.id}" ${bundleIds.includes(o.id) ? "checked" : ""} style="width:auto"> <label for="bundle-${o.id}" style="display:inline;font-weight:500;margin:0">${esc(o.title)}</label></div>`).join("") || '<p class="muted">No other products yet.</p>'}
+      ${others.results.filter((o) => o.product_type !== "bundle" && o.product_type !== "lead_magnet").map((o) => `<div style="margin:8px 0"><input type="checkbox" id="bundle-${o.id}" name="bundle_product_ids" value="${o.id}" ${bundleIds.includes(o.id) ? "checked" : ""} style="width:auto"> <label for="bundle-${o.id}" style="display:inline;font-weight:500;margin:0">${esc(o.title)}</label></div>`).join("") || '<p class="muted">No other products yet.</p>'}
       </fieldset>
     </div>
     <div class="card" style="margin-top:18px">
@@ -644,6 +651,27 @@ async function productForm(
         <input id="license_prefix" name="license_prefix" value="${esc(p?.license_prefix ?? "")}" placeholder="PRO" maxlength="12"></div>
         <div style="align-self:end"><input type="checkbox" id="license_auto_generate" name="license_auto_generate" value="1" ${!p || p.license_auto_generate !== 0 ? "checked" : ""} style="width:auto">
         <label for="license_auto_generate" style="display:inline;font-weight:500;margin:0">Auto-generate when pool is empty</label></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">Lead magnet</h2>
+      <p class="muted">Set the product type above to <strong>Lead magnet (free)</strong>, price 0, attach the free file under Deliverable files, and set status active. The landing page lives at <code>/free/${esc(p?.slug ?? "your-slug")}</code>; signup is double opt-in, then the file is delivered by signed download link. Sequence emails, leads, analytics and the embeddable form are in <a href="/admin/leads">Admin → Leads</a>. Lead magnets are hidden from the storefront grid and cannot be checked out.</p>
+      <label for="lead_headline">Landing headline (blank = product title)</label>
+      <input id="lead_headline" name="lead_headline" value="${esc(p?.lead_headline ?? "")}" placeholder="Get the free starter guide">
+      <label for="lead_button_text">Signup button text</label>
+      <input id="lead_button_text" name="lead_button_text" value="${esc(p?.lead_button_text ?? "")}" placeholder="Send me the free download">
+      <div class="grid cols2">
+        <div><label for="lead_stop_mode">Stop sequence emails when the lead buys</label>
+        <select id="lead_stop_mode" name="lead_stop_mode">
+          <option value="any" ${p?.lead_stop_mode !== "related" && p?.lead_stop_mode !== "never" ? "selected" : ""}>Any product</option>
+          <option value="related" ${p?.lead_stop_mode === "related" ? "selected" : ""}>Only the related product</option>
+          <option value="never" ${p?.lead_stop_mode === "never" ? "selected" : ""}>Never (keep sending)</option>
+        </select></div>
+        <div><label for="lead_related_product_id">Related product (sequence {{product_url}} + related stop rule)</label>
+        <select id="lead_related_product_id" name="lead_related_product_id">
+          <option value="">None</option>
+          ${others.results.filter((o) => o.product_type !== "lead_magnet").map((o) => `<option value="${o.id}" ${p?.lead_related_product_id === o.id ? "selected" : ""}>${esc(o.title)}</option>`).join("")}
+        </select></div>
       </div>
     </div>
     <div class="card" style="margin-top:18px">
@@ -763,6 +791,9 @@ function productFieldsFromForm(form: FormData) {
   const upsell2 = offerFields("upsell2");
   const crossSell = offerFields("cross_sell");
   const abPriceRaw = String(form.get("ab_price") ?? "").trim();
+  const productType = ["bundle", "lead_magnet"].includes(String(form.get("product_type")))
+    ? String(form.get("product_type"))
+    : "standard";
   return {
     title,
     slug,
@@ -770,7 +801,8 @@ function productFieldsFromForm(form: FormData) {
     benefits: String(form.get("benefits") ?? ""),
     faq_json: linesToFaq(String(form.get("faq") ?? "")),
     guarantee_text: String(form.get("guarantee_text") ?? ""),
-    price_minor: price,
+    // Lead magnets are free by definition; never store a price.
+    price_minor: productType === "lead_magnet" ? 0 : price,
     compare_at_minor: compareRaw ? parseMoneyToMinor(compareRaw) : null,
     currency: String(form.get("currency") ?? "USD"),
     status: String(form.get("status") ?? "draft"),
@@ -778,7 +810,13 @@ function productFieldsFromForm(form: FormData) {
     bump_price_minor: bumpPriceRaw ? parseMoneyToMinor(bumpPriceRaw) : null,
     bump_headline: String(form.get("bump_headline") ?? ""),
     image_alt: String(form.get("image_alt") ?? "").trim().slice(0, 300),
-    product_type: String(form.get("product_type") ?? "standard") === "bundle" ? "bundle" : "standard",
+    product_type: productType,
+    lead_headline: String(form.get("lead_headline") ?? "").trim().slice(0, 200),
+    lead_button_text: String(form.get("lead_button_text") ?? "").trim().slice(0, 80),
+    lead_stop_mode: ["any", "related", "never"].includes(String(form.get("lead_stop_mode")))
+      ? String(form.get("lead_stop_mode"))
+      : "any",
+    lead_related_product_id: String(form.get("lead_related_product_id") ?? "") || null,
     bundle_product_ids: form
       .getAll("bundle_product_ids")
       .map((v) => String(v))
@@ -894,8 +932,9 @@ admin.post("/admin/products", async (c) => {
          ab_enabled, ab_headline, ab_price_minor, ab_started_at,
          template, show_benefits, show_faq, show_guarantee, show_testimonials,
          meta_title, meta_description, availability_text,
-         license_enabled, license_seats, license_expiry_days, license_prefix, license_auto_generate)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         license_enabled, license_seats, license_expiry_days, license_prefix, license_auto_generate,
+         lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode, lead_related_product_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(id, f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
@@ -908,7 +947,9 @@ admin.post("/admin/products", async (c) => {
         f.ab_enabled, f.ab_headline, f.ab_price_minor, f.ab_enabled,
         f.template, f.show_benefits, f.show_faq, f.show_guarantee,
         f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
-        f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate)
+        f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate,
+        f.product_type === "lead_magnet" ? 1 : 0, f.lead_headline, f.lead_button_text,
+        f.lead_stop_mode, f.lead_related_product_id)
       .run();
   } catch {
     return c.html(adminPage({ title: "New product", active: "products", body: "<p>That slug is already used by another product. Change the slug and try again.</p>" }), 400);
@@ -947,6 +988,8 @@ admin.post("/admin/products/:id", async (c) => {
          availability_text = ?,
          license_enabled = ?, license_seats = ?, license_expiry_days = ?,
          license_prefix = ?, license_auto_generate = ?,
+         lead_magnet_enabled = ?, lead_headline = ?, lead_button_text = ?,
+         lead_stop_mode = ?, lead_related_product_id = ?,
          updated_at = datetime('now')
        WHERE id = ?`,
     )
@@ -961,7 +1004,9 @@ admin.post("/admin/products/:id", async (c) => {
         f.ab_enabled, f.ab_headline, f.ab_price_minor, f.ab_enabled,
         f.template, f.show_benefits, f.show_faq, f.show_guarantee,
         f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
-        f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate, id)
+        f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate,
+        f.product_type === "lead_magnet" ? 1 : 0, f.lead_headline, f.lead_button_text,
+        f.lead_stop_mode, f.lead_related_product_id, id)
       .run();
   } catch {
     return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>That slug is already used by another product.</p>" }), 400);
@@ -1219,6 +1264,13 @@ async function customerExport(env: AppEnv["Bindings"], customerId: string, origi
          WHERE a.order_id IN (${orderIds.map(() => "?").join(",")})`,
       ).bind(...orderIds).all<Record<string, unknown>>().catch(() => ({ results: [] }))
     : { results: [] };
+  const leads = await env.DB.prepare(
+    `SELECT l.id, p.title AS magnet, l.email, l.name, l.status, l.source,
+            l.ref, l.utm_source, l.utm_medium, l.utm_campaign,
+            l.created_at, l.confirmed_at, l.unsubscribed_at, l.converted_at
+     FROM leads l JOIN products p ON p.id = l.product_id
+     WHERE l.email = ? ORDER BY l.created_at`,
+  ).bind(email).all<Record<string, unknown>>().catch(() => ({ results: [] }));
   const suppression = await env.DB.prepare(
     "SELECT * FROM suppressions WHERE email = ?",
   ).bind(email).first<Record<string, unknown>>();
@@ -1237,6 +1289,7 @@ async function customerExport(env: AppEnv["Bindings"], customerId: string, origi
     checkout_sessions: checkoutSessions.results,
     emails_sent: emails.results,
     license_keys_last4_only: licenseAssignments.results,
+    lead_magnet_signups: leads.results,
     marketing_suppression: suppression ?? null,
     unsubscribe_url: email.endsWith("@anonymised.invalid")
       ? null
@@ -1267,6 +1320,7 @@ admin.post("/admin/customers/:id/anonymise", async (c) => {
     c.env.DB.prepare("UPDATE checkout_sessions SET email = ?, updated_at = datetime('now') WHERE email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE email_outbox SET to_email = ?, subject = '[removed]', html_body = '[removed]', text_body = '[removed]' WHERE to_email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE email_events SET email = ?, detail_json = '{}' WHERE email = ?").bind(scrubbed, customer.email),
+    c.env.DB.prepare("UPDATE leads SET email = 'deleted-' || id || '@anonymised.invalid', name = '', status = 'unsubscribed', confirm_token_hash = NULL, confirm_expires_at = NULL, updated_at = datetime('now') WHERE email = ?").bind(customer.email),
     c.env.DB.prepare("DELETE FROM suppressions WHERE email = ?").bind(customer.email),
     c.env.DB.prepare("INSERT INTO audit_log (id, actor, action, detail) VALUES (?, ?, 'customer_anonymised', ?)").bind(
       crypto.randomUUID(), c.get("admin")?.email ?? "admin", customer.id,
@@ -1985,3 +2039,4 @@ registerAdminCustomize(admin);
 registerAdminIntegrations(admin);
 registerAdminContent(admin);
 registerAdminPricingLicenses(admin);
+registerAdminLeads(admin);

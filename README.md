@@ -37,7 +37,8 @@ Full guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 Phase 1 MVP + Milestone A policies & compliance + Milestone B security &
 reliability + Milestone C funnel & gateways + Milestone D customization,
 speed & conversion + Milestone E editor, images, integrations &
-analytics + Increment F geo/PPP pricing & license keys (v0.6.0,
+analytics + Increment F geo/PPP pricing & license keys +
+Increment G lead magnet funnel (v0.7.0,
 private testing):
 
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
@@ -86,6 +87,17 @@ private testing):
   admin search/revoke/reissue/reveal (audit-logged), pending-slot
   filling, full-refund revocation. Keys are stored encrypted with a
   hash for lookup — lists show last 4 only
+- Lead magnets (Admin → Leads): free-download product type with a
+  hosted landing page (`/free/<slug>`, theme-aware) and a copy-paste
+  embeddable form for other sites; honeypot + rate limit + optional
+  Turnstile, double opt-in (hashed, expiring confirm token, resend),
+  instant signed download delivery after confirmation, automated
+  sequence emails per magnet (configurable delay days, editable
+  templates, click tracking, unsubscribe/suppression respected, stop
+  on unsubscribe and on purchase — any/related/never), lead list with
+  filters + CSV export, conversion tracking when a lead buys, and
+  per-magnet analytics (views, opt-in/confirm rates, sequence
+  sent/clicks, conversions) under cookie consent
 - TEST gateway for local funnel testing (off by default, clearly labelled)
 - Editable policy pages (privacy, terms, refunds, digital delivery, cookies)
   with starter templates you must review; footer + checkout links; terms
