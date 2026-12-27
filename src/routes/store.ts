@@ -9,6 +9,7 @@ import {
   getSettings,
   hmacSha256Hex,
   recordEvent,
+  sessionAdmin,
   sha256Hex,
   timingSafeEqual,
 } from "../lib/core";
@@ -27,11 +28,98 @@ import {
   getOrder,
   paypalCaptureOrder,
   paypalCreateOrder,
-  paypalVerifyWebhook,
+  postPaymentUrl,
   razorpayCreateOrder,
   razorpayVerifyPaymentSignature,
-  razorpayVerifyWebhook,
+  thankYouUrl,
 } from "../lib/payments";
+import {
+  FunnelOffer,
+  FunnelStep,
+  chargeChildOrder,
+  createChildOrder,
+  ensureFunnelSession,
+  funnelUrl,
+  getChildOrder,
+  getFunnelSessionForOrder,
+  nextStep,
+  recordFunnelEvent,
+  resolveOffers,
+  rootProductForOrder,
+  setStepStatus,
+  stepStatus,
+  syncSessionFromChildren,
+  verifyFunnelLink,
+} from "../lib/funnel";
+import {
+  assignVariant,
+  variantHeadline,
+  variantPriceMinor,
+} from "../lib/experiments";
+import { verifyRecoveryLink } from "../lib/abandoned";
+import {
+  phonepeCheckStatus,
+  phonepeCreatePayment,
+  phonepeV1Checksum,
+  base64EncodeUtf8,
+} from "../lib/phonepe";
+import {
+  stripeCreateCheckoutSession,
+  stripeRetrieveSession,
+} from "../lib/stripe";
+import {
+  RATE_LIMITS,
+  ipHash,
+  rateLimit,
+  turnstileConfig,
+  turnstileWidgetHtml,
+  verifyTurnstile,
+} from "../lib/security";
+import {
+  logWebhook,
+  processWebhookPayload,
+  verifyWebhook,
+} from "../lib/webhooks";
+import {
+  COUNTDOWN_SCRIPT,
+  CountdownRow,
+  DEFAULT_ROBOTS_TXT,
+  NO_STORE_CACHE_CONTROL,
+  PAGE_CACHE_CONTROL,
+  ThemeSettings,
+  cacheVersion,
+  countdownEndsAtMs,
+  countdownHtml,
+  edgeCacheGet,
+  edgeCachePut,
+  effectivePriceMinor,
+  etagFor,
+  getCountdownForProduct,
+  getTheme,
+  kvCatalogGet,
+  kvCatalogPut,
+  listVisibleTestimonials,
+  productJsonLd,
+  ratingSummary,
+  seoHead,
+  siteOrigin,
+  testimonialsSectionHtml,
+  verifyReorderLink,
+} from "../lib/customize";
+import { renderRichText, richTextPlain } from "../lib/richtext";
+import {
+  firstImagesForProducts,
+  galleryHtml,
+  listProductImages,
+  ogImageKey,
+  productImageHtml,
+} from "../lib/media";
+import {
+  getIntegrations,
+  integrationPreconnect,
+  integrationSnippets,
+} from "../lib/integrations";
+import { deviceFromUserAgent } from "../lib/analytics";
 
 export const store = new Hono<AppEnv>();
 
@@ -52,6 +140,20 @@ interface ProductRow {
   bump_product_id: string | null;
   bump_price_minor: number | null;
   bump_headline: string;
+  product_type: string;
+  bundle_product_ids: string;
+  ab_enabled: number;
+  ab_headline: string;
+  ab_price_minor: number | null;
+  template: string;
+  show_benefits: number;
+  show_faq: number;
+  show_guarantee: number;
+  show_testimonials: number;
+  meta_title: string;
+  meta_description: string;
+  availability_text: string;
+  updated_at: string;
 }
 
 async function storeName(env: Env): Promise<string> {
@@ -59,17 +161,259 @@ async function storeName(env: Env): Promise<string> {
 }
 
 async function chrome(env: Env) {
-  const [name, pixelId, compliance] = await Promise.all([
+  const [name, pixelId, compliance, turnstile, theme, gw, integrationsCfg, footerPages] = await Promise.all([
     storeName(env),
     getSetting(env, "meta_pixel_id"),
     getComplianceSettings(env),
+    turnstileConfig(env),
+    getTheme(env),
+    getSettings(env, [
+      "site_url",
+      "razorpay_enabled", "razorpay_key_id",
+      "paypal_enabled", "paypal_client_id", "paypal_mode",
+      "stripe_enabled", "stripe_publishable_key",
+      "phonepe_enabled", "phonepe_client_id", "phonepe_merchant_id", "phonepe_env",
+    ]),
+    getIntegrations(env).catch(() => null),
+    env.DB.prepare(
+      "SELECT slug, title FROM pages WHERE status = 'published' AND show_in_footer = 1 ORDER BY sort_order, title LIMIT 20",
+    )
+      .all<{ slug: string; title: string }>()
+      .then((r) => r.results)
+      .catch(() => [] as Array<{ slug: string; title: string }>),
   ]);
+  // Preconnect/dns-prefetch only for pixel/gateway domains that are
+  // actually configured — no third-party hints on a bare store.
+  const preconnect: string[] = [];
+  if (pixelId) preconnect.push("https://connect.facebook.net");
+  if (gw.razorpay_enabled === "1" && gw.razorpay_key_id) {
+    preconnect.push("https://checkout.razorpay.com");
+  }
+  if (gw.paypal_enabled === "1" && gw.paypal_client_id) {
+    preconnect.push(
+      gw.paypal_mode === "live"
+        ? "https://www.paypal.com"
+        : "https://www.sandbox.paypal.com",
+    );
+  }
+  if (gw.stripe_enabled === "1" && gw.stripe_publishable_key) {
+    preconnect.push("https://checkout.stripe.com");
+  }
+  if (
+    gw.phonepe_enabled === "1" &&
+    (gw.phonepe_client_id || gw.phonepe_merchant_id)
+  ) {
+    preconnect.push(
+      gw.phonepe_env === "production"
+        ? "https://mercury.phonepe.com"
+        : "https://mercury-uat.phonepe.com",
+    );
+  }
+  if (integrationsCfg) preconnect.push(...integrationPreconnect(integrationsCfg));
   return {
     name,
     pixelId: pixelId ?? "",
     consentEnabled: compliance.consentBannerEnabled,
     compliance,
+    turnstile,
+    theme,
+    siteUrl: gw.site_url ?? "",
+    preconnect: [...new Set(preconnect)],
+    integrations: integrationsCfg
+      ? integrationSnippets(integrationsCfg, compliance.consentBannerEnabled)
+      : undefined,
+    integrationsCfg,
+    cfResizing: integrationsCfg?.cfImageResizing ?? false,
+    footerPageLinks: footerPages,
   };
+}
+
+type Chrome = Awaited<ReturnType<typeof chrome>>;
+
+// Shared storePage props from chrome (integrations, footer pages,
+// image-resizing fallback) so every storefront surface is consistent.
+function chromeProps(ch: Chrome) {
+  return {
+    integrations: ch.integrations,
+    footerPageLinks: ch.footerPageLinks,
+    imageFallback: ch.cfResizing,
+  };
+}
+
+// Announcement-area countdown: the product's own config wins, else
+// the global one (getCountdownForProduct already falls back).
+async function announcementCountdown(
+  env: Env,
+  productId: string | null,
+): Promise<string> {
+  const cd = await getCountdownForProduct(env, productId);
+  return cd ? countdownHtml(cd, "announcement") : "";
+}
+
+function trustBadgesHtml(
+  gateways: Array<{ id: string; label: string }>,
+): string {
+  const labels: Record<string, string> = {
+    stripe: "💳 Card via Stripe",
+    paypal: "PayPal",
+    razorpay: "UPI / cards via Razorpay",
+    phonepe: "UPI via PhonePe",
+  };
+  // Only gateways actually configured for this currency; the TEST
+  // gateway is never presented as a trust signal.
+  const badges = gateways
+    .filter((g) => labels[g.id])
+    .map((g) => `<span>${labels[g.id]}</span>`)
+    .join("");
+  return `<div class="trust-badges" aria-label="Payment options"><span>🔒 Secure checkout</span>${badges}<span>⚡ Instant delivery</span></div>`;
+}
+
+async function paidOrderCount(
+  env: Env,
+  productId: string | null,
+): Promise<number> {
+  const row = productId
+    ? await env.DB.prepare(
+        `SELECT COUNT(DISTINCT o.id) AS n FROM orders o
+         JOIN order_items i ON i.order_id = o.id AND i.is_bump = 0
+         WHERE i.product_id = ? AND o.status = 'paid'`,
+      )
+        .bind(productId)
+        .first<{ n: number }>()
+    : await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM orders WHERE status = 'paid'",
+      ).first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+// Real social proof only: actual paid-order counts from the database,
+// shown only when the owner enabled it and the count clears their
+// threshold (so "2 orders" never displays).
+async function socialProofHtml(
+  env: Env,
+  theme: ThemeSettings,
+  productId: string | null,
+): Promise<string> {
+  if (!theme.socialProofEnabled) return "";
+  const count = await paidOrderCount(env, productId);
+  if (count < theme.socialProofThreshold) return "";
+  return `<p style="text-align:center"><span class="badge">${count.toLocaleString("en-US")} order${count === 1 ? "" : "s"} delivered</span></p>`;
+}
+
+// Edge-cache wrapper for shared-cacheable pages (home/PDP/policy/
+// sitemap/robots). See cache-safety rules in lib/customize.ts.
+// ttlCapSeconds bounds both edge and browser freshness — used so a
+// fixed countdown's sale price cannot be served from cache after the
+// offer ends (checkout always recomputes server-side regardless).
+async function cachedResponse(
+  c: {
+    env: Env;
+    req: { header: (name: string) => string | undefined };
+  },
+  opts: {
+    path: string;
+    contentType?: string;
+    bypass?: boolean;
+    render: () => Promise<{
+      body: string;
+      ttlCapSeconds?: number;
+      setCookie?: string | null;
+    }>;
+  },
+): Promise<Response> {
+  const contentType = opts.contentType ?? "text/html; charset=utf-8";
+  const ifNoneMatch = c.req.header("if-none-match") ?? "";
+  if (opts.bypass) {
+    const { body, setCookie } = await opts.render();
+    return new Response(body, {
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control": NO_STORE_CACHE_CONTROL,
+        "X-Shelfstack-Cache": "BYPASS",
+        ...(setCookie ? { "Set-Cookie": setCookie } : {}),
+      },
+    });
+  }
+  const version = await cacheVersion(c.env);
+  const hit = await edgeCacheGet(version, opts.path);
+  if (hit) {
+    const etag = hit.headers.get("etag") ?? "";
+    if (etag && ifNoneMatch.includes(etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          "Cache-Control": PAGE_CACHE_CONTROL,
+          "X-Shelfstack-Cache": "HIT",
+        },
+      });
+    }
+    const body = await hit.text();
+    return new Response(body, {
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control": PAGE_CACHE_CONTROL,
+        ETag: etag,
+        "X-Shelfstack-Cache": "HIT",
+      },
+    });
+  }
+  const { body, ttlCapSeconds, setCookie } = await opts.render();
+  const etag = await etagFor(body);
+  const browserMaxAge =
+    ttlCapSeconds !== undefined
+      ? Math.max(0, Math.min(60, Math.floor(ttlCapSeconds)))
+      : 60;
+  const cacheControl =
+    browserMaxAge === 60
+      ? PAGE_CACHE_CONTROL
+      : `public, max-age=${browserMaxAge}, stale-while-revalidate=60`;
+  const edgeTtl =
+    ttlCapSeconds !== undefined
+      ? Math.max(5, Math.min(3600, Math.floor(ttlCapSeconds)))
+      : 3600;
+  await edgeCachePut(version, opts.path, body, etag, edgeTtl);
+  if (ifNoneMatch.includes(etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": cacheControl,
+        "X-Shelfstack-Cache": "MISS",
+        ...(setCookie ? { "Set-Cookie": setCookie } : {}),
+      },
+    });
+  }
+  return new Response(body, {
+    headers: {
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
+      ETag: etag,
+      "X-Shelfstack-Cache": "MISS",
+      ...(setCookie ? { "Set-Cookie": setCookie } : {}),
+    },
+  });
+}
+
+// Seconds until a fixed countdown ends (cache freshness cap), if any.
+function countdownTtlCap(cd: CountdownRow | null): number | undefined {
+  if (!cd || cd.mode !== "fixed") return undefined;
+  const ends = countdownEndsAtMs(cd);
+  if (ends === null) return undefined;
+  const seconds = (ends - Date.now()) / 1000;
+  return seconds > 0 ? seconds : undefined;
+}
+
+async function tooMany(
+  c: { env: Env; req: { raw: { headers: Headers } }; header: (k: string, v: string) => void },
+  bucket: keyof typeof RATE_LIMITS,
+): Promise<boolean> {
+  const cfg = RATE_LIMITS[bucket];
+  const rl = await rateLimit(
+    c.env, bucket, await ipHash(c.req.raw.headers), cfg.limit, cfg.windowSeconds,
+  );
+  if (!rl.allowed) c.header("Retry-After", String(rl.retryAfterSeconds));
+  return !rl.allowed;
 }
 
 function taxNote(compliance: { taxRatePercent: number; taxLabel: string; taxPricesIncludeTax: boolean }): string {
@@ -79,44 +423,127 @@ function taxNote(compliance: { taxRatePercent: number; taxLabel: string; taxPric
     : ` <span class="muted">+ ${esc(compliance.taxLabel)} at checkout</span>`;
 }
 
-function priceHtml(p: ProductRow): string {
+function priceHtml(
+  p: ProductRow,
+  priceMinor?: number,
+  compareOverride?: number | null,
+): string {
+  const price = priceMinor ?? p.price_minor;
+  const compare = compareOverride ?? p.compare_at_minor;
   const sale =
-    p.compare_at_minor && p.compare_at_minor > p.price_minor
-      ? `<span class="compare">${fmtMoney(p.compare_at_minor, p.currency)}</span><span class="sale">SAVE ${Math.round((1 - p.price_minor / p.compare_at_minor) * 100)}%</span>`
+    compare && compare > price
+      ? `<span class="compare">${fmtMoney(compare, p.currency)}</span><span class="sale">SAVE ${Math.round((1 - price / compare) * 100)}%</span>`
       : "";
-  return `<span class="price">${fmtMoney(p.price_minor, p.currency)}</span>${sale}`;
+  return `<span class="price">${fmtMoney(price, p.currency)}</span>${sale}`;
+}
+
+async function bundleIncluded(
+  env: Env,
+  p: ProductRow,
+): Promise<Array<{ title: string; description: string }>> {
+  if (p.product_type !== "bundle") return [];
+  let ids: string[] = [];
+  try {
+    const parsed = JSON.parse(p.bundle_product_ids || "[]") as unknown;
+    if (Array.isArray(parsed)) ids = parsed.filter((x) => typeof x === "string");
+  } catch {
+    ids = [];
+  }
+  const out: Array<{ title: string; description: string }> = [];
+  for (const id of ids) {
+    const row = await env.DB.prepare(
+      "SELECT title, description FROM products WHERE id = ?",
+    )
+      .bind(id)
+      .first<{ title: string; description: string }>();
+    if (row) out.push(row);
+  }
+  return out;
 }
 
 store.get("/", async (c) => {
-  const { name, pixelId, consentEnabled, compliance } = await chrome(c.env);
-  const products = await c.env.DB.prepare(
-    "SELECT * FROM products WHERE status = 'active' ORDER BY created_at DESC",
-  ).all<ProductRow>();
-  const cards = products.results
-    .map(
-      (p) => `<div class="card">
-        ${p.image_key ? `<img src="/media/${esc(p.image_key)}" alt="${esc(p.image_alt || p.title)}" style="width:100%;border-radius:12px;aspect-ratio:4/3;object-fit:cover">` : ""}
-        <h2 style="margin:14px 0 6px"><a href="/p/${esc(p.slug)}" style="color:#1c1917;text-decoration:none">${esc(p.title)}</a></h2>
-        <p class="muted">${esc(p.description.slice(0, 140))}</p>
-        <div>${priceHtml(p)}${taxNote(compliance)}</div>
+  return cachedResponse(c, {
+    path: "/",
+    render: async () => {
+      const ch = await chrome(c.env);
+      const { name, pixelId, consentEnabled, compliance, theme } = ch;
+      const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
+      // KV catalog cache keyed by cache version; any product/theme
+      // change bumps the version and this misses cleanly.
+      const version = await cacheVersion(c.env);
+      let products = await kvCatalogGet<ProductRow[]>(c.env, version);
+      if (!products) {
+        const rows = await c.env.DB.prepare(
+          "SELECT * FROM products WHERE status = 'active' ORDER BY created_at DESC",
+        ).all<ProductRow>();
+        products = rows.results;
+        await kvCatalogPut(c.env, version, products);
+      }
+      const globalCd = await getCountdownForProduct(c.env, null);
+      const firstImages = await firstImagesForProducts(c.env, products);
+      const cards = (
+        await Promise.all(
+          products.map(async (p, index) => {
+            const cd = await getCountdownForProduct(c.env, p.id);
+            const price = effectivePriceMinor({
+              basePriceMinor: p.price_minor,
+              variantPriceMinor: p.price_minor,
+              variant: "",
+              countdown: cd,
+              productId: p.id,
+            });
+            const compare =
+              price < p.price_minor ? p.price_minor : p.compare_at_minor;
+            const cover = firstImages.get(p.id);
+            return `<div class="card">
+        ${cover ? productImageHtml(cover, { title: p.title, cfResizing: ch.cfResizing, sizes: "(max-width: 760px) 100vw, 520px", eager: index === 0, style: "width:100%;height:auto;border-radius:12px;aspect-ratio:4/3;object-fit:cover" }) : ""}
+        <h2 style="margin:14px 0 6px"><a href="/p/${esc(p.slug)}" style="color:inherit;text-decoration:none">${esc(p.title)}</a></h2>
+        <p class="muted">${esc(richTextPlain(p.description, 140))}</p>
+        <div>${priceHtml(p, price, compare)}${taxNote(compliance)}</div>
+        ${p.availability_text ? `<p class="muted">${esc(p.availability_text)}</p>` : ""}
         <p style="margin-top:16px"><a class="btn" href="/p/${esc(p.slug)}">View product</a></p>
-      </div>`,
-    )
-    .join("");
-  return c.html(
-    storePage({
-      title: name,
-      storeName: name,
-      pixelId,
-      consentEnabled,
-      body: `<main class="wrap" id="main" tabindex="-1" style="padding-top:36px;padding-bottom:48px">
+      </div>`;
+          }),
+        )
+      ).join("");
+      const testimonials = await listVisibleTestimonials(c.env, null, 6);
+      const tagline = theme.tagline || "Digital products, delivered instantly.";
+      const html = storePage({
+        title: name,
+        storeName: name,
+        pixelId,
+        consentEnabled,
+        theme,
+        ...chromeProps(ch),
+        preconnect: ch.preconnect,
+        announcementCountdownHtml: globalCd
+          ? countdownHtml(globalCd, "announcement")
+          : "",
+        extraHead: seoHead({
+          title: name,
+          description: tagline,
+          canonical: `${origin}/`,
+          type: "website",
+          jsonLd: {
+            "@context": "https://schema.org",
+            "@type": "WebSite",
+            name,
+            url: `${origin}/`,
+          },
+        }),
+        body: `<main class="wrap" id="main" tabindex="-1" style="padding-top:36px;padding-bottom:48px">
         <h1 style="font-size:36px;margin:0 0 8px">${esc(name)}</h1>
-        <p class="muted" style="font-size:17px">Digital products, delivered instantly.</p>
+        <p class="muted" style="font-size:17px">${esc(tagline)}</p>
+        ${await socialProofHtml(c.env, theme, null)}
         <div class="grid cols2" style="margin-top:28px">${cards || '<div class="card"><p>No products yet. Check back soon.</p></div>'}</div>
+        ${testimonialsSectionHtml(testimonials)}
         <script>window.__shelfstackTrack && __shelfstackTrack('page_view', {});</script>
-      </main>`,
-    }),
-  );
+      </main>
+      ${globalCd && countdownHtml(globalCd, "announcement") ? COUNTDOWN_SCRIPT : ""}`,
+      });
+      return { body: html, ttlCapSeconds: countdownTtlCap(globalCd) };
+    },
+  });
 });
 
 store.get("/media/*", async (c) => {
@@ -124,58 +551,410 @@ store.get("/media/*", async (c) => {
   if (!key.startsWith("images/")) return c.notFound();
   const obj = await c.env.FILES.get(key);
   if (!obj) return c.notFound();
+  // Media keys are UUID-unique per upload, so responses are immutable
+  // and can be cached for a year; ETag/304 still applies.
+  const etag = obj.httpEtag;
+  if (etag && (c.req.header("if-none-match") ?? "").includes(etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "public, max-age=31536000, immutable",
+      },
+    });
+  }
   return new Response(obj.body, {
     headers: {
       "Content-Type": obj.httpMetadata?.contentType ?? "application/octet-stream",
-      "Cache-Control": "public, max-age=86400",
+      "Cache-Control": "public, max-age=31536000, immutable",
+      ...(etag ? { ETag: etag } : {}),
+    },
+  });
+});
+
+// ---------- SEO: sitemap + robots ----------
+
+store.get("/sitemap.xml", async (c) => {
+  return cachedResponse(c, {
+    path: "/sitemap.xml",
+    contentType: "application/xml; charset=utf-8",
+    render: async () => {
+      const ch = await chrome(c.env);
+      const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
+      const products = await c.env.DB.prepare(
+        "SELECT slug, updated_at FROM products WHERE status = 'active' ORDER BY updated_at DESC",
+      ).all<{ slug: string; updated_at: string }>();
+      const policies = await c.env.DB.prepare(
+        "SELECT slug, updated_at FROM policies ORDER BY slug",
+      )
+        .all<{ slug: string; updated_at: string }>()
+        .catch(() => ({ results: [] as Array<{ slug: string; updated_at: string }> }));
+      const customPages = await c.env.DB.prepare(
+        "SELECT slug, updated_at FROM pages WHERE status = 'published' ORDER BY slug",
+      )
+        .all<{ slug: string; updated_at: string }>()
+        .catch(() => ({ results: [] as Array<{ slug: string; updated_at: string }> }));
+      const lastmod = (ts: string) => esc((ts || "").slice(0, 10));
+      const urls = [
+        `<url><loc>${esc(origin)}/</loc></url>`,
+        ...products.results.map(
+          (p) =>
+            `<url><loc>${esc(origin)}/p/${esc(p.slug)}</loc><lastmod>${lastmod(p.updated_at)}</lastmod></url>`,
+        ),
+        ...policies.results.map(
+          (p) =>
+            `<url><loc>${esc(origin)}/policies/${esc(p.slug)}</loc><lastmod>${lastmod(p.updated_at)}</lastmod></url>`,
+        ),
+        ...customPages.results.map(
+          (p) =>
+            `<url><loc>${esc(origin)}/pages/${esc(p.slug)}</loc><lastmod>${lastmod(p.updated_at)}</lastmod></url>`,
+        ),
+      ];
+      return {
+        body: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`,
+      };
+    },
+  });
+});
+
+store.get("/robots.txt", async (c) => {
+  return cachedResponse(c, {
+    path: "/robots.txt",
+    contentType: "text/plain; charset=utf-8",
+    render: async () => {
+      const ch = await chrome(c.env);
+      const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
+      let body = ch.theme.robotsTxt.trim() || DEFAULT_ROBOTS_TXT;
+      if (!/^Sitemap:/im.test(body)) {
+        body += `\n\nSitemap: ${origin}/sitemap.xml`;
+      }
+      return { body: `${body}\n` };
     },
   });
 });
 
 store.get("/p/:slug", async (c) => {
-  const p = await c.env.DB.prepare(
-    "SELECT * FROM products WHERE slug = ? AND status = 'active'",
-  )
+  const p = await c.env.DB.prepare("SELECT * FROM products WHERE slug = ?")
     .bind(c.req.param("slug"))
     .first<ProductRow>();
   if (!p) return c.html(simplePage("Not found", "<h1>Product not found</h1>"), 404);
-  const { name, pixelId, consentEnabled, compliance } = await chrome(c.env);
-  let faq: Array<{ q: string; a: string }> = [];
-  try {
-    faq = JSON.parse(p.faq_json || "[]");
-  } catch {
-    faq = [];
+  // Template preview links from admin: honoured only with a valid
+  // admin session (also lets the owner preview a draft product).
+  // Preview and A/B-variant pages are personalized, so they bypass
+  // the shared edge cache entirely.
+  const previewParam = c.req.query("preview_template") ?? "";
+  const previewTemplate = ["classic", "minimal", "bold"].includes(previewParam)
+    ? previewParam
+    : "";
+  let isPreview = false;
+  if (previewTemplate || p.status !== "active") {
+    isPreview = Boolean(
+      previewTemplate &&
+        (await sessionAdmin(c.env, c.req.header("cookie"))),
+    );
   }
-  const benefits = p.benefits
-    .split("\n")
-    .map((b) => b.trim())
-    .filter(Boolean);
-  const body = `<main class="wrap" id="main" tabindex="-1" style="padding-top:36px">
-    <div class="grid cols2" style="align-items:start">
-      <div>${p.image_key ? `<img src="/media/${esc(p.image_key)}" alt="${esc(p.image_alt || p.title)}" style="width:100%;border-radius:16px">` : `<div class="card" style="aspect-ratio:4/3;display:flex;align-items:center;justify-content:center;font-size:64px">📘</div>`}</div>
-      <div>
-        <h1 style="font-size:34px;margin:0 0 10px">${esc(p.title)}</h1>
-        <div>${priceHtml(p)}${taxNote(compliance)}</div>
-        <p style="line-height:1.65;font-size:16px">${esc(p.description).replaceAll("\n", "<br>")}</p>
-        ${benefits.length ? `<ul style="line-height:1.9;font-size:16px;padding-left:22px">${benefits.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}
-        <p style="margin-top:22px"><a class="btn" style="width:100%;font-size:18px;padding:16px" href="/checkout/${esc(p.slug)}">Get instant access</a></p>
-        <p class="muted" style="text-align:center">🔒 Secure checkout · ⚡ Instant download · 📧 Delivered by email</p>
-        ${p.guarantee_text ? `<div class="card" style="margin-top:18px;background:#ecfdf5;border-color:#a7f3d0"><strong>Our guarantee</strong><p style="margin:6px 0 0">${esc(p.guarantee_text)}</p></div>` : ""}
+  if (p.status !== "active" && !isPreview) {
+    return c.html(simplePage("Not found", "<h1>Product not found</h1>"), 404);
+  }
+  const template = isPreview
+    ? previewTemplate
+    : ["classic", "minimal", "bold"].includes(p.template)
+      ? p.template
+      : "classic";
+  return cachedResponse(c, {
+    path: `/p/${p.slug}`,
+    bypass: isPreview || p.ab_enabled === 1,
+    render: async () => {
+      const ch = await chrome(c.env);
+      const { name, pixelId, consentEnabled, compliance, theme } = ch;
+      const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
+      const assignment = assignVariant(
+        p,
+        c.req.header("cookie"),
+        c.req.url.startsWith("https://"),
+      );
+      const variant = assignment.variant;
+      const countdown = await getCountdownForProduct(c.env, p.id);
+      const displayPrice = effectivePriceMinor({
+        basePriceMinor: p.price_minor,
+        variantPriceMinor: variantPriceMinor(p, variant),
+        variant,
+        countdown,
+        productId: p.id,
+      });
+      const displayHeadline = variantHeadline(p, variant);
+      const included = await bundleIncluded(c.env, p);
+      let faq: Array<{ q: string; a: string }> = [];
+      try {
+        faq = JSON.parse(p.faq_json || "[]");
+      } catch {
+        faq = [];
+      }
+      const benefits = p.benefits
+        .split("\n")
+        .map((b) => b.trim())
+        .filter(Boolean);
+      const testimonials = p.show_testimonials
+        ? await listVisibleTestimonials(c.env, p.id, 12)
+        : [];
+      const rating = ratingSummary(testimonials);
+      const gateways = await availableGateways(c.env, p.currency);
+      const checkoutUrl = `/checkout/${esc(p.slug)}`;
+      const compare =
+        displayPrice < p.price_minor &&
+        !(variant === "B" && variantPriceMinor(p, variant) === displayPrice)
+          ? p.price_minor
+          : p.compare_at_minor;
+
+      // Shared sections — every template renders the same data, the
+      // per-product toggles decide what appears.
+      const benefitsHtml =
+        p.show_benefits && benefits.length
+          ? `<ul style="line-height:1.9;font-size:16px;padding-left:22px;text-align:left">${benefits.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`
+          : "";
+      const faqHtml =
+        p.show_faq && faq.length
+          ? `<section style="max-width:760px;margin:44px auto"><h2>Frequently asked questions</h2>${faq.map((f) => `<div class="card" style="margin-top:12px"><strong>${esc(f.q)}</strong><p style="margin:8px 0 0;line-height:1.6">${esc(f.a)}</p></div>`).join("")}</section>`
+          : "";
+      const guaranteeHtml =
+        p.show_guarantee && p.guarantee_text
+          ? `<div class="card" style="margin-top:18px;background:#ecfdf5;border-color:#a7f3d0;color:#1c1917"><strong>Our guarantee</strong><p style="margin:6px 0 0">${esc(p.guarantee_text)}</p></div>`
+          : "";
+      const includedHtml = included.length
+        ? `<div class="card" style="margin-top:18px;text-align:left"><strong>What's included in this bundle</strong><ul style="line-height:1.8;padding-left:22px;margin:10px 0 0">${included.map((i) => `<li><strong>${esc(i.title)}</strong>${i.description ? ` — ${esc(richTextPlain(i.description, 120))}` : ""}</li>`).join("")}</ul></div>`
+        : "";
+      const galleryImages = await listProductImages(c.env, p);
+      const imageHtml = galleryHtml(galleryImages, { title: p.title, cfResizing: ch.cfResizing });
+      const buyBlock = `
+        ${countdown ? countdownHtml(countdown, "pdp") : ""}
+        <p style="margin-top:22px"><a class="btn" style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access</a></p>
+        ${trustBadgesHtml(gateways)}
+        ${p.availability_text ? `<p class="muted" style="text-align:center">${esc(p.availability_text)}</p>` : ""}
+        ${await socialProofHtml(c.env, theme, p.id)}`;
+      const priceBlock = `<div>${priceHtml(p, displayPrice, compare)}${taxNote(compliance)}</div>`;
+      const descriptionHtml = `<div class="ss-richtext" style="font-size:16px">${renderRichText(p.description)}</div>`;
+
+      let mainHtml = "";
+      if (template === "minimal") {
+        mainHtml = `<main class="wrap tpl-minimal" id="main" tabindex="-1" data-pdp-template="minimal" style="padding-top:36px">
+          <h1 style="font-size:30px;margin:0 0 10px">${esc(displayHeadline)}</h1>
+          ${priceBlock}
+          <div style="margin:18px 0">${imageHtml}</div>
+          ${descriptionHtml}
+          ${includedHtml}
+          ${benefitsHtml}
+          ${buyBlock}
+          ${guaranteeHtml}
+          ${testimonialsSectionHtml(testimonials)}
+          ${faqHtml}
+          <div style="height:30px"></div>
+        </main>`;
+      } else if (template === "bold") {
+        mainHtml = `<main class="wrap" id="main" tabindex="-1" data-pdp-template="bold" style="padding-top:20px">
+          <div class="tpl-bold-hero">
+            <h1 style="font-size:clamp(34px,6vw,56px);line-height:1.12;margin:0 auto 14px;max-width:820px">${esc(displayHeadline)}</h1>
+            <div style="font-size:20px">${priceBlock}</div>
+            ${p.availability_text ? `<p class="muted">${esc(p.availability_text)}</p>` : ""}
+            <div style="max-width:760px;margin:24px auto">${imageHtml}</div>
+            <div style="max-width:640px;margin:0 auto;text-align:left">${descriptionHtml}</div>
+            <div style="max-width:640px;margin:0 auto">${buyBlock}</div>
+          </div>
+          ${p.show_benefits && benefits.length ? `<section style="max-width:980px;margin:40px auto"><h2 style="text-align:center">What you get</h2><div class="grid cols2">${benefits.map((b) => `<div class="card" style="font-size:17px;line-height:1.6">✓ ${esc(b)}</div>`).join("")}</div></section>` : ""}
+          ${includedHtml}
+          ${guaranteeHtml}
+          ${testimonialsSectionHtml(testimonials)}
+          <div style="max-width:640px;margin:36px auto;text-align:center">
+            <div style="font-size:20px">${priceBlock}</div>
+            <p style="margin-top:16px"><a class="btn" style="width:100%;font-size:19px;padding:18px" href="${checkoutUrl}">Get instant access</a></p>
+            ${trustBadgesHtml(gateways)}
+          </div>
+          ${faqHtml}
+          <div style="height:30px"></div>
+        </main>`;
+      } else {
+        mainHtml = `<main class="wrap" id="main" tabindex="-1" data-pdp-template="classic" style="padding-top:36px">
+          <div class="grid cols2" style="align-items:start">
+            <div>${imageHtml}</div>
+            <div>
+              <h1 style="font-size:34px;margin:0 0 10px">${esc(displayHeadline)}</h1>
+              ${priceBlock}
+              ${descriptionHtml}
+              ${includedHtml}
+              ${benefitsHtml}
+              ${buyBlock}
+              ${guaranteeHtml}
+            </div>
+          </div>
+          ${testimonialsSectionHtml(testimonials)}
+          ${faqHtml}
+          <div style="height:30px"></div>
+        </main>`;
+      }
+
+      // Exit-intent coupon modal: only when enabled AND the coupon
+      // exists and is active right now.
+      let exitHtml = "";
+      if (theme.exitIntentEnabled && theme.exitIntentCoupon) {
+        const coupon = await c.env.DB.prepare(
+          "SELECT id FROM coupons WHERE code = ? AND active = 1",
+        )
+          .bind(theme.exitIntentCoupon)
+          .first<{ id: string }>();
+        if (coupon) {
+          exitHtml = `<div class="exit-modal" id="shelfstack-exit" data-exit-intent hidden>
+            <div class="card" role="dialog" aria-modal="true" aria-labelledby="exit-headline">
+              <h2 id="exit-headline" style="margin-top:0">${esc(theme.exitIntentHeadline || "Wait — before you go")}</h2>
+              ${theme.exitIntentText ? `<p style="line-height:1.6">${esc(theme.exitIntentText)}</p>` : ""}
+              <div class="coupon-code">${esc(theme.exitIntentCoupon)}</div>
+              <p><a class="btn" style="width:100%" href="${checkoutUrl}?coupon=${encodeURIComponent(theme.exitIntentCoupon)}">Use this coupon at checkout</a></p>
+              <p><button class="btn secondary" type="button" id="shelfstack-exit-close" style="width:100%">No thanks</button></p>
+            </div>
+          </div>`;
+        }
+      }
+
+      const metaTitle = p.meta_title || displayHeadline;
+      const metaDescription =
+        p.meta_description || richTextPlain(p.description, 200) || displayHeadline;
+      const canonical = `${origin}/p/${p.slug}`;
+      const ogKey = ogImageKey(galleryImages[0]);
+      const imageUrl = ogKey ? `${origin}/media/${ogKey}` : undefined;
+      const body = `${isPreview ? `<div class="announcement-bar">Previewing the “${esc(template)}” template${p.status !== "active" ? ` — this product is ${esc(p.status)} and not public` : ""}. <a href="/admin/products/${p.id}">Back to editor</a></div>` : ""}
+      ${mainHtml}
+      <section class="wrap" id="shelfstack-recent" data-current-slug="${esc(p.slug)}" hidden style="padding-bottom:36px">
+        <h2>You recently viewed</h2>
+        <div class="grid cols4" id="shelfstack-recent-list"></div>
+      </section>
+      <div class="stickybar">
+        ${countdown ? countdownHtml(countdown, "sticky") : ""}
+        <div class="wrap" style="display:flex;justify-content:space-between;align-items:center;gap:16px">
+          <div><strong>${esc(displayHeadline)}</strong><div>${fmtMoney(displayPrice, p.currency)}</div></div>
+          <a class="btn" href="${checkoutUrl}">Get instant access</a>
+        </div>
       </div>
-    </div>
-    ${faq.length ? `<section style="max-width:760px;margin:44px auto"><h2>Frequently asked questions</h2>${faq.map((f) => `<div class="card" style="margin-top:12px"><strong>${esc(f.q)}</strong><p style="margin:8px 0 0;line-height:1.6">${esc(f.a)}</p></div>`).join("")}</section>` : ""}
-    <div style="height:30px"></div>
-  </main>
-  <div class="stickybar"><div class="wrap" style="display:flex;justify-content:space-between;align-items:center;gap:16px">
-    <div><strong>${esc(p.title)}</strong><div>${fmtMoney(p.price_minor, p.currency)}</div></div>
-    <a class="btn" href="/checkout/${esc(p.slug)}">Get instant access</a>
-  </div></div>
-  <script>
-    window.__shelfstackTrack && __shelfstackTrack('page_view', {product_id: ${JSON.stringify(p.id)}});
-    window.__shelfstackTrack && __shelfstackTrack('view_product', {product_id: ${JSON.stringify(p.id)}, value_minor: ${p.price_minor}, currency: ${JSON.stringify(p.currency)}});
-    window.__shelfstackPixel && __shelfstackPixel('track','ViewContent',{value:${p.price_minor / 100},currency:${JSON.stringify(p.currency)}});
-  </script>`;
-  return c.html(storePage({ title: p.title, storeName: name, pixelId, consentEnabled, body }));
+      ${exitHtml}
+      <script>
+        window.__shelfstackTrack && __shelfstackTrack('page_view', {product_id: ${JSON.stringify(p.id)}, variant: ${JSON.stringify(variant)}});
+        window.__shelfstackTrack && __shelfstackTrack('view_product', {product_id: ${JSON.stringify(p.id)}, value_minor: ${displayPrice}, currency: ${JSON.stringify(p.currency)}, variant: ${JSON.stringify(variant)}});
+        window.__shelfstackEvent && __shelfstackEvent('view_item', {value:${displayPrice / 100},currency:${JSON.stringify(p.currency)},items:[{item_id:${JSON.stringify(p.id)},item_name:${JSON.stringify(displayHeadline)},price:${displayPrice / 100},quantity:1}]});
+      </script>
+      <script>
+      (function(){
+        // Recently viewed (this device only, localStorage): render
+        // other products the visitor looked at, then record this one.
+        var current = ${JSON.stringify({ slug: p.slug, title: displayHeadline, price: fmtMoney(displayPrice, p.currency) })};
+        var list = [];
+        try { list = JSON.parse(localStorage.getItem('shelfstack_recent') || '[]'); } catch(e) {}
+        var others = list.filter(function(x){ return x && x.slug && x.slug !== current.slug; }).slice(0, 4);
+        if (others.length) {
+          var box = document.getElementById('shelfstack-recent');
+          var target = document.getElementById('shelfstack-recent-list');
+          if (box && target) {
+            target.innerHTML = others.map(function(x){
+              var a = document.createElement('a');
+              a.href = '/p/' + encodeURIComponent(x.slug);
+              a.className = 'card';
+              a.style.textDecoration = 'none';
+              a.style.color = 'inherit';
+              var strong = document.createElement('strong');
+              strong.textContent = x.title || x.slug;
+              var div = document.createElement('div');
+              div.textContent = x.price || '';
+              a.appendChild(strong); a.appendChild(div);
+              return a.outerHTML;
+            }).join('');
+            box.hidden = false;
+          }
+        }
+        list = [current].concat(list.filter(function(x){ return x && x.slug !== current.slug; })).slice(0, 8);
+        try { localStorage.setItem('shelfstack_recent', JSON.stringify(list)); } catch(e) {}
+
+        // Exit intent: once per session. Desktop: mouse leaves toward
+        // the top. Mobile: back-button heuristic + fast scroll-up
+        // after scrolling deep into the page.
+        var modal = document.getElementById('shelfstack-exit');
+        if (!modal) return;
+        var shown = false;
+        try { shown = sessionStorage.getItem('shelfstack_exit_shown') === '1'; } catch(e) {}
+        function show(){
+          if (shown) return;
+          shown = true;
+          try { sessionStorage.setItem('shelfstack_exit_shown', '1'); } catch(e) {}
+          modal.hidden = false;
+          var close = document.getElementById('shelfstack-exit-close');
+          if (close) close.focus();
+        }
+        function hide(){ modal.hidden = true; }
+        var closeBtn = document.getElementById('shelfstack-exit-close');
+        if (closeBtn) closeBtn.addEventListener('click', hide);
+        modal.addEventListener('click', function(e){ if (e.target === modal) hide(); });
+        document.addEventListener('keydown', function(e){ if (e.key === 'Escape') hide(); });
+        document.addEventListener('mouseleave', function(e){
+          if (e.clientY <= 0) show();
+        });
+        if (!shown && window.history && history.pushState) {
+          history.pushState({ shelfstackExit: true }, '', location.href);
+          window.addEventListener('popstate', function(){
+            if (!shown) {
+              show();
+              history.pushState({ shelfstackExit: true }, '', location.href);
+            }
+          });
+        }
+        var maxY = 0, lastY = window.scrollY || 0, lastT = Date.now();
+        window.addEventListener('scroll', function(){
+          var y = window.scrollY || 0;
+          var now = Date.now();
+          if (y > maxY) maxY = y;
+          // Fast upward flick after reading deep into the page.
+          if (maxY > 700 && lastY - y > 260 && now - lastT < 350) show();
+          lastY = y; lastT = now;
+        }, { passive: true });
+      })();
+      </script>
+      ${countdown && ["announcement", "pdp", "sticky"].some((pl) => countdownHtml(countdown, pl as never)) ? COUNTDOWN_SCRIPT : ""}`;
+      const html = storePage({
+        title: metaTitle,
+        storeName: name,
+        pixelId,
+        consentEnabled,
+        theme,
+        ...chromeProps(ch),
+        preconnect: ch.preconnect,
+        announcementCountdownHtml: countdown
+          ? countdownHtml(countdown, "announcement")
+          : "",
+        extraHead:
+          (isPreview ? '<meta name="robots" content="noindex,nofollow">' : "") +
+          seoHead({
+            title: metaTitle,
+            description: metaDescription,
+            canonical,
+            imageUrl,
+            type: "product",
+            priceMinor: displayPrice,
+            currency: p.currency,
+            jsonLd: productJsonLd({
+              name: displayHeadline,
+              description: metaDescription,
+              url: canonical,
+              imageUrl,
+              sku: p.slug,
+              priceMinor: displayPrice,
+              currency: p.currency,
+              rating,
+              aggregateRatingEnabled: theme.aggregateRatingEnabled,
+            }),
+          }),
+        body,
+      });
+      return {
+        body: html,
+        ttlCapSeconds: countdownTtlCap(countdown),
+        setCookie: assignment.setCookie,
+      };
+    },
+  });
 });
 
 // ---------- checkout ----------
@@ -203,10 +982,11 @@ async function computeQuote(
   p: ProductRow,
   bumpTaken: boolean,
   couponCode: string,
+  effectivePriceMinor?: number,
 ): Promise<Quote> {
   const bump = bumpTaken ? await bumpProduct(env, p) : null;
   const bumpPrice = bump ? (p.bump_price_minor ?? bump.price_minor) : 0;
-  const subtotal = p.price_minor + bumpPrice;
+  const subtotal = (effectivePriceMinor ?? p.price_minor) + bumpPrice;
   let discount = 0;
   let couponError: string | undefined;
   if (couponCode) {
@@ -259,7 +1039,63 @@ store.get("/checkout/:slug", async (c) => {
     .bind(c.req.param("slug"))
     .first<ProductRow>();
   if (!p) return c.html(simplePage("Not found", "<h1>Product not found</h1>"), 404);
-  const { name, pixelId, consentEnabled } = await chrome(c.env);
+  c.header("Cache-Control", NO_STORE_CACHE_CONTROL);
+  const ch = await chrome(c.env);
+  const { name, pixelId, consentEnabled, turnstile, theme } = ch;
+  const assignment = assignVariant(
+    p,
+    c.req.header("cookie"),
+    c.req.url.startsWith("https://"),
+  );
+  if (assignment.setCookie) c.header("Set-Cookie", assignment.setCookie);
+  const variant = assignment.variant;
+  const countdown = await getCountdownForProduct(c.env, p.id);
+  const displayPrice = effectivePriceMinor({
+    basePriceMinor: p.price_minor,
+    variantPriceMinor: variantPriceMinor(p, variant),
+    variant,
+    countdown,
+    productId: p.id,
+  });
+  // Abandoned-checkout recovery: signed link resumes checkout with
+  // the email prefilled. The token is re-verified at order creation.
+  let recovery: { sessionId: string; exp: string; sig: string; email: string } | null = null;
+  const recoverId = c.req.query("recover") ?? "";
+  if (recoverId) {
+    const exp = c.req.query("exp") ?? "";
+    const sig = c.req.query("sig") ?? "";
+    if (await verifyRecoveryLink(c.env, recoverId, exp, sig)) {
+      const session = await c.env.DB.prepare(
+        "SELECT id, email, product_id FROM checkout_sessions WHERE id = ?",
+      )
+        .bind(recoverId)
+        .first<{ id: string; email: string; product_id: string }>();
+      if (session && session.product_id === p.id) {
+        recovery = { sessionId: session.id, exp, sig, email: session.email };
+      }
+    }
+  }
+  // One-click reorder: signed link from a delivery email prefills the
+  // buyer's email. Verified server-side; payment still happens here.
+  let reorderEmail = "";
+  const reorderId = c.req.query("reorder") ?? "";
+  if (
+    reorderId &&
+    (await verifyReorderLink(
+      c.env,
+      reorderId,
+      c.req.query("exp") ?? "",
+      c.req.query("sig") ?? "",
+    ))
+  ) {
+    const prev = await getOrder(c.env, reorderId);
+    if (prev && prev.status === "paid") reorderEmail = prev.email;
+  }
+  const couponPrefill = (c.req.query("coupon") ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, "")
+    .slice(0, 64);
   const bump = await bumpProduct(c.env, p);
   const bumpPrice = bump ? (p.bump_price_minor ?? bump.price_minor) : 0;
   const gateways = await availableGateways(c.env, p.currency);
@@ -267,38 +1103,53 @@ store.get("/checkout/:slug", async (c) => {
 
   const body = `<main class="wrap" id="main" tabindex="-1" style="max-width:680px;padding-top:36px;padding-bottom:48px">
     <h1 style="margin:0 0 6px">Checkout</h1>
-    <p class="muted">${esc(p.title)} — ${fmtMoney(p.price_minor, p.currency)}</p>
+    <p class="muted">${esc(variantHeadline(p, variant))} — ${fmtMoney(displayPrice, p.currency)}</p>
+    ${recovery ? `<div class="card" style="background:#ecfdf5;border-color:#a7f3d0;margin-bottom:16px">Welcome back — we saved your checkout. Your email is filled in below.</div>` : ""}
+    ${reorderEmail ? `<div class="card" style="background:#ecfdf5;border-color:#a7f3d0;margin-bottom:16px">Welcome back — reordering is one step: confirm payment below. Your email is filled in.</div>` : ""}
+    ${countdown ? countdownHtml(countdown, "checkout") : ""}
     ${testMode ? `<div class="card" style="background:#fef2f2;border-color:#fecaca;margin-bottom:16px"><strong>TEST MODE is on.</strong> The TEST gateway simulates payment. No real money moves. Turn test mode off in admin settings before selling for real.</div>` : ""}
     <div class="card">
     <form id="checkout-form" novalidate>
       <label for="email">Email address (delivery goes here)</label>
-      <input id="email" type="email" required autocomplete="email" placeholder="you@example.com">
+      <input id="email" type="email" required autocomplete="email" placeholder="you@example.com" value="${esc(recovery?.email ?? reorderEmail)}">
       ${bump ? `<div class="checkline"><input type="checkbox" id="bump"><div>
         <label for="bump" style="margin:0">${esc(p.bump_headline || `Add ${bump.title}`)} — ${fmtMoney(bumpPrice, p.currency)}</label>
-        <div class="muted">${esc(bump.description.slice(0, 160))}</div>
+        <div class="muted">${esc(richTextPlain(bump.description, 160))}</div>
       </div></div>` : ""}
       <label for="coupon">Coupon code (optional)</label>
-      <div style="display:flex;gap:10px"><input id="coupon" placeholder="SAVE10"><button class="btn secondary" id="applyCoupon" type="button">Apply</button></div>
+      <div style="display:flex;gap:10px"><input id="coupon" placeholder="SAVE10" value="${esc(couponPrefill)}"><button class="btn secondary" id="applyCoupon" type="button">Apply</button></div>
       <div id="totals" style="margin-top:20px;line-height:1.9"></div>
       <fieldset>
         <legend>Payment method</legend>
-        ${gateways.length ? gateways.map((g, i) => `<div style="margin:8px 0"><input type="radio" id="gateway-${g.id}" name="gateway" value="${g.id}" ${i === 0 ? "checked" : ""} style="width:auto"> <label for="gateway-${g.id}" style="display:inline;font-weight:500;margin:0">${esc(g.label)}</label></div>`).join("") : `<p class="muted">No payment gateway is configured yet. The store owner needs to add PayPal or Razorpay in admin settings.</p>`}
+        ${gateways.length ? gateways.map((g, i) => `<div style="margin:8px 0"><input type="radio" id="gateway-${g.id}" name="gateway" value="${g.id}" ${i === 0 ? "checked" : ""} style="width:auto"> <label for="gateway-${g.id}" style="display:inline;font-weight:500;margin:0">${esc(g.label)}</label></div>`).join("") : `<p class="muted">No payment gateway is configured yet. The store owner needs to add a gateway (Stripe, PayPal, Razorpay or PhonePe) in admin settings.</p>`}
       </fieldset>
       <div class="checkline" style="background:#fff;border:1px solid #a8a29e">
         <input type="checkbox" id="terms" required>
         <div><label for="terms" style="margin:0">I agree to the <a href="/policies/terms" target="_blank" rel="noopener">Terms of Service</a>, <a href="/policies/refund" target="_blank" rel="noopener">Refund Policy</a> and <a href="/policies/delivery" target="_blank" rel="noopener">Digital Delivery Policy</a>, and I consent to immediate digital delivery.</label></div>
       </div>
+      ${turnstileWidgetHtml(turnstile)}
       <div class="err" id="err" role="alert"></div>
       <button class="btn" id="pay" type="submit" style="width:100%;margin-top:22px;font-size:18px;padding:16px" ${gateways.length ? "" : "disabled"}>Pay now</button>
+      ${trustBadgesHtml(gateways)}
       <p class="muted" style="text-align:center;margin-top:12px">🔒 Payments are processed securely by the gateway. We never see your card details. See our <a href="/policies/privacy">Privacy Policy</a>.</p>
     </form>
     </div>
   </main>
-  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
+  ${countdown && (countdownHtml(countdown, "checkout") || countdownHtml(countdown, "announcement")) ? COUNTDOWN_SCRIPT : ""}
   <script>
     var slug = ${JSON.stringify(p.slug)};
     var productId = ${JSON.stringify(p.id)};
-    __shelfstackTrack('checkout_start', {product_id: productId});
+    // One idempotency key per checkout page load: double-clicks and
+    // network retries return the same order instead of duplicating it.
+    var idempotencyKey = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
+    __shelfstackTrack('checkout_start', {product_id: productId, variant: ${JSON.stringify(variant)}});
+    if (window.__shelfstackEvent) __shelfstackEvent('begin_checkout', {value:${displayPrice / 100},currency:${JSON.stringify(p.currency)},items:[{item_id:productId,item_name:${JSON.stringify(p.title)},price:${displayPrice / 100},quantity:1}]});
+    function gaClientId(){
+      if (!window.__shelfstackConsent || __shelfstackConsent() !== 'accepted') return '';
+      var m = document.cookie.match(/(?:^|; )_ga=GA\d+\.\d+\.([0-9.]+)/);
+      return m ? m[1] : '';
+    }
     ${bump ? `__shelfstackTrack('bump_shown', {product_id: productId});` : ""}
     function attr(){ return window.__shelfstackCheckoutAttr ? __shelfstackCheckoutAttr() : (window.__shelfstackAttr || {}); }
     function showErr(msg){ var e=document.getElementById('err'); e.textContent=msg; e.style.display='block'; }
@@ -330,11 +1181,16 @@ store.get("/checkout/:slug", async (c) => {
       if (!gw) { showErr('Choose a payment method.'); return; }
       if (!document.getElementById('terms').checked) { showErr('Please agree to the Terms of Service to continue.'); document.getElementById('terms').focus(); return; }
       var btn = document.getElementById('pay'); btn.disabled = true; btn.textContent = 'Processing…';
+      if (window.__shelfstackIdentify) __shelfstackIdentify(email);
+      if (window.__shelfstackEvent) __shelfstackEvent('add_payment_info', {value:${displayPrice / 100},currency:${JSON.stringify(p.currency)},payment_type:gw.value,items:[{item_id:productId,item_name:${JSON.stringify(p.title)},price:${displayPrice / 100},quantity:1}]});
       try {
-        var res = await fetch('/api/checkout/create', {method:'POST', headers:{'content-type':'application/json'},
+        var tsEl = document.querySelector('[name="cf-turnstile-response"]');
+        var res = await fetch('/api/checkout/create', {method:'POST', headers:{'content-type':'application/json','idempotency-key':idempotencyKey},
           body: JSON.stringify({slug: slug, email: email, bump: !!(bumpEl2 && bumpEl2.checked),
             coupon: document.getElementById('coupon').value.trim(), gateway: gw.value, attribution: attr(),
-            termsAccepted: true, consent: window.__shelfstackConsent ? __shelfstackConsent() : null})});
+            recovery: ${JSON.stringify(recovery)},
+            idempotencyKey: idempotencyKey, turnstileToken: tsEl ? tsEl.value : '',
+            termsAccepted: true, gaClientId: gaClientId(), consent: window.__shelfstackConsent ? __shelfstackConsent() : null})});
         var data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Checkout failed.');
         if (data.redirectUrl) { location.href = data.redirectUrl; return; }
@@ -363,10 +1219,26 @@ store.get("/checkout/:slug", async (c) => {
       }
     });
   </script>`;
-  return c.html(storePage({ title: `Checkout · ${p.title}`, storeName: name, pixelId, consentEnabled, body }));
+  return c.html(storePage({
+    title: `Checkout · ${p.title}`,
+    storeName: name,
+    pixelId,
+    consentEnabled,
+    theme,
+    ...chromeProps(ch),
+    preconnect: ch.preconnect,
+    announcementCountdownHtml: countdown
+      ? countdownHtml(countdown, "announcement")
+      : "",
+    extraHead: '<meta name="robots" content="noindex,nofollow">',
+    body,
+  }));
 });
 
 store.post("/api/checkout/quote", async (c) => {
+  if (await tooMany(c, "checkoutQuote")) {
+    return c.json({ error: "Too many requests. Please slow down." }, 429);
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     slug?: string;
     bump?: boolean;
@@ -378,15 +1250,23 @@ store.post("/api/checkout/quote", async (c) => {
     .bind(body.slug ?? "")
     .first<ProductRow>();
   if (!p) return c.json({ error: "Product not found." }, 404);
-  const q = await computeQuote(c.env, p, Boolean(body.bump), (body.coupon ?? "").trim());
-  return c.json({ ...q, currency: p.currency });
+  const assignment = assignVariant(p, c.req.header("cookie"), false, false);
+  const countdown = await getCountdownForProduct(c.env, p.id);
+  const q = await computeQuote(
+    c.env,
+    p,
+    Boolean(body.bump),
+    (body.coupon ?? "").trim(),
+    effectivePriceMinor({
+      basePriceMinor: p.price_minor,
+      variantPriceMinor: variantPriceMinor(p, assignment.variant),
+      variant: assignment.variant,
+      countdown,
+      productId: p.id,
+    }),
+  );
+  return c.json({ ...q, currency: p.currency, variant: assignment.variant });
 });
-
-async function thankYouUrl(env: Env, origin: string, orderId: string): Promise<string> {
-  const exp = Date.now() + 72 * 3600_000;
-  const sig = await hmacSha256Hex(env.MASTER_ENCRYPTION_KEY, `${orderId}.${exp}`);
-  return `${origin}/thank-you/${orderId}?exp=${exp}&sig=${sig}`;
-}
 
 store.post("/api/checkout/create", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -396,9 +1276,16 @@ store.post("/api/checkout/create", async (c) => {
     coupon?: string;
     gateway?: string;
     termsAccepted?: boolean;
+    gaClientId?: string;
     consent?: string | boolean | null;
+    idempotencyKey?: string;
+    turnstileToken?: string;
     attribution?: Partial<Attribution> & { session_id?: string };
+    recovery?: { sessionId?: string; exp?: string; sig?: string } | null;
   };
+  if (await tooMany(c, "checkoutCreate")) {
+    return c.json({ error: "Too many checkout attempts. Please wait a few minutes and try again." }, 429);
+  }
   const email = (body.email ?? "").trim().toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
     return c.json({ error: "Enter a valid email address." }, 400);
@@ -422,8 +1309,91 @@ store.post("/api/checkout/create", async (c) => {
   }
   const bump = body.bump ? await bumpProduct(c.env, p) : null;
   const couponCode = (body.coupon ?? "").trim().toUpperCase();
-  const q = await computeQuote(c.env, p, Boolean(body.bump), couponCode);
+  const assignment = assignVariant(p, c.req.header("cookie"), false, false);
+  const variant = assignment.variant;
+  const countdown = await getCountdownForProduct(c.env, p.id);
+  const effectivePrice = effectivePriceMinor({
+    basePriceMinor: p.price_minor,
+    variantPriceMinor: variantPriceMinor(p, variant),
+    variant,
+    countdown,
+    productId: p.id,
+  });
+  const q = await computeQuote(c.env, p, Boolean(body.bump), couponCode, effectivePrice);
+  // Recovery attribution only with a valid signed token for a session
+  // on this product and the same email.
+  let recoveredFromSessionId: string | null = null;
+  if (body.recovery?.sessionId) {
+    const ok = await verifyRecoveryLink(
+      c.env,
+      body.recovery.sessionId,
+      body.recovery.exp ?? "",
+      body.recovery.sig ?? "",
+    );
+    if (ok) {
+      const session = await c.env.DB.prepare(
+        "SELECT id, email, product_id FROM checkout_sessions WHERE id = ?",
+      )
+        .bind(body.recovery.sessionId)
+        .first<{ id: string; email: string; product_id: string }>();
+      if (session && session.product_id === p.id && session.email === email) {
+        recoveredFromSessionId = session.id;
+      }
+    }
+  }
   if (couponCode && q.couponError) return c.json({ error: q.couponError }, 400);
+
+  const turnstile = await verifyTurnstile(
+    c.env, body.turnstileToken ?? "", c.req.raw.headers,
+  );
+  if (!turnstile.ok) return c.json({ error: turnstile.detail }, 400);
+
+  // Idempotency: a client-supplied key (header or body) makes retries
+  // and double-clicks return the original order/response. Reusing a
+  // key for a different checkout is a 409.
+  const rawKey = (c.req.header("idempotency-key") ?? body.idempotencyKey ?? "").trim();
+  const idempotencyKey = rawKey.length >= 8 && rawKey.length <= 128 ? rawKey : "";
+  const keyHash = idempotencyKey ? await sha256Hex(`checkout:${idempotencyKey}`) : "";
+  const fingerprint = await sha256Hex(
+    JSON.stringify([p.slug, email, Boolean(body.bump), couponCode, gateway, q.total, variant]),
+  );
+  const sessionId = crypto.randomUUID();
+  const orderId = crypto.randomUUID();
+  if (keyHash) {
+    const existing = await c.env.DB.prepare(
+      "SELECT fingerprint, order_id, response_json FROM checkout_idempotency WHERE key_hash = ?",
+    ).bind(keyHash).first<{ fingerprint: string; order_id: string; response_json: string }>();
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) {
+        return c.json(
+          { error: "This idempotency key was already used for a different checkout." },
+          409,
+        );
+      }
+      if (existing.response_json) {
+        return c.json(JSON.parse(existing.response_json));
+      }
+      return c.json(
+        { error: "This checkout is already being processed. Please wait a moment.", orderId: existing.order_id },
+        409,
+      );
+    }
+    try {
+      await c.env.DB.prepare(
+        "INSERT INTO checkout_idempotency (key_hash, fingerprint, order_id) VALUES (?, ?, ?)",
+      ).bind(keyHash, fingerprint, orderId).run();
+    } catch {
+      return c.json({ error: "This checkout is already being processed. Please wait a moment." }, 409);
+    }
+  }
+  const respond = async (payload: Record<string, unknown>) => {
+    if (keyHash) {
+      await c.env.DB.prepare(
+        "UPDATE checkout_idempotency SET response_json = ? WHERE key_hash = ?",
+      ).bind(JSON.stringify(payload), keyHash).run().catch(() => undefined);
+    }
+    return c.json(payload);
+  };
 
   const terms = await getPolicy(c.env, "terms");
   const termsHash = terms ? await policyHash(terms) : "";
@@ -434,13 +1404,15 @@ store.post("/api/checkout/create", async (c) => {
         ? 0
         : null;
   const attr = consentGiven === 1 ? (body.attribution ?? {}) : {};
-  const sessionId = crypto.randomUUID();
-  const orderId = crypto.randomUUID();
+  const gaClientId =
+    consentGiven === 1 && /^[0-9.]{3,40}$/.test(body.gaClientId ?? "")
+      ? (body.gaClientId as string)
+      : "";
   const orderNumber = `SS-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `INSERT INTO checkout_sessions (id, product_id, email, bump_taken, coupon_code, ref, utm_source, utm_medium, utm_campaign, consent_given, terms_accepted)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      `INSERT INTO checkout_sessions (id, product_id, email, bump_taken, coupon_code, ref, utm_source, utm_medium, utm_campaign, consent_given, terms_accepted, variant)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
     ).bind(
       sessionId,
       p.id,
@@ -452,13 +1424,15 @@ store.post("/api/checkout/create", async (c) => {
       attr.utm_medium ?? "",
       attr.utm_campaign ?? "",
       consentGiven,
+      variant,
     ),
     c.env.DB.prepare(
       `INSERT INTO orders (id, order_number, email, status, currency, subtotal_minor, discount_minor,
          total_minor, tax_minor, tax_rate_percent, tax_label, prices_include_tax,
          terms_accepted_at, terms_policy_version, terms_policy_hash, consent_given,
-         coupon_code, gateway, checkout_session_id, ref, utm_source, utm_medium, utm_campaign)
-       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         coupon_code, gateway, checkout_session_id, ref, utm_source, utm_medium, utm_campaign,
+         variant, recovered_from_session_id, ga_client_id)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       orderId,
       orderNumber,
@@ -481,10 +1455,13 @@ store.post("/api/checkout/create", async (c) => {
       attr.utm_source ?? "",
       attr.utm_medium ?? "",
       attr.utm_campaign ?? "",
+      variant,
+      recoveredFromSessionId,
+      gaClientId,
     ),
     c.env.DB.prepare(
       "INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump) VALUES (?, ?, ?, ?, ?, 0)",
-    ).bind(crypto.randomUUID(), orderId, p.id, p.title, p.price_minor),
+    ).bind(crypto.randomUUID(), orderId, p.id, p.title, effectivePrice),
   ]);
   if (bump) {
     await c.env.DB.prepare(
@@ -504,27 +1481,46 @@ store.post("/api/checkout/create", async (c) => {
   const order = (await getOrder(c.env, orderId))!;
 
   if (q.total === 0) {
-    await completeOrder(c.env, orderId, "coupon", "free", origin);
-    return c.json({ orderId, redirectUrl: await thankYouUrl(c.env, origin, orderId) });
+    const { order: paid } = await completeOrder(c.env, orderId, "coupon", "free", origin);
+    return respond({
+      orderId,
+      checkoutSessionId: sessionId,
+      redirectUrl: await postPaymentUrl(c.env, origin, paid ?? order),
+    });
   }
   try {
     if (gateway === "test") {
-      return c.json({ orderId, redirectUrl: `/test-checkout?order=${orderId}` });
+      return respond({ orderId, checkoutSessionId: sessionId, redirectUrl: `/test-checkout?order=${orderId}` });
+    }
+    if (gateway === "stripe") {
+      const session = await stripeCreateCheckoutSession(c.env, order, origin, p.title);
+      await c.env.DB.prepare("UPDATE orders SET gateway_order_id = ? WHERE id = ?")
+        .bind(session.sessionId, orderId)
+        .run();
+      return respond({ orderId, checkoutSessionId: sessionId, redirectUrl: session.url });
+    }
+    if (gateway === "phonepe") {
+      const payment = await phonepeCreatePayment(c.env, order, origin);
+      await c.env.DB.prepare("UPDATE orders SET gateway_order_id = ? WHERE id = ?")
+        .bind(payment.gatewayOrderId, orderId)
+        .run();
+      return respond({ orderId, checkoutSessionId: sessionId, redirectUrl: payment.redirectUrl });
     }
     if (gateway === "paypal") {
       const { gatewayOrderId, approveUrl } = await paypalCreateOrder(c.env, order, origin);
       await c.env.DB.prepare("UPDATE orders SET gateway_order_id = ? WHERE id = ?")
         .bind(gatewayOrderId, orderId)
         .run();
-      return c.json({ orderId, redirectUrl: approveUrl });
+      return respond({ orderId, checkoutSessionId: sessionId, redirectUrl: approveUrl });
     }
     if (gateway === "razorpay") {
       const { gatewayOrderId, keyId } = await razorpayCreateOrder(c.env, order);
       await c.env.DB.prepare("UPDATE orders SET gateway_order_id = ? WHERE id = ?")
         .bind(gatewayOrderId, orderId)
         .run();
-      return c.json({
+      return respond({
         orderId,
+        checkoutSessionId: sessionId,
         razorpay: {
           keyId,
           gatewayOrderId,
@@ -534,6 +1530,15 @@ store.post("/api/checkout/create", async (c) => {
       });
     }
   } catch (err) {
+    // Gateway failed before payment: fail the pending order and free
+    // the idempotency key so the buyer can retry cleanly.
+    await c.env.DB.prepare(
+      "UPDATE orders SET status = 'failed', updated_at = datetime('now') WHERE id = ? AND status = 'pending'",
+    ).bind(orderId).run().catch(() => undefined);
+    if (keyHash) {
+      await c.env.DB.prepare("DELETE FROM checkout_idempotency WHERE key_hash = ?")
+        .bind(keyHash).run().catch(() => undefined);
+    }
     return c.json({ error: String(err).replace(/^Error:\s*/, "").slice(0, 300) }, 502);
   }
   return c.json({ error: "Unknown gateway." }, 400);
@@ -566,7 +1571,7 @@ store.post("/api/checkout/test-complete", async (c) => {
   const origin = new URL(c.req.url).origin;
   const { order } = await completeOrder(c.env, orderId, "test", `test_${crypto.randomUUID()}`, origin);
   if (!order) return c.json({ error: "Order not found." }, 404);
-  return c.redirect(await thankYouUrl(c.env, origin, orderId));
+  return c.redirect(await postPaymentUrl(c.env, origin, order));
 });
 
 store.get("/checkout/paypal/return", async (c) => {
@@ -580,8 +1585,15 @@ store.get("/checkout/paypal/return", async (c) => {
   try {
     const capture = await paypalCaptureOrder(c.env, paypalOrderId);
     if (capture.status === "COMPLETED") {
-      await completeOrder(c.env, orderId, "paypal", capture.captureId, origin);
-      return c.redirect(await thankYouUrl(c.env, origin, orderId));
+      const { order: paid } = await completeOrder(
+        c.env,
+        orderId,
+        "paypal",
+        capture.captureId,
+        origin,
+        { paypalVaultId: capture.vaultId },
+      );
+      return c.redirect(await postPaymentUrl(c.env, origin, paid ?? order));
     }
     return c.html(
       simplePage("Payment pending", `<h1>Payment status: ${esc(capture.status)}</h1><p>If money left your account, your download email will arrive once PayPal confirms. Order ${esc(order.order_number)}.</p>`),
@@ -611,8 +1623,79 @@ store.post("/api/checkout/razorpay/verify", async (c) => {
   );
   if (!ok) return c.json({ error: "Payment signature verification failed." }, 400);
   const origin = new URL(c.req.url).origin;
-  await completeOrder(c.env, order.id, "razorpay", body.razorpay_payment_id ?? "", origin);
-  return c.json({ ok: true, redirectUrl: await thankYouUrl(c.env, origin, order.id) });
+  const { order: paid } = await completeOrder(c.env, order.id, "razorpay", body.razorpay_payment_id ?? "", origin);
+  return c.json({ ok: true, redirectUrl: await postPaymentUrl(c.env, origin, paid ?? order) });
+});
+
+store.get("/checkout/stripe/return", async (c) => {
+  const orderId = c.req.query("order") ?? "";
+  const sessionId = c.req.query("session_id") ?? "";
+  const order = await getOrder(c.env, orderId);
+  if (!order || !sessionId) {
+    return c.html(simplePage("Payment issue", "<h1>We could not find that payment.</h1><p>Contact support with your order number.</p>"), 400);
+  }
+  const origin = new URL(c.req.url).origin;
+  try {
+    const info = await stripeRetrieveSession(c.env, sessionId);
+    if (info.orderId && info.orderId !== orderId) {
+      return c.html(simplePage("Payment issue", "<h1>Payment does not match this order.</h1><p>Contact support with your order number.</p>"), 400);
+    }
+    if (info.paymentStatus === "paid") {
+      const { order: paid } = await completeOrder(
+        c.env,
+        orderId,
+        "stripe",
+        info.paymentIntentId,
+        origin,
+        {
+          stripeCustomerId: info.customerId,
+          stripePaymentMethodId: info.paymentMethodId,
+        },
+      );
+      return c.redirect(await postPaymentUrl(c.env, origin, paid ?? order));
+    }
+    return c.html(
+      simplePage("Payment pending", `<h1>Payment status: ${esc(info.paymentStatus || info.status)}</h1><p>If money left your account, your download email will arrive once Stripe confirms. Order ${esc(order.order_number)}.</p>`),
+    );
+  } catch (err) {
+    return c.html(
+      simplePage("Payment issue", `<h1>Stripe confirmation failed</h1><p>${esc(String(err).replace(/^Error:\s*/, "").slice(0, 300))}</p><p>Order ${esc(order.order_number)}. No download was issued yet.</p>`),
+      502,
+    );
+  }
+});
+
+store.get("/checkout/phonepe/return", async (c) => {
+  const orderId = c.req.query("order") ?? "";
+  const order = await getOrder(c.env, orderId);
+  if (!order) {
+    return c.html(simplePage("Payment issue", "<h1>We could not find that payment.</h1><p>Contact support with your order number.</p>"), 400);
+  }
+  const origin = new URL(c.req.url).origin;
+  try {
+    // The redirect alone never proves payment: always ask PhonePe.
+    const status = await phonepeCheckStatus(c.env, order.order_number);
+    if (status.state === "COMPLETED") {
+      if (status.amountMinor !== null && status.amountMinor !== order.total_minor) {
+        return c.html(simplePage("Payment issue", `<h1>Payment amount does not match this order.</h1><p>Contact support with order ${esc(order.order_number)}.</p>`), 400);
+      }
+      const { order: paid } = await completeOrder(c.env, orderId, "phonepe", status.transactionId, origin);
+      return c.redirect(await postPaymentUrl(c.env, origin, paid ?? order));
+    }
+    if (status.state === "FAILED") {
+      return c.html(
+        simplePage("Payment failed", `<h1>Payment failed</h1><p>No money was taken for order ${esc(order.order_number)}. You can go back and try again.</p>`),
+      );
+    }
+    return c.html(
+      simplePage("Payment pending", `<h1>Payment is still confirming</h1><p>PhonePe has not confirmed order ${esc(order.order_number)} yet. Your download email will arrive as soon as it does — please do not pay again.</p>`),
+    );
+  } catch (err) {
+    return c.html(
+      simplePage("Payment issue", `<h1>PhonePe confirmation failed</h1><p>${esc(String(err).replace(/^Error:\s*/, "").slice(0, 300))}</p><p>Order ${esc(order.order_number)}. If money left your account, contact support.</p>`),
+      502,
+    );
+  }
 });
 
 store.get("/checkout-cancelled", async (c) => {
@@ -636,7 +1719,60 @@ store.get("/thank-you/:orderId", async (c) => {
   const origin = new URL(c.req.url).origin;
   // Fresh grants for the thank-you page; email already carries its own set.
   const links = await createGrantsAndEmail(c.env, order, origin, `thankyou:${exp}`);
-  const { name, pixelId, consentEnabled, compliance } = await chrome(c.env);
+  // Thank-you cross-sell (final funnel step), shown once until the
+  // buyer accepts or declines it.
+  let crossSellHtml = "";
+  try {
+    const session = await ensureFunnelSession(c.env, order);
+    if (session) {
+      await syncSessionFromChildren(c.env, session);
+      const fresh = await getFunnelSessionForOrder(c.env, order.id);
+      const root = await rootProductForOrder(c.env, order.id);
+      const offers = root ? await resolveOffers(c.env, root, order.currency) : {};
+      const offer = offers.cross_sell;
+      if (fresh && offer && nextStep(fresh, offers) === "thank_you") {
+        const status = stepStatus(fresh, "cross_sell");
+        if (status === "" || status === "shown") {
+          if (status === "") {
+            await setStepStatus(c.env, fresh.id, "cross_sell", "shown");
+            await recordFunnelEvent(c.env, order, "cross_sell", "shown", offer);
+          }
+          const link = await funnelUrl(c.env, origin, fresh);
+          const linkParams = new URL(link).searchParams;
+          crossSellHtml = `<div class="card" style="margin-top:22px;text-align:left">
+            <span class="badge">One more thing</span>
+            <h2 style="margin:12px 0 6px">${esc(offer.headline || offer.product.title)}</h2>
+            <p class="muted">${esc(richTextPlain(offer.product.description, 220))}</p>
+            <p><strong style="font-size:22px">${fmtMoney(offer.priceMinor, order.currency)}</strong></p>
+            <form method="post" action="/funnel/${fresh.id}/accept?exp=${linkParams.get("exp")}&sig=${linkParams.get("sig")}">
+              <input type="hidden" name="step" value="cross_sell">
+              <button class="btn" style="width:100%" type="submit">Yes, add ${esc(offer.product.title)} — ${fmtMoney(offer.priceMinor, order.currency)}</button>
+            </form>
+            <form method="post" action="/funnel/${fresh.id}/decline?exp=${linkParams.get("exp")}&sig=${linkParams.get("sig")}" style="margin-top:10px">
+              <input type="hidden" name="step" value="cross_sell">
+              <button class="btn secondary" style="width:100%" type="submit">No thanks</button>
+            </form>
+          </div>`;
+        }
+      }
+    }
+  } catch {
+    crossSellHtml = "";
+  }
+  const ch = await chrome(c.env);
+  const { name, pixelId, consentEnabled, compliance, theme } = ch;
+  const orderItems = await c.env.DB.prepare(
+    "SELECT product_id, title_snapshot, price_minor, quantity FROM order_items WHERE order_id = ?",
+  )
+    .bind(order.id)
+    .all<{ product_id: string | null; title_snapshot: string; price_minor: number; quantity: number }>()
+    .catch(() => ({ results: [] as Array<{ product_id: string | null; title_snapshot: string; price_minor: number; quantity: number }> }));
+  const purchaseItems = orderItems.results.map((i) => ({
+    item_id: i.product_id ?? i.title_snapshot,
+    item_name: i.title_snapshot,
+    price: i.price_minor / 100,
+    quantity: i.quantity,
+  }));
   const invoice =
     compliance.businessName || compliance.businessTaxId || compliance.businessAddress
       ? `<div style="text-align:left;margin-top:20px;border-top:1px solid #e7e5e4;padding-top:16px">
@@ -658,6 +1794,13 @@ store.get("/thank-you/:orderId", async (c) => {
       storeName: name,
       pixelId,
       consentEnabled,
+      theme,
+      ...chromeProps(ch),
+      metaEmailHash: ch.integrationsCfg?.metaAdvancedMatching
+        ? await sha256Hex(order.email.trim().toLowerCase())
+        : undefined,
+      preconnect: ch.preconnect,
+      extraHead: '<meta name="robots" content="noindex,nofollow">',
       body: `<main class="wrap" id="main" tabindex="-1" style="max-width:680px;padding-top:40px;padding-bottom:48px">
         <div class="card" style="text-align:center">
           <div style="font-size:52px">🎉</div>
@@ -667,16 +1810,20 @@ store.get("/thank-you/:orderId", async (c) => {
           <p class="muted">Links are valid for 72 hours, up to 5 downloads each.</p>
           ${invoice}
         </div>
+        ${crossSellHtml}
       </main>
-<script>window.__shelfstackPixel && __shelfstackPixel('track','Purchase',{value:${order.total_minor / 100},currency:${JSON.stringify(order.currency)}},{eventID:${JSON.stringify(order.id)}});</script>`
+<script>window.__shelfstackEvent && __shelfstackEvent('purchase',{value:${order.total_minor / 100},currency:${JSON.stringify(order.currency)},transaction_id:${JSON.stringify(order.order_number)},event_id:${JSON.stringify(order.id)},items:${JSON.stringify(purchaseItems)}});</script>`
     }),
   );
 });
 
 store.get("/download/:token", async (c) => {
+  if (await tooMany(c, "download")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many download attempts</h1><p>Please wait and try your link again.</p>"), 429);
+  }
   const tokenHash = await sha256Hex(c.req.param("token"));
   const grant = await c.env.DB.prepare(
-    `SELECT g.id, g.max_downloads, g.download_count, g.expires_at, f.r2_key, f.filename, f.content_type, o.status AS order_status
+    `SELECT g.id, g.max_downloads, g.download_count, g.expires_at, g.revoked_at, f.r2_key, f.filename, f.content_type, o.status AS order_status
      FROM download_grants g
      JOIN product_files f ON f.id = g.product_file_id
      JOIN orders o ON o.id = g.order_id
@@ -688,12 +1835,16 @@ store.get("/download/:token", async (c) => {
       max_downloads: number;
       download_count: number;
       expires_at: string;
+      revoked_at: string | null;
       r2_key: string;
       filename: string;
       content_type: string;
       order_status: string;
     }>();
   if (!grant) return c.html(simplePage("Invalid link", "<h1>Download link not found</h1>"), 404);
+  if (grant.revoked_at) {
+    return c.html(simplePage("Refunded", "<h1>This order was refunded</h1><p>Download links stop working after a full refund. Contact support if this is a mistake.</p>"), 403);
+  }
   if (grant.order_status !== "paid") {
     return c.html(simplePage("Not available", "<h1>This order is not paid</h1>"), 403);
   }
@@ -730,6 +1881,9 @@ const ALLOWED_EVENTS = new Set([
 ]);
 
 store.post("/api/events", async (c) => {
+  if (await tooMany(c, "events")) {
+    return c.json({ error: "Too many requests." }, 429);
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     consent?: boolean | string;
     events?: Array<Record<string, unknown>>;
@@ -746,16 +1900,20 @@ store.post("/api/events", async (c) => {
     return c.json({ ok: true, recorded: 0, dropped: events.length });
   }
   let recorded = 0;
+  const device = deviceFromUserAgent(c.req.header("user-agent") ?? "");
   for (const e of events) {
     const type = String(e.event_type ?? "");
     if (!ALLOWED_EVENTS.has(type)) continue;
     recorded++;
     await recordEvent(c.env, {
       event_type: type,
+      device,
+      path: String(e.path ?? "").slice(0, 300),
       session_id: String(e.session_id ?? "").slice(0, 64),
       product_id: e.product_id ? String(e.product_id) : null,
       value_minor: typeof e.value_minor === "number" ? e.value_minor : null,
       currency: String(e.currency ?? ""),
+      variant: String(e.variant ?? ""),
       attribution: {
         ref: String(e.ref ?? "").slice(0, 120),
         utm_source: String(e.utm_source ?? "").slice(0, 120),
@@ -768,41 +1926,122 @@ store.post("/api/events", async (c) => {
 });
 
 // ---------- policy pages ----------
-
-function renderPolicyBody(body: string): string {
-  return body
-    .split(/\n{2,}/)
-    .map((block) => {
-      const text = block.trim();
-      if (!text) return "";
-      if (text.startsWith("## ")) return `<h2>${esc(text.slice(3).trim())}</h2>`;
-      const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-      if (lines.length > 1 && lines.every((l) => l.startsWith("- "))) {
-        return `<ul>${lines.map((l) => `<li>${esc(l.slice(2))}</li>`).join("")}</ul>`;
-      }
-      return `<p>${esc(text).replaceAll("\n", "<br>")}</p>`;
-    })
-    .join("");
-}
+// Bodies may be legacy plain text (## headings, - lists) or
+// sanitised HTML from the WYSIWYG editor; renderRichText handles both.
 
 store.get("/policies/:slug", async (c) => {
-  const policy = await getPolicy(c.env, c.req.param("slug"));
+  const slug = c.req.param("slug");
+  const policy = await getPolicy(c.env, slug);
   if (!policy) {
     return c.html(simplePage("Not found", "<h1>Policy not found</h1>"), 404);
   }
-  const { name, pixelId, consentEnabled } = await chrome(c.env);
-  return c.html(
-    storePage({
-      title: `${policy.title} · ${name}`,
-      storeName: name,
-      pixelId,
-      consentEnabled,
-      body: `<main class="wrap" id="main" tabindex="-1" style="max-width:760px;padding-top:36px;padding-bottom:48px">
+  return cachedResponse(c, {
+    path: `/policies/${slug}`,
+    render: async () => {
+      const ch = await chrome(c.env);
+      const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
+      const announcementCd = await announcementCountdown(c.env, null);
+      const html = storePage({
+        title: `${policy.title} · ${ch.name}`,
+        storeName: ch.name,
+        pixelId: ch.pixelId,
+        consentEnabled: ch.consentEnabled,
+        theme: ch.theme,
+        ...chromeProps(ch),
+        preconnect: ch.preconnect,
+        announcementCountdownHtml: announcementCd,
+        extraHead: seoHead({
+          title: `${policy.title} · ${ch.name}`,
+          description: `${policy.title} for ${ch.name}.`,
+          canonical: `${origin}/policies/${slug}`,
+        }),
+        body: `<main class="wrap" id="main" tabindex="-1" style="max-width:760px;padding-top:36px;padding-bottom:48px">
         <h1>${esc(policy.title)}</h1>
         <p class="muted">Version ${policy.version} · Last updated ${esc(policy.updated_at)} UTC</p>
-        <div class="policy-body">${renderPolicyBody(policy.body)}</div>
-      </main>`,
-    }),
+        <div class="policy-body ss-richtext">${renderRichText(policy.body)}</div>
+      </main>
+      ${announcementCd ? COUNTDOWN_SCRIPT : ""}`,
+      });
+      return { body: html };
+    },
+  });
+});
+
+// ---------- custom pages (Milestone E) ----------
+
+store.get("/pages/:slug", async (c) => {
+  const slug = c.req.param("slug");
+  const page = await c.env.DB.prepare(
+    "SELECT * FROM pages WHERE slug = ? AND status = 'published'",
+  )
+    .bind(slug)
+    .first<{
+      slug: string; title: string; body: string;
+      meta_title: string; meta_description: string; updated_at: string;
+    }>()
+    .catch(() => null);
+  if (!page) {
+    return c.html(simplePage("Not found", "<h1>Page not found</h1>"), 404);
+  }
+  return cachedResponse(c, {
+    path: `/pages/${slug}`,
+    render: async () => {
+      const ch = await chrome(c.env);
+      const origin = siteOrigin(c.env, c.req.url, ch.siteUrl);
+      const announcementCd = await announcementCountdown(c.env, null);
+      const html = storePage({
+        title: `${page.meta_title || page.title} · ${ch.name}`,
+        storeName: ch.name,
+        pixelId: ch.pixelId,
+        consentEnabled: ch.consentEnabled,
+        theme: ch.theme,
+        ...chromeProps(ch),
+        preconnect: ch.preconnect,
+        announcementCountdownHtml: announcementCd,
+        extraHead: seoHead({
+          title: `${page.meta_title || page.title} · ${ch.name}`,
+          description: page.meta_description || richTextPlain(page.body, 200) || page.title,
+          canonical: `${origin}/pages/${slug}`,
+        }),
+        body: `<main class="wrap" id="main" tabindex="-1" style="max-width:760px;padding-top:36px;padding-bottom:48px">
+        <h1>${esc(page.title)}</h1>
+        <div class="policy-body ss-richtext">${renderRichText(page.body)}</div>
+      </main>
+      ${announcementCd ? COUNTDOWN_SCRIPT : ""}`,
+      });
+      return { body: html };
+    },
+  });
+});
+
+// ---------- one-click reorder (signed delivery-email link) ----------
+
+store.get("/reorder/:orderId", async (c) => {
+  const orderId = c.req.param("orderId");
+  const exp = c.req.query("exp") ?? "";
+  const sig = c.req.query("sig") ?? "";
+  if (!(await verifyReorderLink(c.env, orderId, exp, sig))) {
+    return c.html(
+      simplePage("Link expired", "<h1>This reorder link has expired</h1><p>Head back to the store and check out again whenever you are ready.</p>"),
+      403,
+    );
+  }
+  const order = await getOrder(c.env, orderId);
+  if (!order || order.status !== "paid") {
+    return c.html(simplePage("Not available", "<h1>That order is not available for reorder</h1>"), 404);
+  }
+  const item = await c.env.DB.prepare(
+    `SELECT p.slug FROM order_items i JOIN products p ON p.id = i.product_id
+     WHERE i.order_id = ? AND i.is_bump = 0 AND p.status = 'active'
+     ORDER BY i.created_at LIMIT 1`,
+  )
+    .bind(orderId)
+    .first<{ slug: string }>();
+  if (!item) {
+    return c.html(simplePage("Not available", "<h1>That product is no longer available</h1>"), 404);
+  }
+  return c.redirect(
+    `/checkout/${item.slug}?reorder=${orderId}&exp=${encodeURIComponent(exp)}&sig=${encodeURIComponent(sig)}`,
   );
 });
 
@@ -834,6 +2073,9 @@ store.get("/unsubscribe", async (c) => {
 });
 
 store.post("/unsubscribe", async (c) => {
+  if (await tooMany(c, "unsubscribe")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many attempts</h1><p>Please wait and try again.</p>"), 429);
+  }
   let email = "";
   let token = "";
   const contentType = c.req.header("content-type") ?? "";
@@ -865,139 +2107,361 @@ store.post("/unsubscribe", async (c) => {
   );
 });
 
-// ---------- webhooks ----------
+// ---------- post-purchase funnel ----------
 
-async function logWebhook(
+async function funnelContext(
   env: Env,
-  gateway: string,
-  eventType: string,
-  externalId: string,
-  verified: boolean,
-  processed: boolean,
-  payload: string,
-): Promise<void> {
-  await env.DB.prepare(
-    "INSERT INTO webhook_log (id, gateway, event_type, external_id, verified, processed, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-  )
-    .bind(
-      crypto.randomUUID(),
-      gateway,
-      eventType,
-      externalId,
-      verified ? 1 : 0,
-      processed ? 1 : 0,
-      payload.slice(0, 8000),
-    )
-    .run();
+  sessionId: string,
+  exp: string,
+  sig: string,
+) {
+  const session = await verifyFunnelLink(env, sessionId, exp, sig);
+  if (!session) return null;
+  const parent = await getOrder(env, session.parent_order_id);
+  if (!parent || parent.status !== "paid") return null;
+  await syncSessionFromChildren(env, session);
+  const fresh = await getFunnelSessionForOrder(env, parent.id);
+  if (!fresh) return null;
+  const root = await rootProductForOrder(env, parent.id);
+  const offers = root ? await resolveOffers(env, root, parent.currency) : {};
+  return { session: fresh, parent, root, offers };
 }
 
-store.post("/webhooks/paypal", async (c) => {
-  const raw = await c.req.text();
-  const verified = await paypalVerifyWebhook(c.env, c.req.raw.headers, raw);
-  let event: {
-    event_type?: string;
-    resource?: { id?: string; custom_id?: string; status?: string };
-  } = {};
-  try {
-    event = JSON.parse(raw);
-  } catch {
-    // ignore
+function funnelOfferPage(opts: {
+  storeName: string;
+  pixelId: string;
+  consentEnabled: boolean;
+  theme?: ThemeSettings;
+  preconnect?: string[];
+  chrome?: Chrome;
+  sessionId: string;
+  exp: string;
+  sig: string;
+  offer: FunnelOffer;
+  currency: string;
+  gateway: string;
+  testMode: boolean;
+}): string {
+  const { offer } = opts;
+  const stepLabel =
+    offer.step === "downsell"
+      ? "Wait — a smaller option"
+      : offer.step === "upsell2"
+        ? "One more upgrade"
+        : "Special one-time offer";
+  const oneClick =
+    opts.gateway === "stripe" || opts.gateway === "paypal" || opts.gateway === "test";
+  const body = `<main class="wrap" id="main" tabindex="-1" style="max-width:680px;padding-top:36px;padding-bottom:48px">
+    <div class="card" style="text-align:center">
+      <span class="badge">${stepLabel}</span>
+      ${opts.testMode ? `<p><span class="badge bad">TEST GATEWAY — NO REAL MONEY</span></p>` : ""}
+      <h1 style="margin:14px 0 8px">${esc(offer.headline || offer.product.title)}</h1>
+      ${offer.product.image_key ? `<img src="/media/${esc(offer.product.image_key)}" alt="${esc(offer.product.image_alt || offer.product.title)}" width="1200" height="900" loading="lazy" style="width:100%;height:auto;border-radius:14px;margin:10px 0">` : ""}
+      <div class="ss-richtext">${renderRichText(offer.product.description)}</div>
+      <p><strong style="font-size:30px">${fmtMoney(offer.priceMinor, opts.currency)}</strong>
+      ${offer.product.price_minor !== offer.priceMinor ? `<span class="compare">${fmtMoney(offer.product.price_minor, opts.currency)}</span>` : ""}</p>
+      <p class="muted">${oneClick ? "One click — charged to the payment method you just used. Delivered instantly by email." : "You will confirm payment on the next screen. Delivered instantly by email."}</p>
+      <form method="post" action="/funnel/${opts.sessionId}/accept?exp=${encodeURIComponent(opts.exp)}&sig=${encodeURIComponent(opts.sig)}">
+        <input type="hidden" name="step" value="${offer.step}">
+        <button class="btn" style="width:100%;font-size:18px;padding:16px" type="submit">Yes, add ${esc(offer.product.title)} — ${fmtMoney(offer.priceMinor, opts.currency)}</button>
+      </form>
+      <form method="post" action="/funnel/${opts.sessionId}/decline?exp=${encodeURIComponent(opts.exp)}&sig=${encodeURIComponent(opts.sig)}" style="margin-top:12px">
+        <input type="hidden" name="step" value="${offer.step}">
+        <button class="btn secondary" style="width:100%" type="submit">No thanks, continue</button>
+      </form>
+    </div>
+  </main>`;
+  return storePage({
+    title: offer.headline || offer.product.title,
+    storeName: opts.storeName,
+    pixelId: opts.pixelId,
+    consentEnabled: opts.consentEnabled,
+    theme: opts.theme,
+    ...(opts.chrome ? chromeProps(opts.chrome) : {}),
+    preconnect: opts.preconnect,
+    extraHead: '<meta name="robots" content="noindex,nofollow">',
+    body,
+  });
+}
+
+store.get("/funnel/:sessionId", async (c) => {
+  if (await tooMany(c, "funnel")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many requests</h1><p>Please wait a moment.</p>"), 429);
   }
-  let processed = false;
-  if (verified && event.event_type === "PAYMENT.CAPTURE.COMPLETED") {
-    const orderId = event.resource?.custom_id ?? "";
-    if (orderId) {
-      const origin = new URL(c.req.url).origin;
-      await completeOrder(c.env, orderId, "paypal", event.resource?.id ?? "", origin);
-      processed = true;
-    }
+  const exp = c.req.query("exp") ?? "";
+  const sig = c.req.query("sig") ?? "";
+  const ctx = await funnelContext(c.env, c.req.param("sessionId"), exp, sig);
+  if (!ctx) {
+    return c.html(
+      simplePage("Link expired", "<h1>This offer link has expired</h1><p>Your original order is complete — use the download links in your email.</p>"),
+      403,
+    );
   }
-  await logWebhook(c.env, "paypal", event.event_type ?? "", event.resource?.id ?? "", verified, processed, raw);
-  return c.json({ ok: true }, verified ? 200 : 400);
+  const origin = new URL(c.req.url).origin;
+  const step = nextStep(ctx.session, ctx.offers);
+  if (step === "thank_you") {
+    return c.redirect(await thankYouUrl(c.env, origin, ctx.parent.id));
+  }
+  const offer = ctx.offers[step]!;
+  if (stepStatus(ctx.session, step) === "") {
+    await setStepStatus(c.env, ctx.session.id, step, "shown");
+    await recordFunnelEvent(c.env, ctx.parent, step, "shown", offer);
+  }
+  const ch = await chrome(c.env);
+  const { name, pixelId, consentEnabled } = ch;
+  const settings = await getSettings(c.env, ["test_mode"]);
+  return c.html(
+    funnelOfferPage({
+      storeName: name,
+      pixelId,
+      consentEnabled,
+      theme: ch.theme,
+      preconnect: ch.preconnect,
+      chrome: ch,
+      sessionId: ctx.session.id,
+      exp,
+      sig,
+      offer,
+      currency: ctx.parent.currency,
+      gateway: ctx.parent.gateway,
+      testMode: settings.test_mode === "1" && ctx.parent.gateway === "test",
+    }),
+  );
 });
 
-store.post("/webhooks/razorpay", async (c) => {
-  const raw = await c.req.text();
-  const signature = c.req.header("x-razorpay-signature") ?? "";
-  const verified = await razorpayVerifyWebhook(c.env, raw, signature);
-  let event: {
-    event?: string;
-    payload?: {
-      payment?: {
-        entity?: { id?: string; order_id?: string; notes?: { order_id?: string } };
+store.post("/funnel/:sessionId/accept", async (c) => {
+  if (await tooMany(c, "funnel")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many requests</h1>"), 429);
+  }
+  const exp = c.req.query("exp") ?? "";
+  const sig = c.req.query("sig") ?? "";
+  const ctx = await funnelContext(c.env, c.req.param("sessionId"), exp, sig);
+  if (!ctx) {
+    return c.html(simplePage("Link expired", "<h1>This offer link has expired</h1>"), 403);
+  }
+  const origin = new URL(c.req.url).origin;
+  const form = await c.req.formData().catch(() => null);
+  const step = String(form?.get("step") ?? "") as FunnelStep;
+  const offer = ctx.offers[step];
+  const funnelBack = await funnelUrl(c.env, origin, ctx.session);
+  if (!offer) return c.redirect(funnelBack);
+  // Idempotent accept: already accepted (or child already paid) just
+  // moves on — never a second charge.
+  const existingChild = await getChildOrder(c.env, ctx.parent.id, step);
+  if (stepStatus(ctx.session, step) === "accepted" || existingChild?.status === "paid") {
+    if (stepStatus(ctx.session, step) !== "accepted") {
+      await setStepStatus(c.env, ctx.session.id, step, "accepted");
+    }
+    return c.redirect(
+      step === "cross_sell"
+        ? await thankYouUrl(c.env, origin, ctx.parent.id)
+        : funnelBack,
+    );
+  }
+  // Only the current step (or the thank-you cross-sell) can be accepted.
+  const current = nextStep(ctx.session, ctx.offers);
+  if (step !== current && !(step === "cross_sell" && current === "thank_you")) {
+    return c.redirect(funnelBack);
+  }
+  const child = await createChildOrder(c.env, ctx.parent, offer);
+  try {
+    const outcome = await chargeChildOrder(c.env, ctx.parent, child, offer, origin);
+    if (outcome.kind === "paid") {
+      await completeOrder(c.env, child.id, outcome.gateway, outcome.paymentId, origin);
+      await setStepStatus(c.env, ctx.session.id, step, "accepted");
+      await recordFunnelEvent(c.env, ctx.parent, step, "accepted", offer);
+      return c.redirect(
+        step === "cross_sell"
+          ? await thankYouUrl(c.env, origin, ctx.parent.id)
+          : funnelBack,
+      );
+    }
+    if (outcome.kind === "redirect") {
+      return c.redirect(outcome.url);
+    }
+    // Razorpay second checkout, prefilled with the buyer's email.
+    const ch = await chrome(c.env);
+    const { name, pixelId, consentEnabled } = ch;
+    return c.html(
+      storePage({
+        title: `Confirm payment · ${offer.product.title}`,
+        storeName: name,
+        pixelId,
+        consentEnabled,
+        theme: ch.theme,
+        preconnect: ch.preconnect,
+        extraHead: '<meta name="robots" content="noindex,nofollow">',
+        body: `<main class="wrap" id="main" tabindex="-1" style="max-width:560px;padding-top:40px;padding-bottom:48px">
+          <div class="card" style="text-align:center">
+            <h1>Confirm your add-on</h1>
+            <p>${esc(offer.product.title)} — <strong>${fmtMoney(child.total_minor, child.currency)}</strong></p>
+            <p class="muted">Payment is confirmed with Razorpay (UPI / card / netbanking).</p>
+            <button class="btn" id="pay" style="width:100%;font-size:18px;padding:16px" type="button">Pay ${fmtMoney(child.total_minor, child.currency)}</button>
+            <div class="err" id="err" role="alert"></div>
+            <p style="margin-top:14px"><a href="${esc(funnelBack)}">Back to offers</a></p>
+          </div>
+        </main>
+        <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
+        <script>
+          document.getElementById('pay').addEventListener('click', function(){
+            var rzp = new Razorpay({
+              key: ${JSON.stringify(outcome.keyId)},
+              amount: ${outcome.amount},
+              currency: ${JSON.stringify(outcome.currency)},
+              order_id: ${JSON.stringify(outcome.gatewayOrderId)},
+              name: ${JSON.stringify(name)},
+              prefill: { email: ${JSON.stringify(outcome.email)} },
+              handler: async function(resp){
+                var v = await fetch('/api/checkout/razorpay/verify', {method:'POST', headers:{'content-type':'application/json'},
+                  body: JSON.stringify({orderId: ${JSON.stringify(child.id)}, razorpay_order_id: resp.razorpay_order_id,
+                    razorpay_payment_id: resp.razorpay_payment_id, razorpay_signature: resp.razorpay_signature})});
+                var vd = await v.json();
+                if (v.ok && vd.redirectUrl) location.href = vd.redirectUrl;
+                else { var e = document.getElementById('err'); e.textContent = vd.error || 'Payment verification failed.'; e.style.display = 'block'; }
+              }
+            });
+            rzp.open();
+          });
+        </script>`,
+      }),
+    );
+  } catch (err) {
+    return c.html(
+      simplePage(
+        "Payment issue",
+        `<h1>We could not charge that add-on</h1><p>${esc(String(err).replace(/^Error:\s*/, "").slice(0, 300))}</p><p>Your original order is unaffected. <a href="${esc(funnelBack)}">Back to offers</a></p>`,
+      ),
+      502,
+    );
+  }
+});
+
+store.post("/funnel/:sessionId/decline", async (c) => {
+  if (await tooMany(c, "funnel")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many requests</h1>"), 429);
+  }
+  const exp = c.req.query("exp") ?? "";
+  const sig = c.req.query("sig") ?? "";
+  const ctx = await funnelContext(c.env, c.req.param("sessionId"), exp, sig);
+  if (!ctx) {
+    return c.html(simplePage("Link expired", "<h1>This offer link has expired</h1>"), 403);
+  }
+  const origin = new URL(c.req.url).origin;
+  const form = await c.req.formData().catch(() => null);
+  const step = String(form?.get("step") ?? "") as FunnelStep;
+  const offer = ctx.offers[step];
+  if (offer && stepStatus(ctx.session, step) !== "accepted") {
+    if (stepStatus(ctx.session, step) !== "declined") {
+      await setStepStatus(c.env, ctx.session.id, step, "declined");
+      await recordFunnelEvent(c.env, ctx.parent, step, "declined", offer);
+    }
+  }
+  if (step === "cross_sell") {
+    return c.redirect(await thankYouUrl(c.env, origin, ctx.parent.id));
+  }
+  return c.redirect(await funnelUrl(c.env, origin, ctx.session));
+});
+
+// ---------- abandoned-checkout recovery link ----------
+
+store.get("/recover/:sessionId", async (c) => {
+  if (await tooMany(c, "recover")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many requests</h1>"), 429);
+  }
+  const sessionId = c.req.param("sessionId");
+  const exp = c.req.query("exp") ?? "";
+  const sig = c.req.query("sig") ?? "";
+  if (!(await verifyRecoveryLink(c.env, sessionId, exp, sig))) {
+    return c.html(
+      simplePage("Link expired", "<h1>This recovery link has expired</h1><p>Head back to the store and check out again whenever you are ready.</p>"),
+      403,
+    );
+  }
+  const session = await c.env.DB.prepare(
+    `SELECT cs.id, p.slug FROM checkout_sessions cs
+     JOIN products p ON p.id = cs.product_id WHERE cs.id = ? AND p.status = 'active'`,
+  )
+    .bind(sessionId)
+    .first<{ id: string; slug: string }>();
+  if (!session) {
+    return c.html(simplePage("Not found", "<h1>That checkout is no longer available</h1>"), 404);
+  }
+  return c.redirect(
+    `/checkout/${session.slug}?recover=${session.id}&exp=${encodeURIComponent(exp)}&sig=${encodeURIComponent(sig)}`,
+  );
+});
+
+// Deterministic gateway-helper probe for smoke tests, test mode only:
+// proves PhonePe v1 base64 + X-VERIFY checksum construction against
+// the configured (fake) salt without calling PhonePe.
+store.post("/api/__test/gateway-helpers", async (c) => {
+  const s = await getSettings(c.env, ["test_mode", "phonepe_salt_key", "phonepe_salt_index"]);
+  if (s.test_mode !== "1") return c.json({ error: "Not found." }, 404);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    action?: string;
+    payload?: Record<string, unknown>;
+  };
+  if (body.action === "phonepe-v1-checksum") {
+    const base64Payload = base64EncodeUtf8(JSON.stringify(body.payload ?? {}));
+    const checksum = await phonepeV1Checksum(
+      base64Payload,
+      "/pg/v1/pay",
+      s.phonepe_salt_key,
+      s.phonepe_salt_index || "1",
+    );
+    return c.json({ base64Payload, checksum });
+  }
+  return c.json({ error: "Unknown action." }, 400);
+});
+
+// ---------- webhooks ----------
+// Verification + processing live in lib/webhooks.ts so the admin Ops
+// replay action re-runs exactly the same idempotent handler. Only
+// signature-verified payloads are ever processed here, and only
+// verified rows can be replayed later.
+
+for (const gateway of ["paypal", "razorpay", "stripe", "phonepe", "zeptomail"] as const) {
+  store.post(`/webhooks/${gateway}`, async (c) => {
+    const raw = await c.req.text();
+    const origin = new URL(c.req.url).origin;
+    let verified = false;
+    if (gateway === "zeptomail") {
+      const s = await getSettings(c.env, ["zeptomail_webhook_secret"]);
+      if (s.zeptomail_webhook_secret) {
+        verified = await verifyWebhook(c.env, gateway, c.req.raw.headers, raw);
+        if (!verified) {
+          await logWebhook(c.env, gateway, "", "", false, false, raw, "Bad webhook secret");
+          return c.json({ ok: false }, 401);
+        }
+      }
+      // No secret configured: accepted but marked unverified, so it
+      // can never be replayed from Ops. Set a webhook secret in
+      // Settings to get verified, replayable ZeptoMail webhooks.
+    } else {
+      verified = await verifyWebhook(c.env, gateway, c.req.raw.headers, raw);
+      if (!verified) {
+        let eventType = "";
+        try {
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          eventType = String(parsed.event_type ?? parsed.event ?? parsed.type ?? "");
+        } catch { /* keep empty */ }
+        await logWebhook(c.env, gateway, eventType, "", false, false, raw, "Signature verification failed");
+        return c.json({ ok: true }, 400);
+      }
+    }
+    let outcome;
+    try {
+      outcome = await processWebhookPayload(c.env, gateway, raw, origin);
+    } catch (err) {
+      outcome = {
+        eventType: "", externalId: "", processed: false,
+        error: String(err).slice(0, 300),
       };
-    };
-  } = {};
-  try {
-    event = JSON.parse(raw);
-  } catch {
-    // ignore
-  }
-  let processed = false;
-  if (verified && event.event === "payment.captured") {
-    const entity = event.payload?.payment?.entity;
-    let orderId = entity?.notes?.order_id ?? "";
-    if (!orderId && entity?.order_id) {
-      const row = await c.env.DB.prepare(
-        "SELECT id FROM orders WHERE gateway = 'razorpay' AND gateway_order_id = ?",
-      )
-        .bind(entity.order_id)
-        .first<{ id: string }>();
-      orderId = row?.id ?? "";
     }
-    if (orderId) {
-      const origin = new URL(c.req.url).origin;
-      await completeOrder(c.env, orderId, "razorpay", entity?.id ?? "", origin);
-      processed = true;
-    }
-  }
-  await logWebhook(c.env, "razorpay", event.event ?? "", event.payload?.payment?.entity?.id ?? "", verified, processed, raw);
-  return c.json({ ok: true }, verified ? 200 : 400);
-});
-
-store.post("/webhooks/zeptomail", async (c) => {
-  const raw = await c.req.text();
-  const s = await getSettings(c.env, ["zeptomail_webhook_secret"]);
-  const provided = c.req.header("x-zeptomail-secret") ?? "";
-  const verified = s.zeptomail_webhook_secret
-    ? timingSafeEqual(provided, s.zeptomail_webhook_secret)
-    : false;
-  if (s.zeptomail_webhook_secret && !verified) {
-    await logWebhook(c.env, "zeptomail", "", "", false, false, raw);
-    return c.json({ ok: false }, 401);
-  }
-  let payload: Record<string, unknown> = {};
-  try {
-    payload = JSON.parse(raw);
-  } catch {
-    // ignore
-  }
-  // ZeptoMail payload shapes vary by event; extract defensively.
-  const eventsRaw = (payload.events ?? payload.event_data ?? [payload]) as Array<Record<string, unknown>>;
-  let processed = false;
-  for (const e of Array.isArray(eventsRaw) ? eventsRaw : [payload]) {
-    const type = String(e.event_name ?? e.event ?? e.type ?? payload.event_name ?? "").toLowerCase();
-    const email = String(
-      (e.email_address as string) ??
-        (e.to as string) ??
-        ((e.email as Record<string, unknown>)?.address as string) ??
-        "",
-    ).toLowerCase();
-    const messageId = String(e.message_id ?? e.request_id ?? "");
-    await c.env.DB.prepare(
-      "INSERT INTO email_events (id, email, event_type, provider, provider_message_id, detail_json) VALUES (?, ?, ?, 'zeptomail', ?, ?)",
-    )
-      .bind(crypto.randomUUID(), email, type || "unknown", messageId, JSON.stringify(e).slice(0, 2000))
-      .run();
-    if (email && (type.includes("bounce") || type.includes("complaint") || type.includes("spam"))) {
-      await c.env.DB.prepare(
-        "INSERT OR IGNORE INTO suppressions (email, reason) VALUES (?, ?)",
-      )
-        .bind(email, type)
-        .run();
-    }
-    processed = true;
-  }
-  await logWebhook(c.env, "zeptomail", String(payload.event_name ?? ""), "", verified, processed, raw);
-  return c.json({ ok: true });
-});
+    await logWebhook(
+      c.env, gateway, outcome.eventType, outcome.externalId,
+      verified, outcome.processed, raw, outcome.error,
+    );
+    return c.json({ ok: true });
+  });
+}

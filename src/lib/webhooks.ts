@@ -1,0 +1,482 @@
+// Webhook processing shared by the live webhook endpoints and the
+// admin replay action. Processing is idempotent: order completion is
+// already idempotent, suppression inserts ignore duplicates, and
+// ZeptoMail email events are de-duplicated by provider message id.
+// Replay only ever re-runs payloads that were signature-verified when
+// first received (enforced by the admin endpoint).
+
+import { Env, getSettings, timingSafeEqual } from "./core";
+import { completeOrder, getOrder } from "./payments";
+import { paypalVerifyWebhook } from "./paypal";
+import { razorpayVerifyWebhook } from "./razorpay";
+import {
+  fromStripeAmount,
+  stripeRetrieveSession,
+  stripeVerifyWebhook,
+} from "./stripe";
+import {
+  base64DecodeUtf8,
+  phonepeCheckStatus,
+  phonepeVerifyV1Callback,
+  phonepeVerifyV2Webhook,
+} from "./phonepe";
+import { applyRefund } from "./refunds";
+
+export async function logWebhook(
+  env: Env,
+  gateway: string,
+  eventType: string,
+  externalId: string,
+  verified: boolean,
+  processed: boolean,
+  payload: string,
+  error = "",
+): Promise<string> {
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO webhook_log (id, gateway, event_type, external_id, verified, processed, payload_json, error)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      id,
+      gateway,
+      eventType,
+      externalId,
+      verified ? 1 : 0,
+      processed ? 1 : 0,
+      payload.slice(0, 8000),
+      error.slice(0, 500),
+    )
+    .run();
+  return id;
+}
+
+export interface WebhookOutcome {
+  eventType: string;
+  externalId: string;
+  processed: boolean;
+  error: string;
+}
+
+// Runs one (already verified) payload through the gateway handler.
+export async function processWebhookPayload(
+  env: Env,
+  gateway: string,
+  raw: string,
+  origin: string,
+): Promise<WebhookOutcome> {
+  if (gateway === "paypal") {
+    let event: {
+      event_type?: string;
+      resource?: { id?: string; custom_id?: string; status?: string };
+    } = {};
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return { eventType: "", externalId: "", processed: false, error: "Invalid JSON payload" };
+    }
+    let processed = false;
+    let error = "";
+    if (event.event_type === "PAYMENT.CAPTURE.COMPLETED") {
+      const orderId = event.resource?.custom_id ?? "";
+      if (orderId) {
+        const { order } = await completeOrder(
+          env,
+          orderId,
+          "paypal",
+          event.resource?.id ?? "",
+          origin,
+        );
+        processed = Boolean(order);
+        if (!order) error = `Order ${orderId} not found`;
+      } else {
+        error = "No order id (custom_id) in payload";
+      }
+    } else {
+      processed = true; // acknowledged, nothing to do for other events
+    }
+    return {
+      eventType: event.event_type ?? "",
+      externalId: event.resource?.id ?? "",
+      processed,
+      error,
+    };
+  }
+
+  if (gateway === "razorpay") {
+    let event: {
+      event?: string;
+      payload?: {
+        payment?: {
+          entity?: { id?: string; order_id?: string; notes?: { order_id?: string } };
+        };
+      };
+    } = {};
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return { eventType: "", externalId: "", processed: false, error: "Invalid JSON payload" };
+    }
+    let processed = false;
+    let error = "";
+    if (event.event === "payment.captured") {
+      const entity = event.payload?.payment?.entity;
+      let orderId = entity?.notes?.order_id ?? "";
+      if (!orderId && entity?.order_id) {
+        const row = await env.DB.prepare(
+          "SELECT id FROM orders WHERE gateway = 'razorpay' AND gateway_order_id = ?",
+        )
+          .bind(entity.order_id)
+          .first<{ id: string }>();
+        orderId = row?.id ?? "";
+      }
+      if (orderId) {
+        const { order } = await completeOrder(
+          env,
+          orderId,
+          "razorpay",
+          entity?.id ?? "",
+          origin,
+        );
+        processed = Boolean(order);
+        if (!order) error = `Order ${orderId} not found`;
+      } else {
+        error = "No matching order for payment";
+      }
+    } else {
+      processed = true;
+    }
+    return {
+      eventType: event.event ?? "",
+      externalId: event.payload?.payment?.entity?.id ?? "",
+      processed,
+      error,
+    };
+  }
+
+  if (gateway === "stripe") {
+    let event: {
+      type?: string;
+      data?: { object?: Record<string, unknown> };
+    } = {};
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return { eventType: "", externalId: "", processed: false, error: "Invalid JSON payload" };
+    }
+    const obj = event.data?.object ?? {};
+    const type = event.type ?? "";
+    let processed = false;
+    let error = "";
+    try {
+      if (type === "checkout.session.completed") {
+        const metadata = obj.metadata as { order_id?: string } | undefined;
+        const orderId = metadata?.order_id ?? String(obj.client_reference_id ?? "");
+        const pi = obj.payment_intent as
+          | string
+          | { id?: string; customer?: string; payment_method?: string | { id?: string } }
+          | undefined;
+        let paymentIntentId = typeof pi === "string" ? pi : (pi?.id ?? "");
+        let customerId = typeof obj.customer === "string" ? obj.customer : "";
+        let paymentMethodId = "";
+        if (typeof pi === "object" && pi) {
+          customerId = customerId || (pi.customer ?? "");
+          paymentMethodId =
+            typeof pi.payment_method === "string"
+              ? pi.payment_method
+              : (pi.payment_method?.id ?? "");
+        }
+        if (obj.payment_status === "paid" && orderId) {
+          // Best-effort: expand the session to learn the saved card.
+          // Completion must not fail if this lookup does.
+          if (!paymentMethodId && obj.id) {
+            const info = await stripeRetrieveSession(env, String(obj.id)).catch(() => null);
+            if (info) {
+              paymentIntentId = paymentIntentId || info.paymentIntentId;
+              customerId = customerId || info.customerId;
+              paymentMethodId = info.paymentMethodId;
+            }
+          }
+          const { order } = await completeOrder(env, orderId, "stripe", paymentIntentId, origin, {
+            stripeCustomerId: customerId,
+            stripePaymentMethodId: paymentMethodId,
+          });
+          processed = Boolean(order);
+          if (!order) error = `Order ${orderId} not found`;
+        } else {
+          processed = true; // unpaid/expired session: nothing to fulfil
+        }
+      } else if (type === "payment_intent.succeeded") {
+        const metadata = obj.metadata as { order_id?: string } | undefined;
+        const orderId = metadata?.order_id ?? "";
+        if (orderId) {
+          const pm = obj.payment_method as string | { id?: string } | undefined;
+          const { order } = await completeOrder(
+            env,
+            orderId,
+            "stripe",
+            String(obj.id ?? ""),
+            origin,
+            {
+              stripeCustomerId: typeof obj.customer === "string" ? obj.customer : "",
+              stripePaymentMethodId:
+                typeof pm === "string" ? pm : (pm?.id ?? ""),
+            },
+          );
+          processed = Boolean(order);
+          if (!order) error = `Order ${orderId} not found`;
+        } else {
+          processed = true;
+        }
+      } else if (type === "charge.refunded") {
+        // Sync refunds issued from the Stripe dashboard.
+        const paymentIntentId = String(obj.payment_intent ?? "");
+        const amountRefunded = Number(obj.amount_refunded ?? 0);
+        const row = paymentIntentId
+          ? await env.DB.prepare(
+              "SELECT id FROM orders WHERE gateway = 'stripe' AND gateway_payment_id = ?",
+            )
+              .bind(paymentIntentId)
+              .first<{ id: string }>()
+          : null;
+        if (row) {
+          const order = await getOrder(env, row.id);
+          if (order) {
+            const target = fromStripeAmount(
+              amountRefunded,
+              String(obj.currency ?? order.currency).toUpperCase(),
+            );
+            const delta = target - (order.refunded_minor ?? 0);
+            if (delta > 0) {
+              await applyRefund(env, order, {
+                refundRowId: crypto.randomUUID(),
+                gatewayRefundId: String(obj.id ?? ""),
+                amountMinor: Math.min(delta, order.total_minor - (order.refunded_minor ?? 0)),
+                actor: "stripe-webhook",
+                status: "completed",
+              });
+            }
+          }
+          processed = true;
+        } else {
+          processed = true; // unknown charge: acknowledge
+        }
+      } else {
+        processed = true;
+      }
+    } catch (err) {
+      error = String(err).slice(0, 300);
+    }
+    return {
+      eventType: type,
+      externalId: String(obj.id ?? ""),
+      processed,
+      error,
+    };
+  }
+
+  if (gateway === "phonepe") {
+    // Two shapes: v2 JSON events ({event, payload:{merchantOrderId,
+    // state,...}}) authenticated by the Authorization header, and v1
+    // callbacks ({response: base64}) authenticated by X-VERIFY. The
+    // v2 header does not sign the body, so completion always
+    // confirms through the Status API first.
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return { eventType: "", externalId: "", processed: false, error: "Invalid JSON payload" };
+    }
+    let processed = false;
+    let error = "";
+    let eventType = String(payload.event ?? "");
+    let externalId = "";
+    try {
+      if (typeof payload.response === "string") {
+        // v1 callback (signature already verified by the endpoint).
+        const decoded = JSON.parse(base64DecodeUtf8(payload.response)) as {
+          success?: boolean;
+          code?: string;
+          data?: {
+            merchantTransactionId?: string;
+            transactionId?: string;
+            amount?: number;
+          };
+        };
+        eventType = decoded.code ?? "phonepe_callback";
+        externalId = decoded.data?.transactionId ?? "";
+        const merchantTxnId = decoded.data?.merchantTransactionId ?? "";
+        if (decoded.code === "PAYMENT_SUCCESS" && merchantTxnId) {
+          const row = await env.DB.prepare(
+            "SELECT id, total_minor FROM orders WHERE order_number = ?",
+          )
+            .bind(merchantTxnId)
+            .first<{ id: string; total_minor: number }>();
+          if (!row) {
+            error = `Order ${merchantTxnId} not found`;
+          } else if (
+            typeof decoded.data?.amount === "number" &&
+            decoded.data.amount !== row.total_minor
+          ) {
+            error = `Amount mismatch: callback ${decoded.data.amount} vs order ${row.total_minor}`;
+          } else {
+            const { order } = await completeOrder(
+              env,
+              row.id,
+              "phonepe",
+              externalId,
+              origin,
+            );
+            processed = Boolean(order);
+          }
+        } else {
+          processed = true;
+        }
+      } else {
+        const inner = (payload.payload ?? {}) as Record<string, unknown>;
+        const merchantOrderId = String(inner.merchantOrderId ?? "");
+        externalId = String(inner.orderId ?? inner.refundId ?? "");
+        if (eventType === "checkout.order.completed" && merchantOrderId) {
+          const status = await phonepeCheckStatus(env, merchantOrderId);
+          if (status.state === "COMPLETED") {
+            const row = await env.DB.prepare(
+              "SELECT id, total_minor FROM orders WHERE order_number = ?",
+            )
+              .bind(merchantOrderId)
+              .first<{ id: string; total_minor: number }>();
+            if (!row) {
+              error = `Order ${merchantOrderId} not found`;
+            } else if (
+              status.amountMinor !== null &&
+              status.amountMinor !== row.total_minor
+            ) {
+              error = `Amount mismatch: status ${status.amountMinor} vs order ${row.total_minor}`;
+            } else {
+              const { order } = await completeOrder(
+                env,
+                row.id,
+                "phonepe",
+                status.transactionId,
+                origin,
+              );
+              processed = Boolean(order);
+            }
+          } else {
+            error = `Status API says ${status.state}; not completing`;
+          }
+        } else {
+          processed = true; // failed/refund/other events: acknowledge
+        }
+      }
+    } catch (err) {
+      error = String(err).slice(0, 300);
+    }
+    return { eventType, externalId, processed, error };
+  }
+
+  if (gateway === "zeptomail") {
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return { eventType: "", externalId: "", processed: false, error: "Invalid JSON payload" };
+    }
+    const eventsRaw = (payload.events ?? payload.event_data ?? [
+      payload,
+    ]) as Array<Record<string, unknown>>;
+    let processed = false;
+    for (const e of Array.isArray(eventsRaw) ? eventsRaw : [payload]) {
+      const type = String(
+        e.event_name ?? e.event ?? e.type ?? payload.event_name ?? "",
+      ).toLowerCase();
+      const email = String(
+        (e.email_address as string) ??
+          (e.to as string) ??
+          ((e.email as Record<string, unknown>)?.address as string) ??
+          "",
+      ).toLowerCase();
+      const messageId = String(e.message_id ?? e.request_id ?? "");
+      // De-dupe so replays do not duplicate email events.
+      const existing = messageId
+        ? await env.DB.prepare(
+            `SELECT id FROM email_events
+             WHERE provider = 'zeptomail' AND provider_message_id = ? AND event_type = ? AND email = ?`,
+          )
+            .bind(messageId, type || "unknown", email)
+            .first<{ id: string }>()
+        : null;
+      if (!existing) {
+        await env.DB.prepare(
+          "INSERT INTO email_events (id, email, event_type, provider, provider_message_id, detail_json) VALUES (?, ?, ?, 'zeptomail', ?, ?)",
+        )
+          .bind(
+            crypto.randomUUID(),
+            email,
+            type || "unknown",
+            messageId,
+            JSON.stringify(e).slice(0, 2000),
+          )
+          .run();
+      }
+      if (
+        email &&
+        (type.includes("bounce") || type.includes("complaint") || type.includes("spam"))
+      ) {
+        await env.DB.prepare(
+          "INSERT OR IGNORE INTO suppressions (email, reason) VALUES (?, ?)",
+        )
+          .bind(email, type)
+          .run();
+      }
+      processed = true;
+    }
+    return {
+      eventType: String(payload.event_name ?? ""),
+      externalId: "",
+      processed,
+      error: "",
+    };
+  }
+
+  return { eventType: "", externalId: "", processed: false, error: `Unknown gateway ${gateway}` };
+}
+
+// Live-endpoint verification, kept next to processing so replay rules
+// stay obvious: replay skips this only for previously-verified rows.
+export async function verifyWebhook(
+  env: Env,
+  gateway: string,
+  headers: Headers,
+  raw: string,
+): Promise<boolean> {
+  if (gateway === "paypal") return paypalVerifyWebhook(env, headers, raw);
+  if (gateway === "razorpay") {
+    return razorpayVerifyWebhook(env, raw, headers.get("x-razorpay-signature") ?? "");
+  }
+  if (gateway === "stripe") return stripeVerifyWebhook(env, headers, raw);
+  if (gateway === "phonepe") {
+    if (await phonepeVerifyV2Webhook(env, headers)) return true;
+    try {
+      const parsed = JSON.parse(raw) as { response?: string };
+      if (typeof parsed.response === "string") {
+        return phonepeVerifyV1Callback(
+          env,
+          parsed.response,
+          headers.get("x-verify") ?? "",
+        );
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  if (gateway === "zeptomail") {
+    const s = await getSettings(env, ["zeptomail_webhook_secret"]);
+    if (!s.zeptomail_webhook_secret) return false;
+    return timingSafeEqual(
+      headers.get("x-zeptomail-secret") ?? "",
+      s.zeptomail_webhook_secret,
+    );
+  }
+  return false;
+}

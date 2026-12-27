@@ -1,21 +1,120 @@
 import { Hono } from "hono";
-import { secureHeaders } from "hono/secure-headers";
 import {
   AppEnv,
   Env,
   adminCount,
+  getSettings,
   hashPassword,
   toHex,
 } from "./lib/core";
+import {
+  RATE_LIMITS,
+  csrfTokenForSession,
+  cspNonce,
+  ipHash,
+  logError,
+  rateLimit,
+  sameOrigin,
+  securityHeaders,
+  turnstileConfig,
+} from "./lib/security";
 import { simplePage } from "./lib/html";
 import { processOutboxMessage } from "./lib/email";
 import { getComplianceSettings, purgeOldEvents } from "./lib/compliance";
+import { runAbandonedRecovery } from "./lib/abandoned";
+import { getIntegrations, integrationCspExtras } from "./lib/integrations";
+import { runAnalyticsRollup } from "./lib/analytics";
 import { store } from "./routes/store";
 import { admin } from "./routes/admin";
 
 const app = new Hono<AppEnv>();
 
-app.use("*", secureHeaders());
+// Outermost middleware: per-request CSP nonce, security headers,
+// CSRF token injection into admin HTML, and structured error capture.
+// HTML post-processing adds the nonce to every <script>/<style> tag
+// (templates never write nonces themselves) and, on admin pages, a
+// hidden _csrf field into every POST form plus a csrf-token <meta>
+// for fetch() calls. The token is HMAC-derived from the session
+// cookie, so injection only happens for authenticated admin pages.
+app.use("*", async (c, next) => {
+  const nonce = cspNonce();
+  c.set("nonce", nonce);
+  try {
+    await next();
+  } catch (err) {
+    await logError(c.env, err, c.req.path, c.req.method);
+    c.res = c.req.path.startsWith("/api/") || c.req.path.startsWith("/admin/api/")
+      ? c.json({ error: "Something went wrong. The error has been logged." }, 500)
+      : c.html(
+          simplePage(
+            "Something went wrong",
+            "<h1>Something went wrong</h1><p>The error has been logged. Please try again, or contact the store owner.</p>",
+          ),
+          500,
+        );
+  }
+  // CSP allowlist follows the configured integrations (HTML only;
+  // API responses keep the base policy). Custom code enabled by the
+  // owner takes the documented https: exception path.
+  let cspExtras = {};
+  const earlyContentType = c.res.headers.get("content-type") ?? "";
+  if (
+    earlyContentType.includes("text/html") &&
+    !c.req.path.startsWith("/admin") &&
+    c.req.path !== "/setup"
+  ) {
+    try {
+      cspExtras = integrationCspExtras(await getIntegrations(c.env));
+    } catch {
+      cspExtras = {};
+    }
+  }
+  for (const [key, value] of Object.entries(securityHeaders(nonce, c.req.url, cspExtras))) {
+    c.header(key, value);
+  }
+  // Personalized / transactional surfaces are never shared-cached,
+  // whatever a handler set. Public pages (home/PDP/policy/sitemap/
+  // robots/media) set their own cache headers in the store routes.
+  if (
+    /^\/(admin|checkout|thank-you|funnel|download|test-checkout|recover|reorder|unsubscribe|setup)(\/|$)/.test(
+      c.req.path,
+    ) ||
+    c.req.path.startsWith("/api/")
+  ) {
+    c.header("Cache-Control", "private, no-store");
+  }
+  const contentType = c.res.headers.get("content-type") ?? "";
+  if (contentType.includes("text/html")) {
+    let html = await c.res.clone().text();
+    // Cached storefront HTML carries the nonce from when it was
+    // rendered; rewrite every nonce to this request's so the CSP
+    // header always matches the body, then add nonces where missing.
+    html = html
+      .replace(/nonce="[^"]*"/g, `nonce="${nonce}"`)
+      .replace(/<script(?![^>]*\bnonce=)/g, `<script nonce="${nonce}"`)
+      .replace(/<style(?![^>]*\bnonce=)/g, `<style nonce="${nonce}"`);
+    if (c.req.path.startsWith("/admin") && c.req.path !== "/admin/login") {
+      const csrf = await csrfTokenForSession(c.env, c.req.header("cookie"));
+      if (csrf) {
+        c.set("csrfToken", csrf);
+        html = html.replace(
+          "</head>",
+          `<meta name="csrf-token" content="${csrf}"></head>`,
+        );
+        html = html.replace(
+          /(<form\b[^>]*\bmethod="post"[^>]*>)/gi,
+          `$1<input type="hidden" name="_csrf" value="${csrf}">`,
+        );
+      }
+    }
+    const headers = new Headers(c.res.headers);
+    headers.delete("content-length");
+    c.res = new Response(html, { status: c.res.status, headers });
+    for (const [key, value] of Object.entries(securityHeaders(nonce, c.req.url, cspExtras))) {
+      c.header(key, value);
+    }
+  }
+});
 
 // Before setup completes, everything funnels to the setup wizard
 // (except health + the wizard itself).
@@ -58,12 +157,92 @@ app.get("/api/health", async (c) => {
   }
   checks.queue = c.env.EMAIL_QUEUE ? "ok" : "missing";
   checks.encryptionKey = c.env.MASTER_ENCRYPTION_KEY ? "set" : "missing";
-  const setupDone = checks.db === "ok" && (await adminCount(c.env.DB)) > 0;
+  const setupDone = checks.db === "ok" && (await adminCount(c.env.DB).catch(() => 0)) > 0;
   const ok = Object.values(checks).every((v) => v === "ok" || v === "set");
+
+  // Extended, secret-free configuration summary for ops checks.
+  let migrationLevel: string | null = null;
+  let configured = {
+    email: false,
+    payments: {
+      paypal: false,
+      razorpay: false,
+      stripe: false,
+      phonepe: false,
+      testMode: false,
+    },
+    turnstile: false,
+  };
+  if (checks.db === "ok") {
+    try {
+      const row = await c.env.DB.prepare(
+        "SELECT name FROM d1_migrations ORDER BY id DESC LIMIT 1",
+      ).first<{ name: string }>();
+      migrationLevel = row?.name ?? null;
+    } catch {
+      migrationLevel = null;
+    }
+    try {
+      const s = await getSettings(c.env, [
+        "email_from_address",
+        "zeptomail_api_key",
+        "smtp_host",
+        "paypal_enabled",
+        "paypal_client_id",
+        "paypal_client_secret",
+        "razorpay_enabled",
+        "razorpay_key_id",
+        "razorpay_key_secret",
+        "stripe_enabled",
+        "stripe_publishable_key",
+        "stripe_secret_key",
+        "phonepe_enabled",
+        "phonepe_client_id",
+        "phonepe_client_secret",
+        "phonepe_merchant_id",
+        "phonepe_salt_key",
+        "test_mode",
+      ]);
+      configured = {
+        email: Boolean(
+          s.email_from_address && (s.zeptomail_api_key || s.smtp_host),
+        ),
+        payments: {
+          paypal: Boolean(
+            s.paypal_enabled === "1" && s.paypal_client_id && s.paypal_client_secret,
+          ),
+          razorpay: Boolean(
+            s.razorpay_enabled === "1" && s.razorpay_key_id && s.razorpay_key_secret,
+          ),
+          stripe: Boolean(
+            s.stripe_enabled === "1" && s.stripe_publishable_key && s.stripe_secret_key,
+          ),
+          phonepe: Boolean(
+            s.phonepe_enabled === "1" &&
+              ((s.phonepe_client_id && s.phonepe_client_secret) ||
+                (s.phonepe_merchant_id && s.phonepe_salt_key)),
+          ),
+          testMode: s.test_mode === "1",
+        },
+        turnstile: (await turnstileConfig(c.env)).enabled,
+      };
+    } catch {
+      // Settings table may not exist before migrations; core checks stand.
+    }
+  }
   return c.json(
-    { ok, version: c.env.APP_VERSION, setupDone, checks },
+    { ok, version: c.env.APP_VERSION, setupDone, checks, migrationLevel, configured },
     ok ? 200 : 503,
   );
+});
+
+// Error-capture probe, only reachable while TEST MODE is on (same
+// guard as the TEST gateway). Used by the smoke test to prove
+// unhandled errors land in error_log and surface in Admin -> Ops.
+app.get("/api/__test/error", async (c) => {
+  const s = await getSettings(c.env, ["test_mode"]);
+  if (s.test_mode !== "1") return c.json({ error: "Not found." }, 404);
+  throw new Error("Smoke test error probe");
 });
 
 app.get("/setup", async (c) => {
@@ -118,6 +297,20 @@ app.get("/setup", async (c) => {
 });
 
 app.post("/api/setup", async (c) => {
+  if (!sameOrigin(c.req.raw.headers, c.req.url)) {
+    return c.json({ error: "Cross-origin request rejected." }, 403);
+  }
+  const rl = await rateLimit(
+    c.env,
+    "setup",
+    await ipHash(c.req.raw.headers),
+    RATE_LIMITS.setup.limit,
+    RATE_LIMITS.setup.windowSeconds,
+  );
+  if (!rl.allowed) {
+    c.header("Retry-After", String(rl.retryAfterSeconds));
+    return c.json({ error: "Too many setup attempts. Try again later." }, 429);
+  }
   if ((await adminCount(c.env.DB)) > 0) {
     return c.json({ error: "Setup is already complete." }, 409);
   }
@@ -168,6 +361,23 @@ app.post("/api/setup", async (c) => {
   return c.json({ ok: true });
 });
 
+// Hono converts handler throws into responses itself, so unhandled
+// errors are captured here (the outermost middleware then adds
+// security headers to this response like any other).
+app.onError(async (err, c) => {
+  await logError(c.env, err, c.req.path, c.req.method);
+  if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/admin/api/")) {
+    return c.json({ error: "Something went wrong. The error has been logged." }, 500);
+  }
+  return c.html(
+    simplePage(
+      "Something went wrong",
+      "<h1>Something went wrong</h1><p>The error has been logged. Please try again, or contact the store owner.</p>",
+    ),
+    500,
+  );
+});
+
 app.route("/", store);
 app.route("/", admin);
 
@@ -195,9 +405,9 @@ export default {
   },
 
   // Cron: re-queue stuck emails, mark stale checkout sessions abandoned,
-  // prune expired sessions, purge analytics events past the retention
-  // setting (0 days = keep forever). Abandoned-checkout recovery emails
-  // and analytics rollups land in Phase 2.
+  // send abandoned-checkout recovery emails (when enabled; links use
+  // the site_url setting), prune expired sessions, purge analytics
+  // events past the retention setting (0 days = keep forever).
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
     try {
       const stuck = await env.DB.prepare(
@@ -214,11 +424,22 @@ export default {
            WHERE status = 'open' AND created_at < datetime('now', '-24 hours')`,
         ),
         env.DB.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')"),
+        env.DB.prepare(
+          "DELETE FROM rate_limits WHERE window_start < unixepoch() - 86400",
+        ),
+        env.DB.prepare(
+          "DELETE FROM checkout_idempotency WHERE created_at < datetime('now', '-7 days')",
+        ),
+        env.DB.prepare(
+          "DELETE FROM error_log WHERE created_at < datetime('now', '-90 days')",
+        ),
       ]);
       const compliance = await getComplianceSettings(env);
       if (compliance.analyticsRetentionDays > 0) {
         await purgeOldEvents(env, compliance.analyticsRetentionDays);
       }
+      await runAbandonedRecovery(env, "").catch(() => undefined);
+      await runAnalyticsRollup(env).catch(() => undefined);
     } catch {
       // Cron failures must not crash the Worker; next run retries.
     }

@@ -3,7 +3,8 @@
 // Google Workspace SMTP (app password). Gmail API OAuth is Phase 2.
 
 import { connect } from "cloudflare:sockets";
-import { Env, getSettings } from "./core";
+import { Env, esc, getSettings } from "./core";
+import { isHtmlContent, richTextPlain, sanitizeRichHtml } from "./richtext";
 import { unsubscribeUrl } from "./compliance";
 
 export const EMAIL_SETTING_KEYS = [
@@ -42,6 +43,38 @@ export function renderTemplate(
   return template.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] ?? "");
 }
 
+// Rich-text delivery template (Milestone E): when the owner edits
+// the body in the WYSIWYG editor it is stored as sanitised HTML.
+// Variables are substituted AFTER sanitisation with escaped values,
+// so order data can never inject markup; {{download_links}} becomes
+// real anchors. Plain-text templates keep the exact old behaviour
+// (html = null, caller derives HTML from text as before).
+export function renderEmailTemplate(
+  template: string,
+  vars: Record<string, string>,
+  links: Array<{ filename: string; url: string }>,
+): { text: string; html: string | null } {
+  if (!isHtmlContent(template)) {
+    return { text: renderTemplate(template, vars), html: null };
+  }
+  const withPlaceholders = template.replace(
+    /\{\{(\w+)\}\}/g,
+    (_, k) => `SSVAR_${k}`,
+  );
+  let html = sanitizeRichHtml(withPlaceholders);
+  const linksHtml = links
+    .map((l) => `<a href="${esc(l.url)}">${esc(l.filename)}</a>`)
+    .join("<br>");
+  html = html.replace(/SSVAR_(\w+)/g, (_, k: string) =>
+    k === "download_links" ? linksHtml : esc(vars[k] ?? ""),
+  );
+  const text = renderTemplate(richTextPlain(template), vars);
+  return {
+    text,
+    html: `<div style="font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:16px;line-height:1.6;color:#1c1917;max-width:560px;margin:0 auto;padding:24px">${html}</div>`,
+  };
+}
+
 function textToHtml(text: string): string {
   const escaped = text
     .replaceAll("&", "&amp;")
@@ -61,6 +94,7 @@ export async function enqueueEmail(
     to: string;
     subject: string;
     textBody: string;
+    htmlBody?: string | null;
     kind?: string;
     orderId?: string | null;
     origin?: string; // required for marketing mail (unsubscribe link)
@@ -96,7 +130,7 @@ export async function enqueueEmail(
       mail.idempotencyKey,
       mail.to.toLowerCase(),
       mail.subject,
-      textToHtml(textBody),
+      mail.htmlBody ?? textToHtml(textBody),
       textBody,
       mail.kind ?? "transactional",
       status,
@@ -297,6 +331,7 @@ async function zeptomailApiSend(
   if (!s.zeptomail_api_key) throw new Error("ZeptoMail API key not configured");
   const res = await fetch(`https://api.zeptomail.${region}/v1.1/email`, {
     method: "POST",
+    signal: AbortSignal.timeout(10000),
     headers: {
       Authorization: `Zoho-enczapikey ${s.zeptomail_api_key}`,
       "Content-Type": "application/json",
@@ -403,6 +438,7 @@ export async function testEmailConnection(
       const region = s.zeptomail_region || "in";
       const res = await fetch(`https://api.zeptomail.${region}/v1.1/email`, {
         method: "GET",
+        signal: AbortSignal.timeout(10000),
         headers: { Authorization: `Zoho-enczapikey ${s.zeptomail_api_key}` },
       });
       return {
@@ -451,7 +487,7 @@ export async function testEmailConnection(
 async function dnsTxt(name: string): Promise<string[]> {
   const res = await fetch(
     `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=TXT`,
-    { headers: { accept: "application/dns-json" } },
+    { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(5000) },
   );
   if (!res.ok) return [];
   const data = (await res.json()) as { Answer?: Array<{ data: string }> };

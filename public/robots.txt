@@ -1,5 +1,9 @@
 User-agent: *
 Allow: /
-Disallow: /setup
 Disallow: /admin
 Disallow: /api/
+Disallow: /checkout/
+Disallow: /download/
+Disallow: /thank-you/
+Disallow: /funnel/
+Disallow: /setup

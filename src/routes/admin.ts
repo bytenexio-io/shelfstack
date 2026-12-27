@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Context, Hono } from "hono";
 import {
   AppEnv,
   SECRET_SETTING_KEYS,
@@ -10,11 +10,12 @@ import {
   getSettings,
   hashPassword,
   maskSecret,
+  parseCookies,
   parseMoneyToMinor,
+  randomToken,
   sessionAdmin,
   sessionCookie,
   setSetting,
-  sha256Hex,
   slugify,
   timingSafeEqual,
 } from "../lib/core";
@@ -39,6 +40,49 @@ import {
   createGrantsAndEmail,
   getOrder,
 } from "../lib/payments";
+import {
+  LOGIN_CSRF_COOKIE,
+  RATE_LIMITS,
+  SECURITY_SETTING_KEYS,
+  audit,
+  decryptTotpSecret,
+  ipHash as clientIpHash,
+  loginCsrfCookie,
+  rateLimit,
+  recoveryCodeHash,
+  sameOrigin,
+  turnstileConfig,
+  turnstileWidgetHtml,
+  validateTurnstileConfig,
+  verifyCsrf,
+  verifyTotp,
+  verifyTurnstile,
+} from "../lib/security";
+import { registerAdminOps } from "./admin_ops";
+import { registerAdminCustomize } from "./admin_customize";
+import { registerAdminIntegrations } from "./admin_integrations";
+import { registerAdminContent } from "./admin_content";
+import { cleanRichTextForSave, richTextField } from "../lib/richtext";
+import {
+  listProductImages,
+  mediaUrl,
+  parseUploadManifest,
+  saveProductImages,
+} from "../lib/media";
+import { INTEGRATION_SETTING_KEYS } from "../lib/integrations";
+import {
+  analyticsCsv,
+  analyticsReport,
+  parseDateRange,
+  revenueChartSvg,
+} from "../lib/analytics";
+import { THEME_SETTING_KEYS, bumpCacheVersion } from "../lib/customize";
+import { refundOrder } from "../lib/refunds";
+import {
+  ABANDONED_SETTING_KEYS,
+  runAbandonedRecovery,
+} from "../lib/abandoned";
+import { abStatsForProduct } from "../lib/experiments";
 
 export const admin = new Hono<AppEnv>();
 
@@ -48,29 +92,80 @@ function isSecure(url: string): boolean {
 
 // ---------- auth ----------
 
-admin.get("/admin/login", async (c) => {
-  const existing = await sessionAdmin(c.env, c.req.header("cookie"));
-  if (existing) return c.redirect("/admin");
+async function renderLogin(
+  c: Context<AppEnv>,
+  error = "",
+  email = "",
+  status: 200 | 400 | 401 | 403 = 200,
+): Promise<Response> {
+  const csrf = randomToken(24);
+  c.header("Set-Cookie", loginCsrfCookie(csrf, isSecure(c.req.url)));
+  const turnstile = await turnstileConfig(c.env);
   return c.html(
     simplePage(
       "Admin login",
       `<h1>Admin login</h1>
+       ${error ? `<p style="color:#b91c1c" role="alert">${esc(error)}</p>` : ""}
        <form method="post" action="/admin/login">
+         <input type="hidden" name="_csrf" value="${csrf}">
          <label for="email">Email</label>
-         <input id="email" name="email" type="email" required autocomplete="username">
+         <input id="email" name="email" type="email" required autocomplete="username" value="${esc(email)}">
          <label for="password">Password</label>
          <input id="password" name="password" type="password" required autocomplete="current-password">
+         <label for="totp">Two-factor code (only if you enabled 2FA; authenticator code or recovery code)</label>
+         <input id="totp" name="totp" autocomplete="one-time-code" inputmode="numeric" placeholder="123456">
+         ${turnstileWidgetHtml(turnstile)}
          <button class="btn" style="width:100%;margin-top:22px" type="submit">Log in</button>
        </form>`,
     ),
+    status,
   );
+}
+
+admin.get("/admin/login", async (c) => {
+  const existing = await sessionAdmin(c.env, c.req.header("cookie"));
+  if (existing) return c.redirect("/admin");
+  return renderLogin(c);
 });
 
 admin.post("/admin/login", async (c) => {
   const form = await c.req.formData();
   const email = String(form.get("email") ?? "").trim().toLowerCase();
   const password = String(form.get("password") ?? "");
-  const ipHash = await sha256Hex(c.req.header("cf-connecting-ip") ?? "local");
+  const totpCode = String(form.get("totp") ?? "").trim();
+  const ipHash = await clientIpHash(c.req.raw.headers);
+
+  // Login CSRF (double-submit cookie) + origin defence in depth.
+  const csrfCookie = parseCookies(c.req.header("cookie"))[LOGIN_CSRF_COOKIE] ?? "";
+  const csrfField = String(form.get("_csrf") ?? "");
+  if (
+    !sameOrigin(c.req.raw.headers, c.req.url) ||
+    !csrfCookie ||
+    !timingSafeEqual(csrfCookie, csrfField)
+  ) {
+    return renderLogin(c, "Your session expired. Please try logging in again.", email, 403);
+  }
+
+  const rl = await rateLimit(
+    c.env, "login", ipHash,
+    RATE_LIMITS.login.limit, RATE_LIMITS.login.windowSeconds,
+  );
+  if (!rl.allowed) {
+    c.header("Retry-After", String(rl.retryAfterSeconds));
+    return c.html(
+      simplePage("Too many attempts", "<h1>Too many login attempts</h1><p>Wait a few minutes and try again.</p>"),
+      429,
+    );
+  }
+
+  const turnstile = await verifyTurnstile(
+    c.env,
+    String(form.get("cf-turnstile-response") ?? ""),
+    c.req.raw.headers,
+  );
+  if (!turnstile.ok) {
+    return renderLogin(c, turnstile.detail, email, 400);
+  }
 
   const recentFails = await c.env.DB.prepare(
     `SELECT COUNT(*) AS n FROM login_attempts
@@ -86,49 +181,111 @@ admin.post("/admin/login", async (c) => {
   }
 
   const user = await c.env.DB.prepare(
-    "SELECT id, email, password_hash, password_salt FROM admin_users WHERE email = ?",
+    `SELECT id, email, password_hash, password_salt, totp_enabled,
+            totp_secret_enc, totp_last_counter
+     FROM admin_users WHERE email = ?`,
   )
     .bind(email)
-    .first<{ id: string; email: string; password_hash: string; password_salt: string }>();
+    .first<{
+      id: string; email: string; password_hash: string; password_salt: string;
+      totp_enabled: number; totp_secret_enc: string | null; totp_last_counter: number;
+    }>();
   let ok = false;
   if (user) {
     const hash = await hashPassword(password, user.password_salt);
     ok = timingSafeEqual(hash, user.password_hash);
   }
+
+  // Second factor, when enabled: authenticator TOTP (anti-replay via
+  // last-used counter) or a single-use recovery code.
+  let twoFactorOk = true;
+  let usedRecovery = false;
+  if (ok && user && user.totp_enabled === 1) {
+    twoFactorOk = false;
+    if (totpCode && user.totp_secret_enc) {
+      const secret = await decryptTotpSecret(c.env, user.totp_secret_enc).catch(() => "");
+      const counter = secret ? await verifyTotp(secret, totpCode) : -1;
+      if (counter > user.totp_last_counter) {
+        twoFactorOk = true;
+        await c.env.DB.prepare(
+          "UPDATE admin_users SET totp_last_counter = ? WHERE id = ?",
+        ).bind(counter, user.id).run();
+      }
+    }
+    if (!twoFactorOk && totpCode) {
+      const hash = await recoveryCodeHash(totpCode);
+      const row = await c.env.DB.prepare(
+        `SELECT id FROM recovery_codes
+         WHERE admin_user_id = ? AND code_hash = ? AND used_at IS NULL`,
+      ).bind(user.id, hash).first<{ id: string }>();
+      if (row) {
+        await c.env.DB.prepare(
+          "UPDATE recovery_codes SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL",
+        ).bind(row.id).run();
+        twoFactorOk = true;
+        usedRecovery = true;
+      }
+    }
+  }
+
+  const success = ok && twoFactorOk && Boolean(user);
   await c.env.DB.prepare(
     "INSERT INTO login_attempts (id, email, ip_hash, success) VALUES (?, ?, ?, ?)",
   )
-    .bind(crypto.randomUUID(), email, ipHash, ok ? 1 : 0)
+    .bind(crypto.randomUUID(), email, ipHash, success ? 1 : 0)
     .run();
 
-  if (!ok || !user) {
-    return c.html(
-      simplePage(
-        "Admin login",
-        `<h1>Admin login</h1><p style="color:#b91c1c">Invalid email or password.</p>
-         <form method="post" action="/admin/login">
-           <label for="email">Email</label>
-           <input id="email" name="email" type="email" required value="${esc(email)}">
-           <label for="password">Password</label>
-           <input id="password" name="password" type="password" required>
-           <button class="btn" style="width:100%;margin-top:22px" type="submit">Log in</button>
-         </form>`,
-      ),
-      401,
-    );
+  if (!success || !user) {
+    if (ok && user && !twoFactorOk) {
+      await audit(c.env, email, "login_2fa_failed", "");
+      return renderLogin(
+        c,
+        "Enter a valid two-factor code (authenticator app or an unused recovery code).",
+        email,
+        401,
+      );
+    }
+    await audit(c.env, email || "unknown", "login_failed", "");
+    return renderLogin(c, "Invalid email or password.", email, 401);
   }
-  const token = await createSession(c.env, user.id);
+  if (usedRecovery) await audit(c.env, user.email, "recovery_code_used", "");
+  await audit(c.env, user.email, "login", "");
+  const token = await createSession(c.env, user.id, {
+    ipHash,
+    userAgent: c.req.header("user-agent") ?? "",
+  });
   c.header("Set-Cookie", sessionCookie(token, isSecure(c.req.url)));
   return c.redirect("/admin");
 });
 
 admin.post("/admin/logout", async (c) => {
+  // Logout is state-changing: require the session-bound CSRF token
+  // (injected into the logout form on every admin page).
+  const form = await c.req.formData().catch(() => null);
+  const provided = String(
+    c.req.header("x-csrf-token") ?? form?.get("_csrf") ?? "",
+  );
+  const user = await sessionAdmin(c.env, c.req.header("cookie"));
+  if (user) {
+    if (
+      !sameOrigin(c.req.raw.headers, c.req.url) ||
+      !(await verifyCsrf(c.env, c.req.header("cookie"), provided))
+    ) {
+      return c.html(
+        simplePage("Forbidden", "<h1>Invalid CSRF token</h1><p>Please go back and try again.</p>"),
+        403,
+      );
+    }
+    await audit(c.env, user.email, "logout", "");
+  }
   await destroySession(c.env, c.req.header("cookie"));
   c.header("Set-Cookie", clearSessionCookie(isSecure(c.req.url)));
   return c.redirect("/admin/login");
 });
 
-// Guard everything else under /admin and admin APIs.
+// Guard everything else under /admin and admin APIs, and enforce CSRF
+// on every state-changing admin request (token bound to the session,
+// plus Origin/Referer same-origin check as defence in depth).
 admin.use("/admin/*", async (c, next) => {
   if (c.req.path === "/admin/login") return next();
   const user = await sessionAdmin(c.env, c.req.header("cookie"));
@@ -139,6 +296,37 @@ admin.use("/admin/*", async (c, next) => {
     return c.redirect("/admin/login");
   }
   c.set("admin", user);
+  if (!["GET", "HEAD", "OPTIONS"].includes(c.req.method)) {
+    let provided = c.req.header("x-csrf-token") ?? "";
+    if (!provided) {
+      const contentType = c.req.header("content-type") ?? "";
+      if (
+        contentType.includes("application/x-www-form-urlencoded") ||
+        contentType.includes("multipart/form-data")
+      ) {
+        const form = await c.req.formData().catch(() => null);
+        provided = String(form?.get("_csrf") ?? "");
+      } else if (contentType.includes("application/json")) {
+        const body = (await c.req.json().catch(() => ({}))) as { _csrf?: string };
+        provided = String(body._csrf ?? "");
+      }
+    }
+    if (
+      !sameOrigin(c.req.raw.headers, c.req.url) ||
+      !(await verifyCsrf(c.env, c.req.header("cookie"), provided))
+    ) {
+      if (c.req.path.startsWith("/admin/api/")) {
+        return c.json({ error: "Invalid or missing CSRF token." }, 403);
+      }
+      return c.html(
+        simplePage(
+          "Forbidden",
+          "<h1>Invalid CSRF token</h1><p>Your session may have changed. Go back, reload the page and try again.</p>",
+        ),
+        403,
+      );
+    }
+  }
   return next();
 });
 
@@ -158,7 +346,7 @@ admin.get("/admin", async (c) => {
     ? ((funnelMap.purchase ?? 0) / funnelMap.checkout_start * 100).toFixed(1)
     : "0.0";
   const recent = await c.env.DB.prepare(
-    "SELECT * FROM orders ORDER BY created_at DESC LIMIT 10",
+    "SELECT * FROM orders ORDER BY created_at DESC, rowid DESC LIMIT 10",
   ).all<Record<string, string | number>>();
   const revCards = revenue.results.length
     ? revenue.results
@@ -213,6 +401,31 @@ interface ProductRow {
   bump_product_id: string | null;
   bump_price_minor: number | null;
   bump_headline: string;
+  product_type: string;
+  bundle_product_ids: string;
+  upsell_product_id: string | null;
+  upsell_price_minor: number | null;
+  upsell_headline: string;
+  downsell_product_id: string | null;
+  downsell_price_minor: number | null;
+  downsell_headline: string;
+  upsell2_product_id: string | null;
+  upsell2_price_minor: number | null;
+  upsell2_headline: string;
+  cross_sell_product_id: string | null;
+  cross_sell_price_minor: number | null;
+  cross_sell_headline: string;
+  ab_enabled: number;
+  ab_headline: string;
+  ab_price_minor: number | null;
+  template: string;
+  show_benefits: number;
+  show_faq: number;
+  show_guarantee: number;
+  show_testimonials: number;
+  meta_title: string;
+  meta_description: string;
+  availability_text: string;
 }
 
 admin.get("/admin/products", async (c) => {
@@ -260,16 +473,72 @@ async function productForm(
   files: Array<{ id: string; filename: string; size_bytes: number }>,
 ): Promise<string> {
   const others = await c.env.DB.prepare(
-    "SELECT id, title FROM products WHERE id != ? AND status != 'archived' ORDER BY title",
+    "SELECT id, title, product_type FROM products WHERE id != ? AND status != 'archived' ORDER BY title",
   )
     .bind(p?.id ?? "")
-    .all<{ id: string; title: string }>();
+    .all<{ id: string; title: string; product_type: string }>();
+  let bundleIds: string[] = [];
+  try {
+    const parsed = JSON.parse(p?.bundle_product_ids || "[]") as unknown;
+    if (Array.isArray(parsed)) bundleIds = parsed.filter((x) => typeof x === "string");
+  } catch {
+    bundleIds = [];
+  }
+  const offerSelect = (
+    name: string,
+    label: string,
+    selected: string | null | undefined,
+    priceMinor: number | null | undefined,
+    headline: string | undefined,
+  ) => `
+      <label for="${name}_product_id">${label} product</label><select id="${name}_product_id" name="${name}_product_id">
+        <option value="">None</option>
+        ${others.results.map((o) => `<option value="${o.id}" ${selected === o.id ? "selected" : ""}>${esc(o.title)}</option>`).join("")}
+      </select>
+      <div class="grid cols2">
+        <div><label for="${name}_price">${label} price (blank = product price)</label>
+        <input id="${name}_price" name="${name}_price" value="${priceMinor ? (priceMinor / 100).toFixed(2) : ""}" placeholder="9.99"></div>
+        <div><label for="${name}_headline">${label} headline (optional)</label>
+        <input id="${name}_headline" name="${name}_headline" value="${esc(headline ?? "")}" placeholder="Add this to your order"></div>
+      </div>`;
+  const abStats = p?.id
+    ? await abStatsForProduct(c.env, p.id, p.currency ?? "USD")
+    : [];
   const isNew = !p?.id;
+  const galleryImages = p?.id
+    ? await listProductImages(c.env, {
+        id: p.id,
+        image_key: p.image_key ?? null,
+        image_alt: p.image_alt ?? "",
+      })
+    : [];
+  const gallerySection = galleryImages.length
+    ? `<div style="margin-top:16px"><strong>Image gallery</strong> <span class="muted">(first image is the cover; shoppers can browse all of them on the product page)</span>
+      ${galleryImages.map((img, i) => img.legacy
+        ? `<div style="display:flex;gap:12px;align-items:center;margin-top:10px"><img src="${esc(mediaUrl(img.r2_key))}" alt="" width="76" height="57" style="object-fit:cover;border-radius:8px"><span class="muted">Legacy cover image. Upload new images above to start a gallery; this cover keeps showing until then.</span></div>`
+        : `<div style="display:flex;gap:12px;align-items:flex-start;margin-top:12px;flex-wrap:wrap">
+            <img src="${esc(mediaUrl(img.variants["400"] ?? img.r2_key))}" alt="" width="76" height="57" style="object-fit:cover;border-radius:8px">
+            <div style="flex:1;min-width:220px">
+              <div class="muted">#${i + 1}${i === 0 ? " · cover" : ""}${img.width ? ` · ${img.width}×${img.height}` : ""}${Object.keys(img.variants).length ? ` · variants ${Object.keys(img.variants).sort().join("/")}` : " · no variants"}</div>
+              <form method="post" action="/admin/products/${p!.id}/images/${img.id}" style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
+                <input name="alt" value="${esc(img.alt)}" placeholder="Alt text for this image" aria-label="Alt text for image ${i + 1}" style="flex:1;min-width:180px">
+                <input name="sort_order" type="number" step="1" value="${img.sort_order}" aria-label="Sort order for image ${i + 1}" style="width:90px">
+                <button class="btn secondary small" type="submit">Save</button>
+              </form>
+              <div style="display:flex;gap:8px;margin-top:6px">
+                <form method="post" action="/admin/products/${p!.id}/images/${img.id}/move"><input type="hidden" name="direction" value="up"><button class="btn secondary small" type="submit" ${i === 0 ? "disabled" : ""}>Move up</button></form>
+                <form method="post" action="/admin/products/${p!.id}/images/${img.id}/move"><input type="hidden" name="direction" value="down"><button class="btn secondary small" type="submit" ${i === galleryImages.length - 1 ? "disabled" : ""}>Move down</button></form>
+                <form method="post" action="/admin/products/${p!.id}/images/${img.id}/delete" data-confirm="Delete this image from the gallery?"><button class="btn danger small" type="submit">Delete</button></form>
+              </div>
+            </div>
+          </div>`).join("")}
+      </div>`
+    : '<p class="muted">No gallery images yet. Upload above — the first image becomes the cover.</p>';
   return `<form method="post" action="${isNew ? "/admin/products" : `/admin/products/${p!.id}`}" enctype="multipart/form-data">
     <div class="card">
       <label for="title">Title</label><input id="title" name="title" required value="${esc(p?.title ?? "")}">
       <label for="slug">Slug (URL)</label><input id="slug" name="slug" value="${esc(p?.slug ?? "")}" placeholder="auto from title">
-      <label for="description">Description</label><textarea id="description" name="description" rows="5">${esc(p?.description ?? "")}</textarea>
+      ${richTextField({ id: "description", name: "description", label: "Description", value: p?.description ?? "", rows: 6, hint: "Rich text: bold, headings, lists, links and images from your uploaded media. Unsafe markup is stripped on save." })}
       <label for="benefits">Benefits (one per line)</label><textarea id="benefits" name="benefits" rows="4">${esc(p?.benefits ?? "")}</textarea>
       <label for="faq">FAQ (one per line: Question | Answer)</label><textarea id="faq" name="faq" rows="4">${esc(faqToLines(p?.faq_json ?? "[]"))}</textarea>
       <label for="guarantee_text">Guarantee text</label><textarea id="guarantee_text" name="guarantee_text" rows="2">${esc(p?.guarantee_text ?? "")}</textarea>
@@ -283,10 +552,11 @@ async function productForm(
           ${["draft", "active", "archived"].map((s) => `<option value="${s}" ${p?.status === s ? "selected" : ""}>${s}</option>`).join("")}
         </select></div>
       </div>
-      <label for="image">Product image (upload)</label><input id="image" type="file" name="image" accept="image/*">
-      ${p?.image_key ? `<p class="muted">Current image: ${esc(p.image_key)}</p>` : ""}
-      <label for="image_alt">Image alt text (for screen readers; blank uses the title)</label>
+      <label for="image">Product images (upload one or more; compressed and resized in your browser, responsive variants generated)</label>
+      <input id="image" type="file" name="image" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple data-ss-image-optimize data-ss-variants>
+      <label for="image_alt">Cover image alt text (for screen readers; blank uses the title)</label>
       <input id="image_alt" name="image_alt" value="${esc(p?.image_alt ?? "")}" placeholder="Cover of the cookbook showing a bowl of lentil soup">
+      ${p?.id ? '<p class="muted">Manage the gallery (reorder, per-image alt text, delete) in the Image gallery card below the form.</p>' : '<p class="muted">Save the product to manage its image gallery (reorder, per-image alt text, delete).</p>'}
     </div>
     <div class="card" style="margin-top:18px">
       <h2 style="margin-top:0">Order bump</h2>
@@ -300,13 +570,89 @@ async function productForm(
       <label for="bump_headline">Bump headline</label><input id="bump_headline" name="bump_headline" value="${esc(p?.bump_headline ?? "")}" placeholder="Yes, add the companion guide">
     </div>
     <div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">Bundle</h2>
+      <p class="muted">A bundle has its own price and delivers its own files plus every included product\'s files. Bundles cannot contain other bundles.</p>
+      <label for="product_type">Product type</label><select id="product_type" name="product_type">
+        <option value="standard" ${p?.product_type !== "bundle" ? "selected" : ""}>Standard product</option>
+        <option value="bundle" ${p?.product_type === "bundle" ? "selected" : ""}>Bundle</option>
+      </select>
+      <fieldset><legend>Included products (bundles only)</legend>
+      ${others.results.filter((o) => o.product_type !== "bundle").map((o) => `<div style="margin:8px 0"><input type="checkbox" id="bundle-${o.id}" name="bundle_product_ids" value="${o.id}" ${bundleIds.includes(o.id) ? "checked" : ""} style="width:auto"> <label for="bundle-${o.id}" style="display:inline;font-weight:500;margin:0">${esc(o.title)}</label></div>`).join("") || '<p class="muted">No other products yet.</p>'}
+      </fieldset>
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">Post-purchase funnel</h2>
+      <p class="muted">After payment, buyers see the upsell (one-click where the gateway saved their payment method), then the downsell if they decline, then the second upsell, then a cross-sell on the thank-you page. Offer products must be in the same currency as this product.</p>
+      ${offerSelect("upsell", "Upsell", p?.upsell_product_id, p?.upsell_price_minor, p?.upsell_headline)}
+      ${offerSelect("downsell", "Downsell (shown when upsell is declined)", p?.downsell_product_id, p?.downsell_price_minor, p?.downsell_headline)}
+      ${offerSelect("upsell2", "Second upsell", p?.upsell2_product_id, p?.upsell2_price_minor, p?.upsell2_headline)}
+      ${offerSelect("cross_sell", "Thank-you cross-sell", p?.cross_sell_product_id, p?.cross_sell_price_minor, p?.cross_sell_headline)}
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">A/B test</h2>
+      <p class="muted">Visitors are split 50/50 (sticky cookie). Variant B can change the headline and/or the real price charged. Stats and winner selection appear below once the product exists.</p>
+      <div style="margin:14px 0"><input type="checkbox" id="ab_enabled" name="ab_enabled" value="1" ${p?.ab_enabled ? "checked" : ""} style="width:auto">
+      <label for="ab_enabled" style="display:inline;font-weight:500;margin:0">Enable A/B test for this product</label></div>
+      <label for="ab_headline">Variant B headline (blank = same title)</label>
+      <input id="ab_headline" name="ab_headline" value="${esc(p?.ab_headline ?? "")}" placeholder="The cookbook that makes weeknights easy">
+      <label for="ab_price">Variant B price (blank = same price)</label>
+      <input id="ab_price" name="ab_price" value="${p?.ab_price_minor ? (p.ab_price_minor / 100).toFixed(2) : ""}" placeholder="12.99">
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">Page design, sections &amp; SEO</h2>
+      <label for="template">Product page template</label>
+      <select id="template" name="template">
+        <option value="classic" ${p?.template !== "minimal" && p?.template !== "bold" ? "selected" : ""}>Classic (two-column)</option>
+        <option value="minimal" ${p?.template === "minimal" ? "selected" : ""}>Minimal (single column)</option>
+        <option value="bold" ${p?.template === "bold" ? "selected" : ""}>Bold (long-form sales page)</option>
+      </select>
+      ${!isNew && p?.slug ? `<p class="muted">Preview (admin session required; works for drafts too):
+        <a href="/p/${esc(p.slug)}?preview_template=classic" target="_blank" rel="noopener">Classic</a> ·
+        <a href="/p/${esc(p.slug)}?preview_template=minimal" target="_blank" rel="noopener">Minimal</a> ·
+        <a href="/p/${esc(p.slug)}?preview_template=bold" target="_blank" rel="noopener">Bold</a></p>` : ""}
+      <fieldset><legend>Sections shown on the product page</legend>
+        ${[["show_benefits", "Benefits list"], ["show_faq", "FAQ"], ["show_guarantee", "Guarantee"], ["show_testimonials", "Testimonials / reviews"]].map(([name, label]) => `
+        <div style="margin:8px 0"><input type="hidden" name="_section_${name}" value="1"><input type="checkbox" id="${name}" name="${name}" value="1" ${!p || (p as unknown as Record<string, number>)[name] !== 0 ? "checked" : ""} style="width:auto">
+        <label for="${name}" style="display:inline;font-weight:500;margin:0">${label}</label></div>`).join("")}
+      </fieldset>
+      <p class="muted">Reviews themselves are managed in <a href="/admin/testimonials">Admin → Testimonials</a>; a countdown for this product (with optional sale price) in <a href="/admin/countdowns${p?.id ? `?product=${p.id}` : ""}">Admin → Countdowns</a>.</p>
+      <label for="availability_text">Availability line (optional; only shown when you write one — keep it honest)</label>
+      <input id="availability_text" name="availability_text" value="${esc(p?.availability_text ?? "")}" placeholder="Instant download, updated for 2027">
+      <label for="meta_title">SEO meta title (blank = product title)</label>
+      <input id="meta_title" name="meta_title" value="${esc(p?.meta_title ?? "")}" maxlength="200">
+      <label for="meta_description">SEO meta description (blank = start of description)</label>
+      <textarea id="meta_description" name="meta_description" rows="2" maxlength="300">${esc(p?.meta_description ?? "")}</textarea>
+    </div>
+    <div class="card" style="margin-top:18px">
       <h2 style="margin-top:0">Deliverable files</h2>
       ${files.length ? `<table><tr><th scope="col">File</th><th scope="col">Size</th></tr>${files.map((f) => `<tr><td>${esc(f.filename)}</td><td>${(f.size_bytes / 1024).toFixed(1)} KB</td></tr>`).join("")}</table>` : "<p class='muted'>No files yet. Buyers receive these as signed download links.</p>"}
       <label for="deliverable">Add file (PDF, zip, audio…)</label><input id="deliverable" type="file" name="deliverable">
     </div>
     <p style="margin-top:22px"><button class="btn" type="submit">${isNew ? "Create product" : "Save product"}</button>
     <a class="btn secondary" href="/admin/products">Back</a></p>
-  </form>`;
+  </form>
+  ${!isNew ? `<div class="card" style="margin-top:18px"><h2 style="margin-top:0">Image gallery</h2>${gallerySection}
+    <form method="post" action="/admin/products/${p!.id}/images" enctype="multipart/form-data" style="margin-top:16px">
+      <label for="gallery-images">Add gallery images (compressed/resized in your browser, variants generated)</label>
+      <input id="gallery-images" type="file" name="images" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple data-ss-image-optimize data-ss-variants>
+      <label for="gallery-alt">Alt text for the new image(s)</label>
+      <input id="gallery-alt" name="gallery_alt" placeholder="Inside pages showing the recipe layout">
+      <p style="margin-top:12px"><button class="btn secondary" type="submit">Add images</button></p>
+    </form>
+  </div>` : ""}
+  ${!isNew ? `<div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">A/B test results</h2>
+      ${p?.ab_enabled ? '<p><span class="badge warn">Experiment running</span></p>' : '<p class="muted">Experiment is off. Enable it above and save to start splitting traffic.</p>'}
+      <table><tr><th scope="col">Variant</th><th scope="col">Views</th><th scope="col">Checkouts</th><th scope="col">Purchases</th><th scope="col">Revenue</th><th scope="col">Conversion</th></tr>
+      ${abStats.map((v) => `<tr><td><strong>${v.variant}</strong></td><td>${v.views}</td><td>${v.checkouts}</td><td>${v.purchases}</td><td>${fmtMoney(v.revenueMinor, v.currency)}</td><td>${v.views ? ((v.purchases / v.views) * 100).toFixed(1) : "0.0"}%</td></tr>`).join("")}
+      </table>
+      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">
+        <form method="post" action="/admin/products/${p!.id}/ab/promote" data-confirm="Promote variant B? Its headline and price become the product title and price, and the experiment stops.">
+          <button class="btn" type="submit">Promote variant B as winner</button></form>
+        <form method="post" action="/admin/products/${p!.id}/ab/stop" data-confirm="Stop the experiment and keep variant A (current title and price)?">
+          <button class="btn secondary" type="submit">Stop experiment (keep A)</button></form>
+      </div>
+    </div>` : ""}`;
 }
 
 admin.get("/admin/products/new", async (c) => {
@@ -339,15 +685,20 @@ async function saveProductUploads(
   productId: string,
   form: FormData,
 ): Promise<void> {
-  const image = form.get("image") as File | string | null;
-  if (image && typeof image === "object" && image.size > 0) {
-    const key = `images/${productId}/${crypto.randomUUID()}-${image.name.replace(/[^A-Za-z0-9._-]/g, "_")}`;
-    await env.FILES.put(key, await image.arrayBuffer(), {
-      httpMetadata: { contentType: image.type || "application/octet-stream" },
-    });
-    await env.DB.prepare("UPDATE products SET image_key = ? WHERE id = ?")
-      .bind(key, productId)
-      .run();
+  // Gallery pipeline: client-optimised images + responsive variants
+  // (manifest) when JS ran; plain originals otherwise. Legacy
+  // image_key cover is kept in sync by saveProductImages.
+  const imageFiles = ([...form.getAll("image"), ...form.getAll("images")] as unknown[]).filter(
+    (f): f is File => typeof f === "object" && f !== null && "size" in (f as File),
+  );
+  if (imageFiles.length) {
+    const manifest = parseUploadManifest(
+      typeof form.get("image_manifest") === "string"
+        ? (form.get("image_manifest") as string)
+        : null,
+    );
+    const alt = String(form.get("image_alt") ?? "").trim();
+    await saveProductImages(env, productId, imageFiles, manifest, alt);
   }
   const deliverable = form.get("deliverable") as File | string | null;
   if (deliverable && typeof deliverable === "object" && deliverable.size > 0) {
@@ -376,10 +727,23 @@ function productFieldsFromForm(form: FormData) {
   const price = parseMoneyToMinor(String(form.get("price") ?? ""));
   const compareRaw = String(form.get("compare_at") ?? "").trim();
   const bumpPriceRaw = String(form.get("bump_price") ?? "").trim();
+  const offerFields = (name: string) => {
+    const priceRaw = String(form.get(`${name}_price`) ?? "").trim();
+    return {
+      product_id: String(form.get(`${name}_product_id`) ?? "") || null,
+      price_minor: priceRaw ? parseMoneyToMinor(priceRaw) : null,
+      headline: String(form.get(`${name}_headline`) ?? "").trim().slice(0, 200),
+    };
+  };
+  const upsell = offerFields("upsell");
+  const downsell = offerFields("downsell");
+  const upsell2 = offerFields("upsell2");
+  const crossSell = offerFields("cross_sell");
+  const abPriceRaw = String(form.get("ab_price") ?? "").trim();
   return {
     title,
     slug,
-    description: String(form.get("description") ?? ""),
+    description: cleanRichTextForSave(String(form.get("description") ?? "")),
     benefits: String(form.get("benefits") ?? ""),
     faq_json: linesToFaq(String(form.get("faq") ?? "")),
     guarantee_text: String(form.get("guarantee_text") ?? ""),
@@ -391,7 +755,83 @@ function productFieldsFromForm(form: FormData) {
     bump_price_minor: bumpPriceRaw ? parseMoneyToMinor(bumpPriceRaw) : null,
     bump_headline: String(form.get("bump_headline") ?? ""),
     image_alt: String(form.get("image_alt") ?? "").trim().slice(0, 300),
+    product_type: String(form.get("product_type") ?? "standard") === "bundle" ? "bundle" : "standard",
+    bundle_product_ids: form
+      .getAll("bundle_product_ids")
+      .map((v) => String(v))
+      .filter(Boolean),
+    upsell_product_id: upsell.product_id,
+    upsell_price_minor: upsell.price_minor,
+    upsell_headline: upsell.headline,
+    downsell_product_id: downsell.product_id,
+    downsell_price_minor: downsell.price_minor,
+    downsell_headline: downsell.headline,
+    upsell2_product_id: upsell2.product_id,
+    upsell2_price_minor: upsell2.price_minor,
+    upsell2_headline: upsell2.headline,
+    cross_sell_product_id: crossSell.product_id,
+    cross_sell_price_minor: crossSell.price_minor,
+    cross_sell_headline: crossSell.headline,
+    ab_enabled: form.get("ab_enabled") === "1" ? 1 : 0,
+    ab_headline: String(form.get("ab_headline") ?? "").trim().slice(0, 200),
+    ab_price_minor: abPriceRaw ? parseMoneyToMinor(abPriceRaw) : null,
+    template: ["classic", "minimal", "bold"].includes(String(form.get("template")))
+      ? String(form.get("template"))
+      : "classic",
+    // Section toggles default ON when the admin form markers are
+    // absent (older forms / programmatic creation).
+    show_benefits: !form.has("_section_show_benefits") || form.get("show_benefits") === "1" ? 1 : 0,
+    show_faq: !form.has("_section_show_faq") || form.get("show_faq") === "1" ? 1 : 0,
+    show_guarantee: !form.has("_section_show_guarantee") || form.get("show_guarantee") === "1" ? 1 : 0,
+    show_testimonials: !form.has("_section_show_testimonials") || form.get("show_testimonials") === "1" ? 1 : 0,
+    meta_title: String(form.get("meta_title") ?? "").trim().slice(0, 200),
+    meta_description: String(form.get("meta_description") ?? "").trim().slice(0, 300),
+    availability_text: String(form.get("availability_text") ?? "").trim().slice(0, 200),
   };
+}
+
+// Bundle validation: included products must exist, must not be
+// bundles themselves (no bundle-in-bundle loops), and a product that
+// is included in another bundle cannot become a bundle.
+async function validateBundle(
+  env: AppEnv["Bindings"],
+  productId: string | null,
+  productType: string,
+  bundleIds: string[],
+): Promise<string | null> {
+  if (productType !== "bundle") return null;
+  if (productId && bundleIds.includes(productId)) {
+    return "A bundle cannot include itself.";
+  }
+  for (const id of bundleIds) {
+    const row = await env.DB.prepare(
+      "SELECT title, product_type FROM products WHERE id = ?",
+    )
+      .bind(id)
+      .first<{ title: string; product_type: string }>();
+    if (!row) return "An included bundle product no longer exists.";
+    if (row.product_type === "bundle") {
+      return `"${row.title}" is itself a bundle. Bundles cannot contain other bundles.`;
+    }
+  }
+  if (productId) {
+    const bundles = await env.DB.prepare(
+      "SELECT title, bundle_product_ids FROM products WHERE product_type = 'bundle' AND id != ?",
+    )
+      .bind(productId)
+      .all<{ title: string; bundle_product_ids: string }>();
+    for (const b of bundles.results) {
+      try {
+        const ids = JSON.parse(b.bundle_product_ids || "[]") as unknown;
+        if (Array.isArray(ids) && ids.includes(productId)) {
+          return `This product is included in the bundle "${b.title}", so it cannot become a bundle itself. Remove it from that bundle first.`;
+        }
+      } catch {
+        // ignore malformed legacy data
+      }
+    }
+  }
+  return null;
 }
 
 admin.post("/admin/products", async (c) => {
@@ -400,21 +840,43 @@ admin.post("/admin/products", async (c) => {
   if (!f.title || f.price_minor === null) {
     return c.html(adminPage({ title: "New product", active: "products", body: "<p>Title and a valid price are required.</p>" }), 400);
   }
+  const bundleError = await validateBundle(c.env, null, f.product_type, f.bundle_product_ids);
+  if (bundleError) {
+    return c.html(adminPage({ title: "New product", active: "products", body: `<p role="alert">${esc(bundleError)}</p><p><a class="btn" href="/admin/products/new">Back</a></p>` }), 400);
+  }
   const id = crypto.randomUUID();
   try {
     await c.env.DB.prepare(
       `INSERT INTO products (id, slug, title, description, benefits, faq_json, guarantee_text,
-         price_minor, compare_at_minor, currency, status, bump_product_id, bump_price_minor, bump_headline, image_alt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         price_minor, compare_at_minor, currency, status, bump_product_id, bump_price_minor, bump_headline, image_alt,
+         product_type, bundle_product_ids,
+         upsell_product_id, upsell_price_minor, upsell_headline,
+         downsell_product_id, downsell_price_minor, downsell_headline,
+         upsell2_product_id, upsell2_price_minor, upsell2_headline,
+         cross_sell_product_id, cross_sell_price_minor, cross_sell_headline,
+         ab_enabled, ab_headline, ab_price_minor, ab_started_at,
+         template, show_benefits, show_faq, show_guarantee, show_testimonials,
+         meta_title, meta_description, availability_text)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(id, f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
-        f.bump_price_minor, f.bump_headline, f.image_alt)
+        f.bump_price_minor, f.bump_headline, f.image_alt,
+        f.product_type, JSON.stringify(f.product_type === "bundle" ? f.bundle_product_ids : []),
+        f.upsell_product_id, f.upsell_price_minor, f.upsell_headline,
+        f.downsell_product_id, f.downsell_price_minor, f.downsell_headline,
+        f.upsell2_product_id, f.upsell2_price_minor, f.upsell2_headline,
+        f.cross_sell_product_id, f.cross_sell_price_minor, f.cross_sell_headline,
+        f.ab_enabled, f.ab_headline, f.ab_price_minor, f.ab_enabled,
+        f.template, f.show_benefits, f.show_faq, f.show_guarantee,
+        f.show_testimonials, f.meta_title, f.meta_description, f.availability_text)
       .run();
   } catch {
     return c.html(adminPage({ title: "New product", active: "products", body: "<p>That slug is already used by another product. Change the slug and try again.</p>" }), 400);
   }
   await saveProductUploads(c.env, id, form);
+  await audit(c.env, c.get("admin")?.email ?? "admin", "product_created", f.slug);
+  await bumpCacheVersion(c.env);
   return c.redirect(`/admin/products/${id}`);
 });
 
@@ -425,21 +887,81 @@ admin.post("/admin/products/:id", async (c) => {
   if (!f.title || f.price_minor === null) {
     return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>Title and a valid price are required.</p>" }), 400);
   }
+  const bundleError = await validateBundle(c.env, id, f.product_type, f.bundle_product_ids);
+  if (bundleError) {
+    return c.html(adminPage({ title: "Edit product", active: "products", body: `<p role="alert">${esc(bundleError)}</p><p><a class="btn" href="/admin/products/${id}">Back</a></p>` }), 400);
+  }
   try {
     await c.env.DB.prepare(
       `UPDATE products SET slug = ?, title = ?, description = ?, benefits = ?, faq_json = ?,
          guarantee_text = ?, price_minor = ?, compare_at_minor = ?, currency = ?, status = ?,
-         bump_product_id = ?, bump_price_minor = ?, bump_headline = ?, image_alt = ?, updated_at = datetime('now')
+         bump_product_id = ?, bump_price_minor = ?, bump_headline = ?, image_alt = ?,
+         product_type = ?, bundle_product_ids = ?,
+         upsell_product_id = ?, upsell_price_minor = ?, upsell_headline = ?,
+         downsell_product_id = ?, downsell_price_minor = ?, downsell_headline = ?,
+         upsell2_product_id = ?, upsell2_price_minor = ?, upsell2_headline = ?,
+         cross_sell_product_id = ?, cross_sell_price_minor = ?, cross_sell_headline = ?,
+         ab_enabled = ?, ab_headline = ?, ab_price_minor = ?,
+         ab_started_at = CASE WHEN ? = 1 AND ab_enabled = 0 THEN datetime('now') ELSE ab_started_at END,
+         template = ?, show_benefits = ?, show_faq = ?, show_guarantee = ?,
+         show_testimonials = ?, meta_title = ?, meta_description = ?,
+         availability_text = ?,
+         updated_at = datetime('now')
        WHERE id = ?`,
     )
       .bind(f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
-        f.bump_price_minor, f.bump_headline, f.image_alt, id)
+        f.bump_price_minor, f.bump_headline, f.image_alt,
+        f.product_type, JSON.stringify(f.product_type === "bundle" ? f.bundle_product_ids : []),
+        f.upsell_product_id, f.upsell_price_minor, f.upsell_headline,
+        f.downsell_product_id, f.downsell_price_minor, f.downsell_headline,
+        f.upsell2_product_id, f.upsell2_price_minor, f.upsell2_headline,
+        f.cross_sell_product_id, f.cross_sell_price_minor, f.cross_sell_headline,
+        f.ab_enabled, f.ab_headline, f.ab_price_minor, f.ab_enabled,
+        f.template, f.show_benefits, f.show_faq, f.show_guarantee,
+        f.show_testimonials, f.meta_title, f.meta_description, f.availability_text, id)
       .run();
   } catch {
     return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>That slug is already used by another product.</p>" }), 400);
   }
   await saveProductUploads(c.env, id, form);
+  await audit(c.env, c.get("admin")?.email ?? "admin", "product_updated", f.slug);
+  await bumpCacheVersion(c.env);
+  return c.redirect(`/admin/products/${id}`);
+});
+
+admin.post("/admin/products/:id/ab/promote", async (c) => {
+  const id = c.req.param("id");
+  const p = await c.env.DB.prepare("SELECT * FROM products WHERE id = ?")
+    .bind(id)
+    .first<ProductRow>();
+  if (!p) return c.redirect("/admin/products");
+  await c.env.DB.prepare(
+    `UPDATE products SET
+       title = CASE WHEN ab_headline != '' THEN ab_headline ELSE title END,
+       price_minor = COALESCE(ab_price_minor, price_minor),
+       ab_enabled = 0, updated_at = datetime('now')
+     WHERE id = ?`,
+  )
+    .bind(id)
+    .run();
+  await audit(c.env, c.get("admin")?.email ?? "admin", "ab_promoted_b", p.slug);
+  await bumpCacheVersion(c.env);
+  return c.redirect(`/admin/products/${id}`);
+});
+
+admin.post("/admin/products/:id/ab/stop", async (c) => {
+  const id = c.req.param("id");
+  const p = await c.env.DB.prepare("SELECT slug FROM products WHERE id = ?")
+    .bind(id)
+    .first<{ slug: string }>();
+  await c.env.DB.prepare(
+    "UPDATE products SET ab_enabled = 0, updated_at = datetime('now') WHERE id = ?",
+  )
+    .bind(id)
+    .run();
+  await audit(c.env, c.get("admin")?.email ?? "admin", "ab_stopped", p?.slug ?? id);
+  await bumpCacheVersion(c.env);
   return c.redirect(`/admin/products/${id}`);
 });
 
@@ -447,14 +969,14 @@ admin.post("/admin/products/:id", async (c) => {
 
 admin.get("/admin/orders", async (c) => {
   const orders = await c.env.DB.prepare(
-    "SELECT * FROM orders ORDER BY created_at DESC LIMIT 200",
+    "SELECT * FROM orders ORDER BY created_at DESC, rowid DESC LIMIT 200",
   ).all<Record<string, string | number>>();
   return c.html(
     adminPage({
       title: "Orders",
       active: "orders",
       body: `<div class="card"><table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Total</th><th scope="col">Gateway</th><th scope="col">Ref / UTM</th><th scope="col">Date</th></tr>
-      ${orders.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a></td><td>${esc(String(o.email))}</td><td>${statusBadge(String(o.status))}</td><td>${fmtMoney(Number(o.total_minor), String(o.currency))}</td><td>${esc(String(o.gateway))}</td><td>${esc(String(o.ref || o.utm_source || "—"))}</td><td>${esc(String(o.created_at))}</td></tr>`).join("") || '<tr><td colspan="7" class="muted">No orders yet.</td></tr>'}
+      ${orders.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a>${o.funnel_step ? ` <span class="badge warn">${esc(String(o.funnel_step))}</span>` : ""}${o.variant ? ` <span class="badge grey">variant ${esc(String(o.variant))}</span>` : ""}</td><td>${esc(String(o.email))}</td><td>${statusBadge(String(o.status))}</td><td>${fmtMoney(Number(o.total_minor), String(o.currency))}</td><td>${esc(String(o.gateway))}</td><td>${esc(String(o.ref || o.utm_source || "—"))}</td><td>${esc(String(o.created_at))}</td></tr>`).join("") || '<tr><td colspan="7" class="muted">No orders yet.</td></tr>'}
       </table></div>`,
     }),
   );
@@ -468,6 +990,15 @@ admin.get("/admin/orders/:id", async (c) => {
   )
     .bind(order.id)
     .all<{ title_snapshot: string; price_minor: number; is_bump: number }>();
+  const refunds = await c.env.DB.prepare(
+    "SELECT gateway, gateway_refund_id, amount_minor, currency, status, actor, created_at FROM refunds WHERE order_id = ? ORDER BY created_at DESC",
+  )
+    .bind(order.id)
+    .all<{ gateway: string; gateway_refund_id: string; amount_minor: number; currency: string; status: string; actor: string; created_at: string }>();
+  const refundedMinor = order.refunded_minor ?? 0;
+  const refundable = order.total_minor - refundedMinor;
+  const refundError = c.req.query("refund_error");
+  const refundDone = c.req.query("refunded");
   const emails = await c.env.DB.prepare(
     "SELECT status, provider, attempts, last_error, created_at FROM email_outbox WHERE order_id = ? ORDER BY created_at DESC",
   )
@@ -477,22 +1008,46 @@ admin.get("/admin/orders/:id", async (c) => {
     adminPage({
       title: `Order ${order.order_number}`,
       active: "orders",
-      body: `<div class="card">
+      body: `${refundError ? `<p class="badge bad" role="alert">Refund failed: ${esc(refundError)}</p>` : ""}
+      ${refundDone ? `<p class="badge">Refund issued: ${esc(refundDone)}</p>` : ""}
+      <div class="card">
         <p><strong>Email:</strong> ${esc(order.email)} · <strong>Status:</strong> ${statusBadge(order.status)} ·
         <strong>Total:</strong> ${fmtMoney(order.total_minor, order.currency)}
         ${order.discount_minor ? `(discount ${fmtMoney(order.discount_minor, order.currency)}${order.coupon_code ? `, coupon ${esc(order.coupon_code)}` : ""})` : ""}</p>
         <p class="muted">${order.tax_minor ? `${esc(order.tax_label || "Tax")} (${order.tax_rate_percent}%${order.prices_include_tax ? ", included in prices" : ", added at checkout"}): ${fmtMoney(order.tax_minor, order.currency)} · ` : ""}Terms: ${order.terms_accepted_at ? `accepted ${esc(order.terms_accepted_at)} UTC (policy v${order.terms_policy_version ?? "?"}, hash ${esc((order.terms_policy_hash || "").slice(0, 12))}…)` : "not recorded (legacy order)"} · Analytics consent: ${order.consent_given === 1 ? "accepted" : order.consent_given === 0 ? "declined" : "unknown"}</p>
         <p class="muted">Gateway: ${esc(order.gateway)} · Ref: ${esc(order.ref || "—")} · UTM: ${esc([order.utm_source, order.utm_medium, order.utm_campaign].filter(Boolean).join(" / ") || "—")} · ${esc(order.created_at)}</p>
+        ${order.parent_order_id ? `<p class="muted">Funnel add-on (${esc(order.funnel_step)}) of <a href="/admin/orders/${order.parent_order_id}">parent order</a>.</p>` : ""}
+        ${order.variant ? `<p class="muted">A/B variant: <strong>${esc(order.variant)}</strong></p>` : ""}
+        ${order.recovered_from_session_id ? `<p class="muted">Recovered from an abandoned checkout.</p>` : ""}
+        ${refundedMinor > 0 ? `<p class="muted">Refunded so far: <strong>${fmtMoney(refundedMinor, order.currency)}</strong> of ${fmtMoney(order.total_minor, order.currency)}${order.status === "paid" ? " (partial — downloads still active)" : ""}</p>` : ""}
+        ${order.stripe_payment_method_id ? `<p class="muted">Saved card on file with Stripe for one-click offers.</p>` : ""}
+        ${order.paypal_vault_id ? `<p class="muted">Saved PayPal wallet (vault) on file for one-click offers.</p>` : ""}
         <table><tr><th scope="col">Item</th><th scope="col">Price</th><th scope="col"></th></tr>
         ${items.results.map((i) => `<tr><td>${esc(i.title_snapshot)}</td><td>${fmtMoney(i.price_minor, order.currency)}</td><td>${i.is_bump ? '<span class="badge warn">bump</span>' : ""}</td></tr>`).join("")}
         </table>
         <div style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap">
-          ${order.status === "paid" ? `<form method="post" action="/admin/orders/${order.id}/resend"><button class="btn" type="submit">Resend delivery email</button></form>
-          <form method="post" action="/admin/orders/${order.id}/refund" onsubmit="return confirm('Mark this order refunded? Download links stop working. Gateway refund itself must be done in PayPal/Razorpay.')">
-            <button class="btn danger" type="submit">Mark refunded</button></form>` : ""}
+          ${order.status === "paid" ? `<form method="post" action="/admin/orders/${order.id}/resend"><button class="btn" type="submit">Resend delivery email</button></form>` : ""}
         </div>
-        <p class="muted">Marking refunded here stops downloads and fixes analytics. The money refund itself is done in your PayPal/Razorpay dashboard (gateway refund API is Phase 2).</p>
+        ${order.status === "paid" && refundable > 0 ? `
+        <div style="margin-top:22px;border-top:1px solid #e7e5e4;padding-top:16px">
+          <h2 style="font-size:17px;margin:0 0 8px">Refund via ${esc(order.gateway || "gateway")}</h2>
+          <p class="muted">Refundable remainder: <strong>${fmtMoney(refundable, order.currency)}</strong>. Leave the amount blank for a full refund. A full refund stops download links; a partial refund keeps them active.</p>
+          <form method="post" action="/admin/orders/${order.id}/refund" data-confirm="Issue this refund at the gateway? This moves real money and cannot be undone.">
+            <label for="refund_amount">Refund amount (blank = full ${fmtMoney(refundable, order.currency)})</label>
+            <div style="display:flex;gap:10px;max-width:480px">
+              <input id="refund_amount" name="amount" placeholder="${(refundable / 100).toFixed(2)}">
+              <button class="btn danger" type="submit">Refund via gateway</button>
+            </div>
+          </form>
+          <form method="post" action="/admin/orders/${order.id}/refund/mark-only" style="margin-top:12px" data-confirm="Mark refunded WITHOUT a gateway refund? Use only if you already refunded in the gateway dashboard. Download links stop working.">
+            <button class="btn secondary small" type="submit">Mark refunded only (already refunded in dashboard)</button>
+          </form>
+        </div>` : ""}
       </div>
+      ${refunds.results.length ? `<div class="card" style="margin-top:18px"><h2 style="margin-top:0">Refunds</h2>
+        <table><tr><th scope="col">Amount</th><th scope="col">Gateway</th><th scope="col">Refund ID</th><th scope="col">Status</th><th scope="col">By</th><th scope="col">Date</th></tr>
+        ${refunds.results.map((r) => `<tr><td>${fmtMoney(r.amount_minor, r.currency)}</td><td>${esc(r.gateway)}</td><td>${esc(r.gateway_refund_id)}</td><td>${esc(r.status)}</td><td>${esc(r.actor)}</td><td>${esc(r.created_at)}</td></tr>`).join("")}
+        </table></div>` : ""}
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Emails</h2>
       ${emails.results.length ? `<table><tr><th scope="col">Status</th><th scope="col">Provider</th><th scope="col">Attempts</th><th scope="col">Error</th><th scope="col">Date</th></tr>
         ${emails.results.map((e) => `<tr><td>${statusBadge(e.status)}</td><td>${esc(e.provider || "—")}</td><td>${e.attempts}</td><td>${esc(e.last_error || "—")}</td><td>${esc(e.created_at)}</td></tr>`).join("")}</table>` : "<p class='muted'>No emails for this order.</p>"}
@@ -506,17 +1061,57 @@ admin.post("/admin/orders/:id/resend", async (c) => {
   if (!order || order.status !== "paid") return c.redirect("/admin/orders");
   const origin = new URL(c.req.url).origin;
   await createGrantsAndEmail(c.env, order, origin, `resend:${Date.now()}`);
+  await audit(c.env, c.get("admin")?.email ?? "admin", "delivery_resent", order.order_number);
   return c.redirect(`/admin/orders/${order.id}`);
 });
 
 admin.post("/admin/orders/:id/refund", async (c) => {
   const order = await getOrder(c.env, c.req.param("id"));
   if (!order) return c.redirect("/admin/orders");
-  await c.env.DB.prepare(
-    "UPDATE orders SET status = 'refunded', refunded_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND status = 'paid'",
-  )
-    .bind(order.id)
-    .run();
+  const form = await c.req.formData().catch(() => null);
+  const amountRaw = String(form?.get("amount") ?? "").trim();
+  const amountMinor = amountRaw ? parseMoneyToMinor(amountRaw) : null;
+  if (amountRaw && (amountMinor === null || amountMinor <= 0)) {
+    return c.redirect(
+      `/admin/orders/${order.id}?refund_error=${encodeURIComponent("Enter a valid refund amount.")}`,
+    );
+  }
+  try {
+    const result = await refundOrder(
+      c.env,
+      order.id,
+      amountMinor,
+      c.get("admin")?.email ?? "admin",
+      new URL(c.req.url).origin,
+    );
+    return c.redirect(
+      `/admin/orders/${order.id}?refunded=${encodeURIComponent(
+        `${fmtMoney(result.amountMinor, order.currency)} via ${order.gateway} (${result.gatewayRefundId})`,
+      )}`,
+    );
+  } catch (err) {
+    return c.redirect(
+      `/admin/orders/${order.id}?refund_error=${encodeURIComponent(
+        String(err).replace(/^Error:\s*/, "").slice(0, 300),
+      )}`,
+    );
+  }
+});
+
+admin.post("/admin/orders/:id/refund/mark-only", async (c) => {
+  const order = await getOrder(c.env, c.req.param("id"));
+  if (!order) return c.redirect("/admin/orders");
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE orders SET status = 'refunded', refunded_minor = total_minor,
+         refunded_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ? AND status = 'paid'`,
+    ).bind(order.id),
+    c.env.DB.prepare(
+      "UPDATE download_grants SET revoked_at = datetime('now') WHERE order_id = ? AND revoked_at IS NULL",
+    ).bind(order.id),
+  ]);
+  await audit(c.env, c.get("admin")?.email ?? "admin", "order_refunded_mark_only", order.order_number);
   return c.redirect(`/admin/orders/${order.id}`);
 });
 
@@ -536,7 +1131,7 @@ admin.get("/admin/customers", async (c) => {
       <div class="card"><table><tr><th scope="col">Email</th><th scope="col">Orders</th><th scope="col">Total spent (minor units, mixed currencies)</th><th scope="col">Since</th><th scope="col">Privacy</th></tr>
       ${customers.results.map((cu) => `<tr><td>${esc(cu.email)}</td><td>${cu.orders_count}</td><td>${cu.total_spent_minor}</td><td>${esc(cu.created_at)}</td>
         <td><a href="/admin/customers/${cu.id}/export" aria-label="Export data for ${esc(cu.email)}">Export JSON</a>
-        <form method="post" action="/admin/customers/${cu.id}/anonymise" style="display:inline;margin-left:10px" onsubmit="return confirm('Anonymise ${esc(cu.email)}? Email and name are scrubbed from the customer, orders, checkout sessions and emails. Order totals stay for accounting. This cannot be undone.')">
+        <form method="post" action="/admin/customers/${cu.id}/anonymise" style="display:inline;margin-left:10px" data-confirm="Anonymise this customer? Email and name are scrubbed from the customer, orders, checkout sessions and emails. Order totals stay for accounting. This cannot be undone.">
           <button class="btn danger small" type="submit" aria-label="Anonymise ${esc(cu.email)}">Anonymise</button></form></td></tr>`).join("") || '<tr><td colspan="5" class="muted">No customers yet.</td></tr>'}
       </table></div>`,
     }),
@@ -572,10 +1167,16 @@ async function customerExport(env: AppEnv["Bindings"], customerId: string, origi
   const suppression = await env.DB.prepare(
     "SELECT * FROM suppressions WHERE email = ?",
   ).bind(email).first<Record<string, unknown>>();
+  const scrub = (row: Record<string, unknown>) => {
+    const copy = { ...row };
+    delete copy.stripe_payment_method_id;
+    delete copy.paypal_vault_id;
+    return copy;
+  };
   return {
     exported_at: new Date().toISOString(),
-    customer,
-    orders: orders.results,
+    customer: scrub(customer),
+    orders: orders.results.map(scrub),
     order_items: items.results,
     analytics_events_linked_to_orders: events.results,
     checkout_sessions: checkoutSessions.results,
@@ -591,6 +1192,7 @@ async function customerExport(env: AppEnv["Bindings"], customerId: string, origi
 admin.get("/admin/customers/:id/export", async (c) => {
   const data = await customerExport(c.env, c.req.param("id"), new URL(c.req.url).origin);
   if (!data) return c.json({ error: "Customer not found." }, 404);
+  await audit(c.env, c.get("admin")?.email ?? "admin", "customer_export", c.req.param("id"));
   c.header("Content-Disposition", `attachment; filename="customer-${c.req.param("id")}-export.json"`);
   return c.json(data);
 });
@@ -602,8 +1204,9 @@ admin.post("/admin/customers/:id/anonymise", async (c) => {
   if (!customer) return c.redirect("/admin/customers");
   const scrubbed = `deleted-${customer.id}@anonymised.invalid`;
   await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE customers SET email = ?, name = '', updated_at = datetime('now') WHERE id = ?").bind(scrubbed, customer.id),
-    c.env.DB.prepare("UPDATE orders SET email = ?, updated_at = datetime('now') WHERE customer_id = ? OR email = ?").bind(scrubbed, customer.id, customer.email),
+    c.env.DB.prepare("UPDATE customers SET email = ?, name = '', stripe_customer_id = '', stripe_payment_method_id = '', paypal_vault_id = '', updated_at = datetime('now') WHERE id = ?").bind(scrubbed, customer.id),
+    c.env.DB.prepare("UPDATE orders SET email = ?, stripe_customer_id = '', stripe_payment_method_id = '', paypal_vault_id = '', updated_at = datetime('now') WHERE customer_id = ? OR email = ?").bind(scrubbed, customer.id, customer.email),
+    c.env.DB.prepare("UPDATE funnel_sessions SET email = ? WHERE email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE checkout_sessions SET email = ?, updated_at = datetime('now') WHERE email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE email_outbox SET to_email = ?, subject = '[removed]', html_body = '[removed]', text_body = '[removed]' WHERE to_email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE email_events SET email = ?, detail_json = '{}' WHERE email = ?").bind(scrubbed, customer.email),
@@ -668,6 +1271,7 @@ admin.post("/admin/coupons", async (c) => {
       expiresRaw ? `${expiresRaw} 23:59:59` : null,
     )
     .run();
+  await bumpCacheVersion(c.env);
   return c.redirect("/admin/coupons");
 });
 
@@ -677,42 +1281,158 @@ admin.post("/admin/coupons/:id/toggle", async (c) => {
   )
     .bind(c.req.param("id"))
     .run();
+  await bumpCacheVersion(c.env);
   return c.redirect("/admin/coupons");
 });
 
 // ---------- analytics ----------
 
+admin.get("/admin/analytics/export.csv", async (c) => {
+  const range = parseDateRange({
+    range: c.req.query("range"),
+    from: c.req.query("from"),
+    to: c.req.query("to"),
+  });
+  const csv = await analyticsCsv(c.env, range);
+  return new Response(csv, {
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="shelfstack-analytics-${range.from}-${range.to}.csv"`,
+      "Cache-Control": "private, no-store",
+    },
+  });
+});
+
 admin.get("/admin/analytics", async (c) => {
+  const range = parseDateRange({
+    range: c.req.query("range"),
+    from: c.req.query("from"),
+    to: c.req.query("to"),
+  });
+  const fromTs = `${range.from} 00:00:00`;
+  const toTs = `${range.to} 23:59:59`;
+  const report = await analyticsReport(c.env, range);
   const funnel = await c.env.DB.prepare(
-    "SELECT event_type, COUNT(*) AS n FROM events GROUP BY event_type ORDER BY n DESC",
-  ).all<{ event_type: string; n: number }>();
+    `SELECT event_type, COUNT(*) AS n FROM events
+     WHERE created_at >= ? AND created_at <= ?
+     GROUP BY event_type ORDER BY n DESC LIMIT 40`,
+  )
+    .bind(fromTs, toTs)
+    .all<{ event_type: string; n: number }>();
   const byRef = await c.env.DB.prepare(
     `SELECT COALESCE(NULLIF(ref,''), NULLIF(utm_source,''), '(direct)') AS source,
        COUNT(*) AS orders, SUM(total_minor) AS revenue, currency
-     FROM orders WHERE status = 'paid' GROUP BY source, currency ORDER BY revenue DESC LIMIT 30`,
-  ).all<{ source: string; orders: number; revenue: number; currency: string }>();
+     FROM orders WHERE status = 'paid'
+       AND COALESCE(paid_at, created_at) >= ? AND COALESCE(paid_at, created_at) <= ?
+     GROUP BY source, currency ORDER BY revenue DESC LIMIT 30`,
+  )
+    .bind(fromTs, toTs)
+    .all<{ source: string; orders: number; revenue: number; currency: string }>();
   const topProducts = await c.env.DB.prepare(
     `SELECT i.title_snapshot AS title, COUNT(*) AS sales, SUM(i.price_minor) AS revenue, o.currency AS currency
      FROM order_items i JOIN orders o ON o.id = i.order_id
-     WHERE o.status = 'paid' GROUP BY i.title_snapshot, o.currency ORDER BY revenue DESC LIMIT 20`,
-  ).all<{ title: string; sales: number; revenue: number; currency: string }>();
+     WHERE o.status = 'paid'
+       AND COALESCE(o.paid_at, o.created_at) >= ? AND COALESCE(o.paid_at, o.created_at) <= ?
+     GROUP BY i.title_snapshot, o.currency ORDER BY revenue DESC LIMIT 20`,
+  )
+    .bind(fromTs, toTs)
+    .all<{ title: string; sales: number; revenue: number; currency: string }>();
   const bumpStats = await c.env.DB.prepare(
     `SELECT
-       (SELECT COUNT(*) FROM events WHERE event_type = 'bump_shown') AS shown,
-       (SELECT COUNT(*) FROM events WHERE event_type = 'bump_taken') AS taken,
-       (SELECT COUNT(*) FROM order_items i JOIN orders o ON o.id = i.order_id WHERE i.is_bump = 1 AND o.status = 'paid') AS sold`,
-  ).first<{ shown: number; taken: number; sold: number }>();
+       (SELECT COUNT(*) FROM events WHERE event_type = 'bump_shown' AND created_at >= ? AND created_at <= ?) AS shown,
+       (SELECT COUNT(*) FROM events WHERE event_type = 'bump_taken' AND created_at >= ? AND created_at <= ?) AS taken,
+       (SELECT COUNT(*) FROM order_items i JOIN orders o ON o.id = i.order_id WHERE i.is_bump = 1 AND o.status = 'paid' AND COALESCE(o.paid_at, o.created_at) >= ? AND COALESCE(o.paid_at, o.created_at) <= ?) AS sold`,
+  )
+    .bind(fromTs, toTs, fromTs, toTs, fromTs, toTs)
+    .first<{ shown: number; taken: number; sold: number }>();
 
+  const funnelSteps = await c.env.DB.prepare(
+    `SELECT event_type, COUNT(*) AS n FROM events
+     WHERE event_type IN ('upsell_shown','upsell_accepted','upsell_declined',
+       'downsell_shown','downsell_accepted','downsell_declined',
+       'upsell2_shown','upsell2_accepted','upsell2_declined',
+       'cross_sell_shown','cross_sell_accepted','cross_sell_declined',
+       'abandoned_email_sent','abandoned_recovered','refund')
+       AND created_at >= ? AND created_at <= ?
+     GROUP BY event_type`,
+  )
+    .bind(fromTs, toTs)
+    .all<{ event_type: string; n: number }>();
+  const stepMap = Object.fromEntries(funnelSteps.results.map((r) => [r.event_type, r.n]));
+  const takeRate = (step: string) => {
+    const shown = stepMap[`${step}_shown`] ?? 0;
+    const accepted = stepMap[`${step}_accepted`] ?? 0;
+    return shown ? `${((accepted / shown) * 100).toFixed(1)}%` : "—";
+  };
+  const abProducts = await c.env.DB.prepare(
+    `SELECT id, title, currency, ab_enabled FROM products
+     WHERE ab_enabled = 1 OR id IN (SELECT DISTINCT i.product_id FROM order_items i
+       JOIN orders o ON o.id = i.order_id WHERE o.variant != '')
+     ORDER BY title LIMIT 20`,
+  ).all<{ id: string; title: string; currency: string; ab_enabled: number }>();
+  const abRows: string[] = [];
+  for (const prod of abProducts.results) {
+    const stats = await abStatsForProduct(c.env, prod.id, prod.currency);
+    for (const v of stats) {
+      abRows.push(
+        `<tr><td>${esc(prod.title)}${prod.ab_enabled ? ' <span class="badge warn">running</span>' : ""}</td><td><strong>${v.variant}</strong></td><td>${v.views}</td><td>${v.checkouts}</td><td>${v.purchases}</td><td>${fmtMoney(v.revenueMinor, v.currency)}</td><td>${v.views ? ((v.purchases / v.views) * 100).toFixed(1) : "0.0"}%</td></tr>`,
+      );
+    }
+  }
   const compliance = await getComplianceSettings(c.env);
   const purged = c.req.query("purged");
+  const pct = (v: number | null) => (v === null ? "—" : `${v.toFixed(1)}%`);
+  const rangeQuery = `from=${range.from}&to=${range.to}`;
+  const upgradeHtml = `
+      <div class="card" style="margin-bottom:18px"><h2 style="margin-top:0">Date range</h2>
+        <p class="muted">Showing <strong>${esc(range.label)}</strong> (${esc(range.from)} to ${esc(range.to)}). Analytics only ever contains consented visitors. <a href="/admin/analytics/export.csv?${rangeQuery}">Download CSV for this range</a></p>
+        <p>${[7, 30, 90, 365].map((d) => `<a class="btn secondary small" href="/admin/analytics?range=${d}">Last ${d} days</a>`).join(" ")}</p>
+        <form method="get" action="/admin/analytics" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+          <div><label for="range-from">From</label><input id="range-from" name="from" type="date" value="${esc(range.from)}"></div>
+          <div><label for="range-to">To</label><input id="range-to" name="to" type="date" value="${esc(range.to)}"></div>
+          <button class="btn secondary" type="submit">Apply range</button>
+        </form>
+      </div>
+      <div class="grid cols2">
+        <div class="card"><h2 style="margin-top:0">Conversion funnel</h2>
+          <table><tr><th scope="col">Step</th><th scope="col">Count</th><th scope="col">From previous</th><th scope="col">Drop-off</th><th scope="col">From start</th></tr>
+          ${report.funnel.map((step) => `<tr><td>${esc(step.label)}</td><td>${step.count}</td><td>${pct(step.fromPreviousPct)}</td><td>${pct(step.dropOffPct)}</td><td>${pct(step.fromStartPct)}</td></tr>`).join("")}
+          </table>
+          <p class="muted">Paid orders in range: ${report.totals.orders} · Revenue (${esc(report.totals.currency)}): ${fmtMoney(report.totals.revenueMinor, report.totals.currency)}</p>
+        </div>
+        <div class="card"><h2 style="margin-top:0">Revenue by day (${esc(report.chartCurrency)})</h2>
+          ${revenueChartSvg(report)}
+          ${report.revenueByDay.length ? `<table><tr><th scope="col">Day</th><th scope="col">Orders</th><th scope="col">Revenue</th></tr>
+          ${report.revenueByDay.slice(-14).map((r) => `<tr><td>${esc(r.day)}</td><td>${r.orders}</td><td>${fmtMoney(r.revenueMinor, r.currency)}</td></tr>`).join("")}
+          </table>` : '<p class="muted">No paid orders in this range.</p>'}
+        </div>
+      </div>
+      <div class="grid cols2" style="margin-top:18px">
+        <div class="card"><h2 style="margin-top:0">Traffic source / UTM</h2>
+          <table><tr><th scope="col">Source</th><th scope="col">Medium</th><th scope="col">Campaign</th><th scope="col">Views</th><th scope="col">Checkouts</th><th scope="col">Purchases</th><th scope="col">Revenue</th></tr>
+          ${report.sources.map((src) => `<tr><td>${esc(src.source)}</td><td>${esc(src.medium || "—")}</td><td>${esc(src.campaign || "—")}</td><td>${src.views}</td><td>${src.checkouts}</td><td>${src.purchases}</td><td>${fmtMoney(src.revenueMinor, src.currency)}</td></tr>`).join("") || '<tr><td colspan="7" class="muted">No consented traffic in this range.</td></tr>'}
+          </table>
+        </div>
+        <div class="card"><h2 style="margin-top:0">Devices</h2>
+          <table><tr><th scope="col">Device</th><th scope="col">Events</th><th scope="col">Share</th></tr>
+          ${report.devices.map((d) => `<tr><td>${esc(d.device)}</td><td>${d.events}</td><td>${d.pct.toFixed(1)}%</td></tr>`).join("") || '<tr><td colspan="3" class="muted">No device data yet (recorded at ingestion for consented visitors).</td></tr>'}
+          </table>
+          <h3>Top pages</h3>
+          <table><tr><th scope="col">Page</th><th scope="col">Views</th></tr>
+          ${report.topPages.map((pg) => `<tr><td>${esc(pg.path)}</td><td>${pg.views}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">No page views recorded in this range.</td></tr>'}
+          </table>
+        </div>
+      </div>
+      <div style="height:18px"></div>`;
   return c.html(
     adminPage({
       title: "Analytics",
       active: "analytics",
       body: `${purged !== null && purged !== undefined ? `<p class="badge">Purged ${esc(purged)} analytics event(s).</p>` : ""}
+      ${upgradeHtml}
       <div class="card" style="margin-bottom:18px"><h2 style="margin-top:0">Data retention</h2>
         <p class="muted">Analytics events older than <strong>${compliance.analyticsRetentionDays} days</strong> are purged automatically by cron (change it in Settings → Privacy; 0 keeps events forever). You can also purge manually now:</p>
-        <form method="post" action="/admin/analytics/purge" onsubmit="return confirm('Delete analytics events older than the chosen age? Orders and revenue are not affected.')">
+        <form method="post" action="/admin/analytics/purge" data-confirm="Delete analytics events older than the chosen age? Orders and revenue are not affected.">
           <label for="older_than_days">Delete events older than (days; 0 = all events up to now)</label>
           <div style="display:flex;gap:10px;max-width:420px"><input id="older_than_days" name="older_than_days" type="number" min="0" step="any" value="${compliance.analyticsRetentionDays}">
           <button class="btn secondary" type="submit">Purge now</button></div>
@@ -731,6 +1451,26 @@ admin.get("/admin/analytics", async (c) => {
           ${byRef.results.map((r) => `<tr><td>${esc(r.source)}</td><td>${r.orders}</td><td>${fmtMoney(r.revenue, r.currency)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">No paid orders yet.</td></tr>'}
           </table>
         </div>
+      </div>
+      <div class="grid cols2" style="margin-top:18px">
+        <div class="card"><h2 style="margin-top:0">Post-purchase funnel</h2>
+          <table><tr><th scope="col">Offer</th><th scope="col">Shown</th><th scope="col">Accepted</th><th scope="col">Declined</th><th scope="col">Take rate</th></tr>
+          ${[["upsell", "Upsell"], ["downsell", "Downsell"], ["upsell2", "Second upsell"], ["cross_sell", "Thank-you cross-sell"]].map(([step, label]) => `<tr><td>${label}</td><td>${stepMap[`${step}_shown`] ?? 0}</td><td>${stepMap[`${step}_accepted`] ?? 0}</td><td>${stepMap[`${step}_declined`] ?? 0}</td><td><strong>${takeRate(step)}</strong></td></tr>`).join("")}
+          </table>
+          <p class="muted">Refunds issued: ${stepMap.refund ?? 0}</p>
+        </div>
+        <div class="card"><h2 style="margin-top:0">Abandoned checkout recovery</h2>
+          <table><tr><th scope="col">Metric</th><th scope="col">Count</th></tr>
+          <tr><td>Recovery emails sent</td><td>${stepMap.abandoned_email_sent ?? 0}</td></tr>
+          <tr><td>Recovered orders</td><td>${stepMap.abandoned_recovered ?? 0}</td></tr>
+          <tr><td>Recovery rate</td><td><strong>${stepMap.abandoned_email_sent ? (((stepMap.abandoned_recovered ?? 0) / stepMap.abandoned_email_sent) * 100).toFixed(1) + "%" : "—"}</strong></td></tr>
+          </table>
+          <p class="muted">Configure delay, reminders and templates in Settings → Abandoned checkout recovery.</p>
+        </div>
+      </div>
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">A/B tests</h2>
+        ${abRows.length ? `<table><tr><th scope="col">Product</th><th scope="col">Variant</th><th scope="col">Views</th><th scope="col">Checkouts</th><th scope="col">Purchases</th><th scope="col">Revenue</th><th scope="col">Conversion</th></tr>${abRows.join("")}</table>
+        <p class="muted">Promote a winner or stop an experiment on the product edit page.</p>` : '<p class="muted">No A/B tests yet. Enable one on a product edit page.</p>'}
       </div>
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Top products</h2>
         <table><tr><th scope="col">Product</th><th scope="col">Sales</th><th scope="col">Revenue</th></tr>
@@ -762,12 +1502,11 @@ admin.get("/admin/policies", async (c) => {
       <p class="muted">These pages are linked in the storefront footer and at checkout. The starter text is a <strong>template, not legal advice</strong> — review and adapt each policy for your business and jurisdiction, then remove the template notice. Saving bumps the version; the Terms version and content hash each buyer accepts are recorded on their order.</p>
       ${policies.map((pol) => `<div class="card" style="margin-top:18px">
         <h2 style="margin-top:0">${esc(pol.title)} <span class="badge grey">v${pol.version}</span></h2>
-        <p class="muted">Public page: <a href="/policies/${esc(pol.slug)}" target="_blank" rel="noopener">/policies/${esc(pol.slug)}</a> · Last updated ${esc(pol.updated_at)} UTC. Blank line = new paragraph; a line starting with ## is a heading; lines starting with - form a list.</p>
+        <p class="muted">Public page: <a href="/policies/${esc(pol.slug)}" target="_blank" rel="noopener">/policies/${esc(pol.slug)}</a> · Last updated ${esc(pol.updated_at)} UTC. Rich-text editor below; existing plain-text policies (blank line = paragraph, ## = heading, - = list) keep working and convert when edited. Unsafe markup is stripped on save.</p>
         <form method="post" action="/admin/policies/${esc(pol.slug)}">
           <label for="title-${esc(pol.slug)}">Title</label>
           <input id="title-${esc(pol.slug)}" name="title" required value="${esc(pol.title)}">
-          <label for="body-${esc(pol.slug)}">${esc(pol.title)} text</label>
-          <textarea id="body-${esc(pol.slug)}" name="body" rows="14" required>${esc(pol.body)}</textarea>
+          ${richTextField({ id: `body-${pol.slug}`, name: "body", label: `${pol.title} text`, value: pol.body, rows: 14 })}
           <p style="margin-top:16px"><button class="btn" type="submit">Save ${esc(pol.title)}</button></p>
         </form>
       </div>`).join("")}`,
@@ -779,31 +1518,48 @@ admin.post("/admin/policies/:slug", async (c) => {
   const slug = c.req.param("slug");
   const form = await c.req.formData();
   const title = String(form.get("title") ?? "").trim().slice(0, 120);
-  const body = String(form.get("body") ?? "").trim();
+  const body = cleanRichTextForSave(String(form.get("body") ?? "").trim());
   if (!title || !body) return c.redirect("/admin/policies");
   await listPolicies(c.env); // ensure seeded before update
   await c.env.DB.prepare(
     "UPDATE policies SET title = ?, body = ?, version = version + 1, updated_at = datetime('now') WHERE slug = ?",
   ).bind(title, body, slug).run();
+  await audit(c.env, c.get("admin")?.email ?? "admin", "policy_updated", slug);
+  await bumpCacheVersion(c.env);
   return c.redirect(`/admin/policies?saved=${encodeURIComponent(slug)}`);
 });
 
 // ---------- settings ----------
 
 const SETTINGS_FORM_KEYS = [
-  "store_name",
-  "currency",
-  ...EMAIL_SETTING_KEYS,
-  ...PAYMENT_SETTING_KEYS,
-  ...COMPLIANCE_SETTING_KEYS,
+  ...new Set([
+    "store_name",
+    "currency",
+    ...EMAIL_SETTING_KEYS,
+    ...PAYMENT_SETTING_KEYS,
+    ...COMPLIANCE_SETTING_KEYS,
+    ...SECURITY_SETTING_KEYS,
+    ...ABANDONED_SETTING_KEYS,
+    ...THEME_SETTING_KEYS,
+    ...INTEGRATION_SETTING_KEYS,
+  ]),
 ];
 
 const CHECKBOX_SETTING_KEYS = new Set([
   "test_mode",
   "paypal_enabled",
+  "paypal_vault_enabled",
   "razorpay_enabled",
+  "stripe_enabled",
+  "stripe_save_card",
+  "phonepe_enabled",
   "consent_banner_enabled",
   "tax_prices_include_tax",
+  "turnstile_enabled",
+  "abandoned_enabled",
+  "meta_advanced_matching",
+  "custom_code_enabled",
+  "cf_image_resizing_enabled",
 ]);
 
 admin.get("/admin/settings", async (c) => {
@@ -832,6 +1588,7 @@ admin.get("/admin/settings", async (c) => {
       body: `<form method="post" action="/admin/settings">
       <div class="card"><h2 style="margin-top:0">Store</h2>
         ${textField("store_name", "Store name")}
+        ${textField("site_url", "Site URL (your public store address, used for cron recovery links)", "https://store.example.com")}
         ${selectField("currency", "Default currency", [["USD", "USD"], ["INR", "INR"], ["EUR", "EUR"], ["GBP", "GBP"]])}
         ${checkField("test_mode", "<strong>TEST MODE</strong> — enables the simulated TEST gateway at checkout. Turn OFF before selling for real.")}
       </div>
@@ -868,8 +1625,7 @@ admin.get("/admin/settings", async (c) => {
         <div id="emailTestResult" style="margin-top:14px"></div>
         <label for="email_template_subject">Delivery email subject</label>
         <input id="email_template_subject" name="email_template_subject" value="${esc(s.email_template_subject || DEFAULT_TEMPLATE_SUBJECT)}">
-        <label for="email_template_body">Delivery email body — variables: {{store_name}} {{customer_name}} {{order_number}} {{download_links}} {{business_name}} {{business_tax_id}} {{business_address}} {{tax_label}} {{tax_amount}} {{order_total}}</label>
-        <textarea id="email_template_body" name="email_template_body" rows="9">${esc(s.email_template_body || DEFAULT_TEMPLATE_BODY)}</textarea>
+        ${richTextField({ id: "email_template_body", name: "email_template_body", label: "Delivery email body — variables: {{store_name}} {{customer_name}} {{order_number}} {{download_links}} {{business_name}} {{business_tax_id}} {{business_address}} {{tax_label}} {{tax_amount}} {{order_total}} {{reorder_url}}", value: s.email_template_body || DEFAULT_TEMPLATE_BODY, rows: 9, hint: "Rich text is sent as HTML email with a plain-text version alongside; plain text keeps working as before. Keep {{download_links}} in the body so buyers get their files." })}
       </div>
 
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">PayPal</h2>
@@ -878,6 +1634,7 @@ admin.get("/admin/settings", async (c) => {
         ${textField("paypal_client_id", "Client ID")}
         ${secretField("paypal_client_secret", "Client secret")}
         ${textField("paypal_webhook_id", "Webhook ID (for verified webhooks)")}
+        ${checkField("paypal_vault_enabled", "Save PayPal wallet at checkout for one-click funnel offers (requires Vault enabled + approved on your PayPal account; leave off until PayPal confirms)")}
         <p class="muted">Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/paypal</code> — subscribe to PAYMENT.CAPTURE.COMPLETED.</p>
       </div>
 
@@ -889,10 +1646,58 @@ admin.get("/admin/settings", async (c) => {
         <p class="muted">Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/razorpay</code> — subscribe to payment.captured.</p>
       </div>
 
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Stripe (cards, hosted checkout)</h2>
+        ${checkField("stripe_enabled", "Enable Stripe")}
+        ${textField("stripe_publishable_key", "Publishable key", "pk_test_… / pk_live_…")}
+        ${secretField("stripe_secret_key", "Secret key")}
+        ${secretField("stripe_webhook_secret", "Webhook signing secret")}
+        ${checkField("stripe_save_card", "Save card at checkout for one-click funnel offers (Stripe shows the buyer the required notice)", true)}
+        <p class="muted">Use test keys first (pk_test_/sk_test_). Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/stripe</code> — subscribe to checkout.session.completed, payment_intent.succeeded and charge.refunded, then paste the signing secret (whsec_…) above. Refunds are issued from the order page.</p>
+      </div>
+
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">PhonePe (INR, UPI/cards)</h2>
+        ${checkField("phonepe_enabled", "Enable PhonePe (INR products only)")}
+        ${selectField("phonepe_env", "Environment", [["sandbox", "Sandbox (UAT testing)"], ["production", "Production (real money)"]])}
+        ${textField("phonepe_merchant_id", "Merchant ID")}
+        <p class="muted"><strong>Current credentials (Standard Checkout v2):</strong> Client ID, Client Secret and Client Version from PhonePe Business Dashboard → Developer Settings. Webhooks use the username/password you set there.</p>
+        ${textField("phonepe_client_id", "Client ID (v2)")}
+        ${secretField("phonepe_client_secret", "Client secret (v2)")}
+        ${textField("phonepe_client_version", "Client version (v2, usually 1)", "1", "1")}
+        ${textField("phonepe_webhook_username", "Webhook username (v2)")}
+        ${secretField("phonepe_webhook_password", "Webhook password (v2)")}
+        <p class="muted">Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/phonepe</code> — subscribe to checkout.order.completed / checkout.order.failed.</p>
+        <p class="muted"><strong>Legacy salt credentials (v1, deprecated by PhonePe):</strong> only for existing merchants who still hold a salt key. If v2 credentials above are set, they take precedence.</p>
+        ${secretField("phonepe_salt_key", "Salt key (legacy v1)")}
+        ${textField("phonepe_salt_index", "Salt index (legacy v1, usually 1)", "1", "1")}
+      </div>
+
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Funnel &amp; abandoned checkout recovery</h2>
+        <label for="funnel_link_hours">Funnel offer link validity (hours)</label>
+        <input id="funnel_link_hours" name="funnel_link_hours" type="number" min="1" step="1" value="${esc(s.funnel_link_hours || "72")}" style="max-width:220px">
+        <p class="muted">Upsell/downsell/cross-sell offers are configured per product (Admin → Products → edit). One-click charging needs Stripe card saving or PayPal vault above; Razorpay/PhonePe buyers confirm on a prefilled second checkout.</p>
+        ${checkField("abandoned_enabled", "<strong>Abandoned-checkout recovery emails</strong> — marketing email with an unsubscribe link to buyers who started checkout but did not pay")}
+        <div class="grid cols2">
+          <div><label for="abandoned_delay_hours">Send first reminder after (hours)</label>
+          <input id="abandoned_delay_hours" name="abandoned_delay_hours" type="number" min="0" step="any" value="${esc(s.abandoned_delay_hours || "1")}"></div>
+          <div><label for="abandoned_max_reminders">Max reminders per checkout</label>
+          <input id="abandoned_max_reminders" name="abandoned_max_reminders" type="number" min="1" max="5" step="1" value="${esc(s.abandoned_max_reminders || "2")}"></div>
+          <div><label for="abandoned_spacing_hours">Spacing between reminders (hours)</label>
+          <input id="abandoned_spacing_hours" name="abandoned_spacing_hours" type="number" min="0" step="any" value="${esc(s.abandoned_spacing_hours || "24")}"></div>
+        </div>
+        ${textField("abandoned_email_subject", "Recovery email subject — variables: {{store_name}} {{product_title}} {{customer_name}} {{recovery_url}}", "", "You left {{product_title}} behind — {{store_name}}")}
+        <label for="abandoned_email_body">Recovery email body (same variables; unsubscribe link is appended automatically)</label>
+        <textarea id="abandoned_email_body" name="abandoned_email_body" rows="7">${esc(s.abandoned_email_body || "Hi {{customer_name}},\n\nYou started checkout for {{product_title}} at {{store_name}} but did not finish. Your checkout is saved — pick up where you left off:\n\n{{recovery_url}}\n\nThe link is valid for 7 days. If you already bought it, ignore this email.\n\n— {{store_name}}")}</textarea>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px">
+          <button class="btn secondary" type="button" id="abandonedRun">Run recovery now</button>
+        </div>
+        <div id="abandonedResult" style="margin-top:14px"></div>
+        <p class="muted">Recovery also runs automatically on cron. Set Site URL above so cron-built links point at your store. Converted, unsubscribed and anonymised addresses are never emailed.</p>
+      </div>
+
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Meta (Facebook) tracking</h2>
         ${textField("meta_pixel_id", "Pixel ID")}
         ${secretField("meta_capi_token", "Conversions API access token")}
-        <p class="muted">Browser Pixel + server Conversions API purchase events, deduplicated by order ID.</p>
+        <p class="muted">Browser Pixel + server Conversions API purchase events, deduplicated by order ID. GA4, GTM, TikTok/Pinterest/Snapchat/X, Search Console/Bing verification, custom code and custom pixels live in <a href="/admin/integrations">Admin → Integrations</a>.</p>
       </div>
 
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Tax &amp; business details</h2>
@@ -916,6 +1721,15 @@ admin.get("/admin/settings", async (c) => {
         <p class="muted">Policy pages (privacy, terms, refunds, delivery, cookies) are edited under <a href="/admin/policies">Admin → Policies</a>. Customer data export and anonymisation live under <a href="/admin/customers">Admin → Customers</a>.</p>
       </div>
 
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Security: Cloudflare Turnstile (optional captcha)</h2>
+        <p class="muted">Off by default. When enabled, checkout and admin login require a Turnstile check (verified server-side). Create a widget in Cloudflare Dashboard → Turnstile for your domain, then paste the site key and secret. Enabling without both keys is rejected so you cannot lock yourself out. Two-factor authentication, sessions and the audit log live under <a href="/admin/security">Admin → Security</a>.</p>
+        ${checkField("turnstile_enabled", "Enable Turnstile on checkout + admin login")}
+        ${textField("turnstile_site_key", "Turnstile site key")}
+        ${secretField("turnstile_secret", "Turnstile secret key")}
+        <label for="reconciliation_stale_hours">Reconciliation: flag pending orders older than (hours)</label>
+        <input id="reconciliation_stale_hours" name="reconciliation_stale_hours" type="number" min="0" step="1" value="${esc(s.reconciliation_stale_hours || "24")}" style="max-width:220px">
+      </div>
+
       <p style="margin-top:22px"><button class="btn" type="submit">Save settings</button></p>
       </form>
       <script>
@@ -923,7 +1737,8 @@ admin.get("/admin/settings", async (c) => {
           var box = document.getElementById('emailTestResult');
           box.innerHTML = '<p class="muted">Working… (save settings first if you just changed them)</p>';
           try {
-            var res = await fetch(path, {method:'POST', headers:{'content-type':'application/json'}, body:'{}'});
+            var csrf = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+            var res = await fetch(path, {method:'POST', headers:{'content-type':'application/json','x-csrf-token':csrf}, body:'{}'});
             var data = await res.json();
             if (data.results) {
               box.innerHTML = data.results.map(function(r){
@@ -937,6 +1752,17 @@ admin.get("/admin/settings", async (c) => {
         document.getElementById('testConn').addEventListener('click', function(){ call('/admin/api/email/test-connection'); });
         document.getElementById('testSend').addEventListener('click', function(){ call('/admin/api/email/test-send'); });
         document.getElementById('dnsCheck').addEventListener('click', function(){ call('/admin/api/email/dns-check'); });
+        var abandonedBtn = document.getElementById('abandonedRun');
+        if (abandonedBtn) abandonedBtn.addEventListener('click', async function(){
+          var box = document.getElementById('abandonedResult');
+          box.innerHTML = '<p class="muted">Working… (save settings first if you just changed them)</p>';
+          try {
+            var csrf = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+            var res = await fetch('/admin/api/abandoned/run', {method:'POST', headers:{'content-type':'application/json','x-csrf-token':csrf}, body:'{}'});
+            var data = await res.json();
+            box.innerHTML = '<p>' + (data.note || data.error || 'Done') + '</p>';
+          } catch (e) { box.innerHTML = '<p>❌ ' + e.message + '</p>'; }
+        });
       </script>`,
     }),
   );
@@ -944,19 +1770,65 @@ admin.get("/admin/settings", async (c) => {
 
 admin.post("/admin/settings", async (c) => {
   const form = await c.req.formData();
+  // Turnstile config validation on the prospective values, so a
+  // half-configured captcha can never be saved.
+  if (
+    form.has("_checkbox_turnstile_enabled") ||
+    form.has("turnstile_site_key") ||
+    form.has("turnstile_secret")
+  ) {
+    const current = await getSettings(c.env, [
+      "turnstile_enabled",
+      "turnstile_site_key",
+      "turnstile_secret",
+    ]);
+    const enabled = form.has("_checkbox_turnstile_enabled")
+      ? form.get("turnstile_enabled") === "1"
+      : current.turnstile_enabled === "1";
+    const siteKey = form.has("turnstile_site_key")
+      ? String(form.get("turnstile_site_key") ?? "").trim()
+      : current.turnstile_site_key;
+    const hasSecret = form.has("turnstile_secret") &&
+      String(form.get("turnstile_secret") ?? "").trim()
+      ? true
+      : Boolean(current.turnstile_secret);
+    const configError = validateTurnstileConfig(enabled, siteKey, hasSecret);
+    if (configError) {
+      return c.html(
+        adminPage({
+          title: "Settings",
+          active: "settings",
+          body: `<div class="card"><h2 style="margin-top:0">Settings not saved</h2><p role="alert">${esc(configError)}</p><p><a class="btn" href="/admin/settings">Back to settings</a></p></div>`,
+        }),
+        400,
+      );
+    }
+  }
+  const changedKeys: string[] = [];
   for (const key of SETTINGS_FORM_KEYS) {
     if (CHECKBOX_SETTING_KEYS.has(key)) {
       // Only touch checkboxes that were part of this submission (marker),
       // so partial form posts never silently flip unrelated toggles.
       if (!form.has(`_checkbox_${key}`) && !form.has(key)) continue;
       await setSetting(c.env, key, form.get(key) === "1" ? "1" : "0");
+      changedKeys.push(key);
       continue;
     }
     if (!form.has(key)) continue; // partial save: leave other settings alone
-    const value = String(form.get(key) ?? "").trim();
+    let value = String(form.get(key) ?? "").trim();
+    if (key === "email_template_body") value = cleanRichTextForSave(value);
     if (SECRET_SETTING_KEYS.has(key) && value === "") continue; // keep existing
     await setSetting(c.env, key, value);
+    changedKeys.push(key);
   }
+  // Key names only — secret values never enter the audit log.
+  await audit(
+    c.env,
+    c.get("admin")?.email ?? "admin",
+    "settings_changed",
+    changedKeys.join(","),
+  );
+  await bumpCacheVersion(c.env);
   return c.redirect("/admin/settings");
 });
 
@@ -996,6 +1868,32 @@ admin.post("/admin/api/email/dns-check", async (c) => {
   return c.json({ results });
 });
 
+admin.post("/admin/api/abandoned/run", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    simulateHoursAhead?: number;
+  };
+  let nowMs = Date.now();
+  if (typeof body.simulateHoursAhead === "number" && body.simulateHoursAhead !== 0) {
+    const s = await getSettings(c.env, ["test_mode"]);
+    if (s.test_mode !== "1") {
+      return c.json({ error: "Simulated clock is only available in test mode." }, 403);
+    }
+    nowMs += body.simulateHoursAhead * 3600_000;
+  }
+  const result = await runAbandonedRecovery(
+    c.env,
+    new URL(c.req.url).origin,
+    nowMs,
+  );
+  await audit(
+    c.env,
+    c.get("admin")?.email ?? "admin",
+    "abandoned_recovery_run",
+    `sent ${result.sent}`,
+  );
+  return c.json(result);
+});
+
 // Masked settings API (never returns plaintext secrets).
 admin.get("/admin/api/settings", async (c) => {
   const s = await getSettings(c.env, SETTINGS_FORM_KEYS);
@@ -1005,3 +1903,11 @@ admin.get("/admin/api/settings", async (c) => {
   }
   return c.json(out);
 });
+
+// Milestone B: security centre, backup/import, ops (webhooks,
+// reconciliation, error + audit viewers). Registered after the auth
+// + CSRF guard above, so every route here inherits both.
+registerAdminOps(admin);
+registerAdminCustomize(admin);
+registerAdminIntegrations(admin);
+registerAdminContent(admin);

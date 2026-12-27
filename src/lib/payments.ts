@@ -1,35 +1,58 @@
-// Payment adapters behind one interface + idempotent order completion.
-// Gateways: PayPal Orders API v2, Razorpay, and a clearly-labelled TEST
-// gateway that only works when the test_mode setting is explicitly on.
+// Order completion + delivery, and the gateway registry.
+// Adapters live in lib/paypal.ts, lib/razorpay.ts, lib/stripe.ts and
+// lib/phonepe.ts; the TEST gateway only works when the test_mode
+// setting is explicitly on. Completion is idempotent: safe to call
+// from return URLs, webhooks, funnel accepts and retries.
 
 import {
   Env,
   getSettings,
-  hmacSha256Hex,
   randomToken,
   recordEvent,
   sha256Hex,
-  timingSafeEqual,
 } from "./core";
 import { getComplianceSettings } from "./compliance";
 import {
   DEFAULT_TEMPLATE_BODY,
   DEFAULT_TEMPLATE_SUBJECT,
   enqueueEmail,
+  renderEmailTemplate,
   renderTemplate,
 } from "./email";
+import { dispatchServerPurchase } from "./integrations";
+import { esc } from "./core";
+import { PAYPAL_SETTING_KEYS, paypalConfigured } from "./paypal";
+import { RAZORPAY_SETTING_KEYS, razorpayConfigured } from "./razorpay";
+import { STRIPE_SETTING_KEYS, stripeConfigured } from "./stripe";
+import { PHONEPE_SETTING_KEYS, phonepeConfigured } from "./phonepe";
+import { reorderUrl } from "./customize";
+import {
+  ensureFunnelSession,
+  funnelUrl,
+  nextStep,
+  resolveOffers,
+  rootProductForOrder,
+} from "./funnel";
+
+export {
+  paypalCaptureOrder,
+  paypalCreateOrder,
+  paypalVerifyWebhook,
+} from "./paypal";
+export {
+  razorpayCreateOrder,
+  razorpayVerifyPaymentSignature,
+  razorpayVerifyWebhook,
+} from "./razorpay";
+export { postPaymentUrl, thankYouUrl } from "./funnel";
 
 export const PAYMENT_SETTING_KEYS = [
   "test_mode",
-  "paypal_enabled",
-  "paypal_mode", // sandbox | live
-  "paypal_client_id",
-  "paypal_client_secret",
-  "paypal_webhook_id",
-  "razorpay_enabled",
-  "razorpay_key_id",
-  "razorpay_key_secret",
-  "razorpay_webhook_secret",
+  ...PAYPAL_SETTING_KEYS,
+  ...RAZORPAY_SETTING_KEYS,
+  ...STRIPE_SETTING_KEYS,
+  ...PHONEPE_SETTING_KEYS,
+  "funnel_link_hours",
   "meta_pixel_id",
   "meta_capi_token",
 ];
@@ -37,6 +60,7 @@ export const PAYMENT_SETTING_KEYS = [
 export interface OrderRow {
   id: string;
   order_number: string;
+  customer_id: string | null;
   email: string;
   status: string;
   currency: string;
@@ -46,6 +70,7 @@ export interface OrderRow {
   coupon_code: string | null;
   gateway: string;
   gateway_order_id: string | null;
+  gateway_payment_id: string | null;
   checkout_session_id: string | null;
   tax_minor: number;
   tax_rate_percent: number;
@@ -55,10 +80,21 @@ export interface OrderRow {
   terms_policy_version: number | null;
   terms_policy_hash: string;
   consent_given: number | null;
+  ga_client_id: string;
   ref: string;
   utm_source: string;
   utm_medium: string;
   utm_campaign: string;
+  parent_order_id: string | null;
+  funnel_step: string;
+  variant: string;
+  refunded_minor: number;
+  stripe_customer_id: string;
+  stripe_payment_method_id: string;
+  paypal_vault_id: string;
+  recovered_from_session_id: string | null;
+  paid_at: string | null;
+  refunded_at: string | null;
   created_at: string;
 }
 
@@ -74,16 +110,17 @@ export async function availableGateways(
 ): Promise<Array<{ id: string; label: string }>> {
   const s = await getSettings(env, PAYMENT_SETTING_KEYS);
   const out: Array<{ id: string; label: string }> = [];
-  if (s.paypal_enabled === "1" && s.paypal_client_id && s.paypal_client_secret) {
+  if (stripeConfigured(s)) {
+    out.push({ id: "stripe", label: "Card (Stripe)" });
+  }
+  if (paypalConfigured(s)) {
     out.push({ id: "paypal", label: "PayPal / Card" });
   }
-  if (
-    s.razorpay_enabled === "1" &&
-    s.razorpay_key_id &&
-    s.razorpay_key_secret &&
-    currency === "INR"
-  ) {
+  if (razorpayConfigured(s) && currency === "INR") {
     out.push({ id: "razorpay", label: "UPI / Card / Netbanking (Razorpay)" });
+  }
+  if (phonepeConfigured(s) && currency === "INR") {
+    out.push({ id: "phonepe", label: "UPI / Card (PhonePe)" });
   }
   if (s.test_mode === "1") {
     out.push({ id: "test", label: "TEST gateway (no real money)" });
@@ -92,6 +129,49 @@ export async function availableGateways(
 }
 
 // ---------- delivery grants + email ----------
+
+// Files delivered for one order item. Bundles deliver their own files
+// plus every included product's files (one level only — bundle-in-
+// bundle is prevented in admin, and nested expansion is refused here
+// too so legacy data can never loop).
+export async function deliverableFilesForItem(
+  env: Env,
+  productId: string,
+): Promise<Array<{ id: string; filename: string }>> {
+  const product = await env.DB.prepare(
+    "SELECT id, product_type, bundle_product_ids FROM products WHERE id = ?",
+  )
+    .bind(productId)
+    .first<{ id: string; product_type: string; bundle_product_ids: string }>();
+  const productIds = [productId];
+  if (product?.product_type === "bundle") {
+    try {
+      const included = JSON.parse(product.bundle_product_ids || "[]") as unknown;
+      if (Array.isArray(included)) {
+        for (const id of included) {
+          if (typeof id === "string" && id !== productId) productIds.push(id);
+        }
+      }
+    } catch {
+      // Malformed bundle list: deliver the bundle's own files only.
+    }
+  }
+  const seen = new Set<string>();
+  const files: Array<{ id: string; filename: string }> = [];
+  for (const pid of productIds) {
+    const rows = await env.DB.prepare(
+      "SELECT id, filename FROM product_files WHERE product_id = ? ORDER BY created_at",
+    )
+      .bind(pid)
+      .all<{ id: string; filename: string }>();
+    for (const file of rows.results) {
+      if (seen.has(file.id)) continue;
+      seen.add(file.id);
+      files.push(file);
+    }
+  }
+  return files;
+}
 
 export async function createGrantsAndEmail(
   env: Env,
@@ -105,17 +185,16 @@ export async function createGrantsAndEmail(
     .bind(order.id)
     .all<{ id: string; product_id: string; title_snapshot: string }>();
   const links: Array<{ filename: string; url: string }> = [];
+  const grantedFileIds = new Set<string>();
   const expires = new Date(Date.now() + 72 * 3600_000)
     .toISOString()
     .replace("T", " ")
     .slice(0, 19);
   for (const item of items.results) {
-    const files = await env.DB.prepare(
-      "SELECT id, filename FROM product_files WHERE product_id = ?",
-    )
-      .bind(item.product_id)
-      .all<{ id: string; filename: string }>();
-    for (const file of files.results) {
+    const files = await deliverableFilesForItem(env, item.product_id);
+    for (const file of files) {
+      if (grantedFileIds.has(file.id)) continue;
+      grantedFileIds.add(file.id);
       const token = randomToken(32);
       await env.DB.prepare(
         `INSERT INTO download_grants
@@ -155,11 +234,24 @@ export async function createGrantsAndEmail(
     tax_label: order.tax_label || biz.taxLabel,
     tax_amount: fmt(order.tax_minor ?? 0),
     order_total: fmt(order.total_minor),
+    reorder_url: await reorderUrl(env, origin, order.id),
   };
-  let textBody = renderTemplate(
+  const rendered = renderEmailTemplate(
     s.email_template_body || DEFAULT_TEMPLATE_BODY,
     vars,
+    links,
   );
+  let textBody = rendered.text;
+  let htmlBody = rendered.html;
+  const appendExtra = (text: string) => {
+    textBody += text;
+    if (htmlBody) {
+      htmlBody = htmlBody.replace(
+        /<\/div>$/,
+        `<p>${esc(text.trim()).replaceAll("\n", "<br>")}</p></div>`,
+      );
+    }
+  };
   // Invoice/business details footer, unless the seller's template already
   // includes them via variables.
   if (
@@ -177,68 +269,70 @@ export async function createGrantsAndEmail(
           ? ` (${order.prices_include_tax ? "includes" : "plus"} ${order.tax_label || biz.taxLabel} ${fmt(order.tax_minor)} at ${order.tax_rate_percent}%)`
           : ""),
     ].filter(Boolean);
-    textBody += `\n${lines.join("\n")}`;
+    appendExtra(`\n${lines.join("\n")}`);
+  }
+  // Funnel offers also travel by email, so buyers who closed the tab
+  // (webhook-completed orders) still see them. Optional, expiring.
+  if (!order.parent_order_id && !order.funnel_step) {
+    try {
+      const session = await ensureFunnelSession(env, order);
+      if (session) {
+        const root = session.root_product_id
+          ? await rootProductForOrder(env, order.id)
+          : null;
+        const offers = root
+          ? await resolveOffers(env, root, order.currency)
+          : {};
+        if (nextStep(session, offers) !== "thank_you" || offers.cross_sell) {
+          const link = await funnelUrl(env, origin, session);
+          appendExtra(`\n\n---\nOptional add-ons picked for your order (link expires ${session.expires_at} UTC): ${link}`);
+        }
+      }
+    } catch {
+      // Funnel link is best-effort; delivery email must still send.
+    }
+  }
+  // One-click reorder link (signed, 90 days): back to a prefilled
+  // checkout for the same product. Appended unless the seller's
+  // template already places {{reorder_url}} itself.
+  if (!(s.email_template_body || "").includes("{{reorder_url}}")) {
+    appendExtra(`\n\n---\nWant another copy or buying as a gift? Reorder in one click (link valid 90 days): ${vars.reorder_url}`);
   }
   await enqueueEmail(env, {
     idempotencyKey: `delivery:${order.id}:${idempotencySuffix}`,
     to: order.email,
     subject: renderTemplate(s.email_template_subject || DEFAULT_TEMPLATE_SUBJECT, vars),
     textBody,
+    htmlBody,
     kind: "transactional",
     orderId: order.id,
   });
   return links;
 }
 
-async function sendMetaCapiPurchase(env: Env, order: OrderRow): Promise<void> {
-  // Consent: when the banner is enabled, server-side Purchase measurement
-  // only fires if the buyer accepted at checkout (consent_given = 1).
-  // Declined or unknown consent means no CAPI event. When the seller has
-  // disabled the banner, CAPI fires as before.
-  const compliance = await getComplianceSettings(env);
-  if (compliance.consentBannerEnabled && order.consent_given !== 1) return;
-  const s = await getSettings(env, ["meta_pixel_id", "meta_capi_token"]);
-  if (!s.meta_pixel_id || !s.meta_capi_token) return;
-  try {
-    await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(s.meta_pixel_id)}/events?access_token=${encodeURIComponent(s.meta_capi_token)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          data: [
-            {
-              event_name: "Purchase",
-              event_time: Math.floor(Date.now() / 1000),
-              event_id: order.id,
-              action_source: "website",
-              user_data: { em: [await sha256Hex(order.email.toLowerCase())] },
-              custom_data: {
-                currency: order.currency,
-                value: order.total_minor / 100,
-                order_id: order.order_number,
-              },
-            },
-          ],
-        }),
-      },
-    );
-  } catch {
-    // Analytics must never break order completion.
-  }
+export interface SavedInstrument {
+  stripeCustomerId?: string;
+  stripePaymentMethodId?: string;
+  paypalVaultId?: string;
 }
 
-// Idempotent: safe to call from return URL, webhook, and retries.
+// Idempotent: safe to call from return URL, webhook, funnel and retries.
 export async function completeOrder(
   env: Env,
   orderId: string,
   gateway: string,
   gatewayPaymentId: string,
   origin: string,
+  saved: SavedInstrument = {},
 ): Promise<{ alreadyPaid: boolean; order: OrderRow | null }> {
   const order = await getOrder(env, orderId);
   if (!order) return { alreadyPaid: false, order: null };
-  if (order.status === "paid") return { alreadyPaid: true, order };
+  if (order.status === "paid") {
+    // Still record saved-instrument IDs learned late (e.g. webhook
+    // after return URL) so one-click stays available.
+    await saveInstrumentIds(env, order, saved);
+    return { alreadyPaid: true, order: (await getOrder(env, orderId)) ?? order };
+  }
 
   const now = new Date().toISOString().replace("T", " ").slice(0, 19);
   await env.DB.batch([
@@ -288,6 +382,7 @@ export async function completeOrder(
       ),
     ]);
   }
+  await saveInstrumentIds(env, order, saved);
 
   if (order.coupon_code) {
     await env.DB.prepare(
@@ -307,223 +402,88 @@ export async function completeOrder(
   const paidOrder = (await getOrder(env, order.id)) ?? order;
   await createGrantsAndEmail(env, paidOrder, origin, "initial");
   const compliance = await getComplianceSettings(env);
-  if (!compliance.consentBannerEnabled || paidOrder.consent_given === 1) {
+  const analyticsAllowed =
+    !compliance.consentBannerEnabled || paidOrder.consent_given === 1;
+  if (analyticsAllowed) {
     await recordEvent(env, {
-    event_type: "purchase",
-    order_id: order.id,
-    value_minor: order.total_minor,
-    currency: order.currency,
-    attribution: {
-      ref: order.ref,
-      utm_source: order.utm_source,
-      utm_medium: order.utm_medium,
-      utm_campaign: order.utm_campaign,
-    },
-    meta: { gateway, order_number: order.order_number },
+      event_type: "purchase",
+      order_id: order.id,
+      value_minor: order.total_minor,
+      currency: order.currency,
+      attribution: {
+        ref: order.ref,
+        utm_source: order.utm_source,
+        utm_medium: order.utm_medium,
+        utm_campaign: order.utm_campaign,
+      },
+      meta: {
+        gateway,
+        order_number: order.order_number,
+        funnel_step: order.funnel_step || undefined,
+        parent_order_id: order.parent_order_id ?? undefined,
+      },
+      variant: order.variant,
     });
   }
-  await sendMetaCapiPurchase(env, paidOrder);
+  // Abandoned-checkout recovery attribution.
+  if (order.recovered_from_session_id) {
+    const recovered = await env.DB.prepare(
+      `UPDATE checkout_sessions
+       SET status = 'converted', recovered_order_id = ?, updated_at = datetime('now')
+       WHERE id = ? AND recovered_order_id IS NULL`,
+    )
+      .bind(order.id, order.recovered_from_session_id)
+      .run();
+    if ((recovered.meta.changes ?? 0) > 0 && analyticsAllowed) {
+      await recordEvent(env, {
+        event_type: "abandoned_recovered",
+        order_id: order.id,
+        value_minor: order.total_minor,
+        currency: order.currency,
+        meta: { checkout_session_id: order.recovered_from_session_id },
+      });
+    }
+  }
+  // Server-side Purchase: Meta CAPI + GA4 Measurement Protocol,
+  // consent-gated, deduped, health-logged (lib/integrations.ts).
+  await dispatchServerPurchase(env, paidOrder).catch(() => undefined);
   return { alreadyPaid: false, order: paidOrder };
 }
 
-// ---------- PayPal ----------
-
-function paypalBase(mode: string): string {
-  return mode === "live"
-    ? "https://api-m.paypal.com"
-    : "https://api-m.sandbox.paypal.com";
-}
-
-async function paypalAccessToken(s: Record<string, string>): Promise<string> {
-  const res = await fetch(`${paypalBase(s.paypal_mode)}/v1/oauth2/token`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${btoa(`${s.paypal_client_id}:${s.paypal_client_secret}`)}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: "grant_type=client_credentials",
-  });
-  const data = (await res.json().catch(() => ({}))) as { access_token?: string };
-  if (!res.ok || !data.access_token) {
-    throw new Error(`PayPal auth failed (HTTP ${res.status}). Check client ID/secret and sandbox/live mode.`);
-  }
-  return data.access_token;
-}
-
-export async function paypalCreateOrder(
+async function saveInstrumentIds(
   env: Env,
   order: OrderRow,
-  origin: string,
-): Promise<{ gatewayOrderId: string; approveUrl: string }> {
-  const s = await getSettings(env, PAYMENT_SETTING_KEYS);
-  const token = await paypalAccessToken(s);
-  const res = await fetch(`${paypalBase(s.paypal_mode)}/v2/checkout/orders`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      "PayPal-Request-Id": order.id,
-    },
-    body: JSON.stringify({
-      intent: "CAPTURE",
-      purchase_units: [
-        {
-          custom_id: order.id,
-          invoice_id: order.order_number,
-          amount: {
-            currency_code: order.currency,
-            value: (order.total_minor / 100).toFixed(2),
-          },
-        },
-      ],
-      payment_source: {
-        paypal: {
-          experience_context: {
-            return_url: `${origin}/checkout/paypal/return?order=${order.id}`,
-            cancel_url: `${origin}/checkout/cancelled?order=${order.id}`,
-            user_action: "PAY_NOW",
-            shipping_preference: "NO_SHIPPING",
-          },
-        },
-      },
-    }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    id?: string;
-    links?: Array<{ rel: string; href: string }>;
-    message?: string;
-  };
-  const approveUrl = data.links?.find((l) => l.rel === "approve")?.href;
-  if (!res.ok || !data.id || !approveUrl) {
-    throw new Error(`PayPal create order failed: ${data.message ?? res.status}`);
-  }
-  return { gatewayOrderId: data.id, approveUrl };
-}
-
-export async function paypalCaptureOrder(
-  env: Env,
-  gatewayOrderId: string,
-): Promise<{ status: string; captureId: string; customId: string }> {
-  const s = await getSettings(env, PAYMENT_SETTING_KEYS);
-  const token = await paypalAccessToken(s);
-  const res = await fetch(
-    `${paypalBase(s.paypal_mode)}/v2/checkout/orders/${encodeURIComponent(gatewayOrderId)}/capture`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-    },
-  );
-  const data = (await res.json().catch(() => ({}))) as {
-    status?: string;
-    purchase_units?: Array<{
-      custom_id?: string;
-      payments?: { captures?: Array<{ id: string; status: string }> };
-    }>;
-    message?: string;
-  };
-  const unit = data.purchase_units?.[0];
-  const capture = unit?.payments?.captures?.[0];
-  return {
-    status: capture?.status ?? data.status ?? "UNKNOWN",
-    captureId: capture?.id ?? "",
-    customId: unit?.custom_id ?? "",
-  };
-}
-
-export async function paypalVerifyWebhook(
-  env: Env,
-  headers: Headers,
-  rawBody: string,
-): Promise<boolean> {
-  const s = await getSettings(env, PAYMENT_SETTING_KEYS);
-  if (!s.paypal_webhook_id) return false;
-  try {
-    const token = await paypalAccessToken(s);
-    const res = await fetch(
-      `${paypalBase(s.paypal_mode)}/v1/notifications/verify-webhook-signature`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          auth_algo: headers.get("paypal-auth-algo"),
-          cert_url: headers.get("paypal-cert-url"),
-          transmission_id: headers.get("paypal-transmission-id"),
-          transmission_sig: headers.get("paypal-transmission-sig"),
-          transmission_time: headers.get("paypal-transmission-time"),
-          webhook_id: s.paypal_webhook_id,
-          webhook_event: JSON.parse(rawBody),
-        }),
-      },
-    );
-    const data = (await res.json().catch(() => ({}))) as {
-      verification_status?: string;
-    };
-    return data.verification_status === "SUCCESS";
-  } catch {
-    return false;
-  }
-}
-
-// ---------- Razorpay ----------
-
-export async function razorpayCreateOrder(
-  env: Env,
-  order: OrderRow,
-): Promise<{ gatewayOrderId: string; keyId: string }> {
-  const s = await getSettings(env, PAYMENT_SETTING_KEYS);
-  const res = await fetch("https://api.razorpay.com/v1/orders", {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${btoa(`${s.razorpay_key_id}:${s.razorpay_key_secret}`)}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      amount: order.total_minor,
-      currency: order.currency,
-      receipt: order.order_number,
-      notes: { order_id: order.id },
-    }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    id?: string;
-    error?: { description?: string };
-  };
-  if (!res.ok || !data.id) {
-    throw new Error(
-      `Razorpay create order failed: ${data.error?.description ?? res.status}`,
-    );
-  }
-  return { gatewayOrderId: data.id, keyId: s.razorpay_key_id };
-}
-
-export async function razorpayVerifyPaymentSignature(
-  env: Env,
-  razorpayOrderId: string,
-  razorpayPaymentId: string,
-  signature: string,
-): Promise<boolean> {
-  const s = await getSettings(env, PAYMENT_SETTING_KEYS);
-  if (!s.razorpay_key_secret) return false;
-  const expected = await hmacSha256Hex(
-    s.razorpay_key_secret,
-    `${razorpayOrderId}|${razorpayPaymentId}`,
-  );
-  return timingSafeEqual(expected, signature);
-}
-
-export async function razorpayVerifyWebhook(
-  env: Env,
-  rawBody: string,
-  signature: string,
-): Promise<boolean> {
-  const s = await getSettings(env, PAYMENT_SETTING_KEYS);
-  if (!s.razorpay_webhook_secret) return false;
-  const expected = await hmacSha256Hex(s.razorpay_webhook_secret, rawBody);
-  return timingSafeEqual(expected, signature);
+  saved: SavedInstrument,
+): Promise<void> {
+  const stripeCustomerId = saved.stripeCustomerId ?? "";
+  const stripePaymentMethodId = saved.stripePaymentMethodId ?? "";
+  const paypalVaultId = saved.paypalVaultId ?? "";
+  if (!stripeCustomerId && !stripePaymentMethodId && !paypalVaultId) return;
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE orders SET
+         stripe_customer_id = CASE WHEN ? != '' THEN ? ELSE stripe_customer_id END,
+         stripe_payment_method_id = CASE WHEN ? != '' THEN ? ELSE stripe_payment_method_id END,
+         paypal_vault_id = CASE WHEN ? != '' THEN ? ELSE paypal_vault_id END
+       WHERE id = ?`,
+    ).bind(
+      stripeCustomerId, stripeCustomerId,
+      stripePaymentMethodId, stripePaymentMethodId,
+      paypalVaultId, paypalVaultId,
+      order.id,
+    ),
+    env.DB.prepare(
+      `UPDATE customers SET
+         stripe_customer_id = CASE WHEN ? != '' THEN ? ELSE stripe_customer_id END,
+         stripe_payment_method_id = CASE WHEN ? != '' THEN ? ELSE stripe_payment_method_id END,
+         paypal_vault_id = CASE WHEN ? != '' THEN ? ELSE paypal_vault_id END,
+         updated_at = datetime('now')
+       WHERE email = ?`,
+    ).bind(
+      stripeCustomerId, stripeCustomerId,
+      stripePaymentMethodId, stripePaymentMethodId,
+      paypalVaultId, paypalVaultId,
+      order.email,
+    ),
+  ]);
 }

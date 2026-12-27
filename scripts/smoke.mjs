@@ -3,11 +3,35 @@
 // Covers: setup, auth guard, login, settings+secret masking, product +
 // file upload, PDP, coupon+bump quote, TEST gateway checkout, thank-you
 // download, download limit, analytics attribution, email outbox row.
+// Milestone B: CSRF rejection + origin check, CSP/security headers,
+// checkout idempotency, verified webhook + replay (incl. failed),
+// reconciliation, error log, backup export without secrets, CSV,
+// idempotent import, sessions list/revoke, audit log, TOTP 2FA with
+// recovery codes (single-use, anti-replay), Turnstile config
+// validation + enabled-path rejection, rate limiter 429.
+// Milestone C: funnel accept/decline/downsell/second-upsell/cross-sell
+// via TEST gateway, bundle delivery, gateway refunds (partial + full),
+// abandoned recovery finder/sender + attribution, A/B assignment +
+// stats + promote, Stripe webhook signature (valid/bad/stale), PhonePe
+// v1 checksum + callback, secret masking for new gateways.
+// Milestone D: theme editor + contrast guard + custom CSS/JS gating,
+// templates x3 + preview, section toggles, testimonials CRUD/CSV/rating/
+// JSON-LD gating, countdown fixed/evergreen/expiry/sale-price revert,
+// edge cache headers/HIT/ETag 304 + bypass rules, exit-intent gating,
+// social proof, reorder link, sitemap/robots/OG, PDP budget assertions.
+// Milestone E: WYSIWYG editor + sanitisation (product/policy/page/
+// email), plain-text back-compat, custom pages, gallery variants/
+// srcset/reorder/alt/delete + CF resizing fallback, GA4 Consent Mode
+// + GTM + preset pixels + verification metas + CSP allowlist, custom
+// code ack/inert/CSP-exception, custom pixels, server purchase
+// health log (test mode), analytics range/funnel/chart/UTM/device/
+// top-pages/CSV, backup pages/pixels without secrets.
 // Milestone A: policy pages + footer links + admin edit, terms acceptance
 // (rejection + recorded version/hash), cookie-consent gating (banner
 // markup, pixel loader, server event drop), tax math both modes with exact
 // minor-unit totals, invoice/business details, image alt text, customer
 // export, unsubscribe + suppression, anonymisation, retention purge.
+import { createHash, createHmac } from "node:crypto";
 const base = process.argv[2] ?? "http://localhost:8787";
 let failures = 0;
 function check(name, cond, extra = "") {
@@ -18,17 +42,91 @@ const runId = Date.now().toString(36);
 const adminEmail = "admin@example.com";
 const adminPassword = "smoke-test-password";
 let cookie = "";
-
+const jar = new Map();
+let csrfToken = "";
+function updateCookies(res) {
+  const list = res.headers.getSetCookie
+    ? res.headers.getSetCookie()
+    : [res.headers.get("set-cookie")].filter(Boolean);
+  for (const entry of list) {
+    const pair = entry.split(";")[0];
+    const idx = pair.indexOf("=");
+    if (idx > 0) {
+      const name = pair.slice(0, idx).trim();
+      const value = pair.slice(idx + 1).trim();
+      if (value) jar.set(name, value);
+      else jar.delete(name);
+    }
+  }
+  cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+async function refreshCsrf() {
+  const page = await (await req("/admin")).text();
+  csrfToken = page.match(/<meta name="csrf-token" content="([^"]+)">/)?.[1] ?? "";
+  return csrfToken;
+}
 async function req(path, opts = {}) {
   const headers = { ...(opts.headers ?? {}) };
   if (cookie && opts.auth !== false) headers.cookie = cookie;
-  const url = path.startsWith("http") ? path : `${base}${path}`;
-  const res = await fetch(url, { redirect: "manual", ...opts, headers });
-  const setCookie = res.headers.get("set-cookie");
-  if (setCookie && setCookie.includes("shelfstack_admin=")) {
-    cookie = setCookie.split(";")[0];
+  let body = opts.body;
+  const method = (opts.method ?? "GET").toUpperCase();
+  const isAdminPost =
+    method === "POST" && path.startsWith("/admin") && path !== "/admin/login";
+  if (isAdminPost && !opts.noCsrf && csrfToken) {
+    if (body instanceof URLSearchParams) {
+      body.set("_csrf", csrfToken);
+    } else if (body instanceof FormData) {
+      body.set("_csrf", csrfToken);
+    } else if (body === undefined) {
+      body = new URLSearchParams({ _csrf: csrfToken });
+      headers["content-type"] = "application/x-www-form-urlencoded";
+    } else {
+      headers["x-csrf-token"] = csrfToken;
+    }
   }
+  if (opts.csrfValue !== undefined) headers["x-csrf-token"] = opts.csrfValue;
+  const url = path.startsWith("http") ? path : `${base}${path}`;
+  const { auth, noCsrf, csrfValue, ...fetchOpts } = opts;
+  const res = await fetch(url, { redirect: "manual", ...fetchOpts, method, headers, body });
+  updateCookies(res);
   return res;
+}
+async function doLogin(password = adminPassword, totp = "") {
+  const page = await (await req("/admin/login", { auth: false })).text();
+  const loginCsrf = page.match(/name="_csrf" value="([^"]+)"/)?.[1] ?? "";
+  const res = await req("/admin/login", {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", cookie },
+    body: new URLSearchParams({ email: adminEmail, password, totp, _csrf: loginCsrf }),
+  });
+  if (res.status === 302) await refreshCsrf();
+  return res;
+}
+async function doLogout() {
+  const res = await req("/admin/logout", { method: "POST" });
+  csrfToken = "";
+  return res;
+}
+// RFC 6238 TOTP (SHA-1, 30s, 6 digits) for the 2FA checks. Offset
+// steps let the test use fresh counters (server enforces anti-replay).
+function totpCode(secretBase32, offsetSteps = 0) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, value = 0;
+  const bytes = [];
+  for (const ch of secretBase32.toUpperCase().replace(/[^A-Z2-7]/g, "")) {
+    value = (value << 5) | alphabet.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  const counter = Math.floor(Date.now() / 30000) + offsetSteps;
+  const msg = Buffer.alloc(8);
+  msg.writeUInt32BE(Math.floor(counter / 2 ** 32), 0);
+  msg.writeUInt32BE(counter >>> 0, 4);
+  const sig = createHmac("sha1", Buffer.from(bytes)).update(msg).digest();
+  const offset = sig[sig.length - 1] & 0x0f;
+  const binary = ((sig[offset] & 0x7f) << 24) | (sig[offset + 1] << 16) |
+    (sig[offset + 2] << 8) | sig[offset + 3];
+  return String(binary % 1000000).padStart(6, "0");
 }
 
 // Health + setup
@@ -61,19 +159,21 @@ check("admin page redirects unauthenticated to login",
 const guardApi = await req("/admin/api/settings", { auth: false });
 check("admin API rejects unauthenticated", guardApi.status === 401);
 
-// Login: wrong then right
-const wrong = await req("/admin/login", {
-  auth: false, method: "POST",
-  headers: { "content-type": "application/x-www-form-urlencoded" },
-  body: new URLSearchParams({ email: adminEmail, password: "wrong-password" }),
-});
-check("wrong password rejected", wrong.status === 401);
-const login = await req("/admin/login", {
+// Login: wrong then right (double-submit CSRF cookie on the form)
+const loginPage = await (await req("/admin/login", { auth: false })).text();
+check("login form carries CSRF token and 2FA field",
+  loginPage.includes('name="_csrf"') && loginPage.includes('name="totp"'));
+const loginNoCsrf = await req("/admin/login", {
   auth: false, method: "POST",
   headers: { "content-type": "application/x-www-form-urlencoded" },
   body: new URLSearchParams({ email: adminEmail, password: adminPassword }),
 });
+check("login without CSRF token rejected", loginNoCsrf.status === 403);
+const wrong = await doLogin("wrong-password");
+check("wrong password rejected", wrong.status === 401);
+const login = await doLogin();
 check("login succeeds and sets session cookie", login.status === 302 && cookie.includes("shelfstack_admin="));
+check("admin pages carry session-bound CSRF token", csrfToken.length >= 32);
 
 // Settings: enable test mode, set a fake secret, verify masking
 const settingsForm = new URLSearchParams({
@@ -109,10 +209,60 @@ check("secret is masked in settings API",
 check("test mode enabled", masked.test_mode === "1");
 check("consent banner enabled by default in settings", masked.consent_banner_enabled === "1");
 
+// Security headers + CSP nonce (no unsafe-inline for scripts)
+const homeRes = await req("/", { auth: false });
+const homeHtml = await homeRes.text();
+const csp = homeRes.headers.get("content-security-policy") ?? "";
+const scriptSrc = csp.split(";").map((d) => d.trim()).find((d) => d.startsWith("script-src")) ?? "";
+const nonceMatch = csp.match(/'nonce-([a-f0-9]+)'/);
+check("CSP is nonce-based without unsafe-inline scripts, gateway origins allowed",
+  Boolean(nonceMatch) && !scriptSrc.includes("unsafe-inline") &&
+  scriptSrc.includes("https://checkout.razorpay.com") &&
+  scriptSrc.includes("https://connect.facebook.net") &&
+  csp.includes("frame-ancestors 'none'") && csp.includes("object-src 'none'") &&
+  homeHtml.includes(`<script nonce="${nonceMatch[1]}"`), csp.slice(0, 160));
+check("security headers present (nosniff, frame, referrer, permissions)",
+  homeRes.headers.get("x-content-type-options") === "nosniff" &&
+  homeRes.headers.get("x-frame-options") === "DENY" &&
+  (homeRes.headers.get("referrer-policy") ?? "").length > 0 &&
+  (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
+const health2 = await (await req("/api/health", { auth: false })).json();
+check("extended health: migration level + configured summary, no secrets",
+  health2.ok === true && String(health2.migrationLevel).includes("0007") &&
+  health2.configured.email === true && health2.configured.payments.testMode === true &&
+  health2.configured.turnstile === false &&
+  !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
+
+// CSRF: missing token, wrong token, and cross-origin all rejected
+const csrfMissing = await req("/admin/coupons", {
+  method: "POST", noCsrf: true,
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ code: "CSRFTEST", kind: "percent", value: "5" }),
+});
+check("admin POST without CSRF token rejected", csrfMissing.status === 403);
+const csrfWrong = await req("/admin/api/email/test-connection", {
+  method: "POST", noCsrf: true, csrfValue: "deadbeef".repeat(8),
+  headers: { "content-type": "application/json" }, body: "{}",
+});
+check("admin API with wrong CSRF token rejected", csrfWrong.status === 403);
+const csrfOrigin = await req("/admin/coupons", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://evil.example.com" },
+  body: new URLSearchParams({ code: "CSRFTEST2", kind: "percent", value: "5" }),
+});
+check("admin POST from cross-origin rejected despite token", csrfOrigin.status === 403);
+const apiWithCsrf = await req("/admin/api/email/test-send", {
+  method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+});
+check("admin API with valid CSRF token works", apiWithCsrf.status === 200, `status ${apiWithCsrf.status}`);
+
 // Products: bump product first, then main product with bump + file
 async function createProduct(fields, fileContent, withImage = false) {
   const form = new FormData();
-  for (const [k, v] of Object.entries(fields)) form.set(k, v);
+  for (const [k, v] of Object.entries(fields)) {
+    if (Array.isArray(v)) for (const item of v) form.append(k, item);
+    else form.set(k, v);
+  }
   if (fileContent) {
     form.set("deliverable", new Blob([fileContent], { type: "text/plain" }), `${fields.slug}.txt`);
   }
@@ -266,10 +416,32 @@ const create = await (await req("/api/checkout/create", {
   body: JSON.stringify({
     slug: `cookbook-${runId}`, email: "buyer@example.com", bump: true,
     coupon: couponCode, gateway: "test", termsAccepted: true, consent: "accepted",
+    idempotencyKey: `smoke-${runId}-checkout`,
     attribution: { ref: "smoke-reel", utm_source: "facebook", session_id: "smoke-session" },
   }),
 })).json();
 check("checkout creates pending order", Boolean(create.orderId) && (create.redirectUrl ?? "").includes("test-checkout"));
+const createDup = await (await req("/api/checkout/create", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    slug: `cookbook-${runId}`, email: "buyer@example.com", bump: true,
+    coupon: couponCode, gateway: "test", termsAccepted: true, consent: "accepted",
+    idempotencyKey: `smoke-${runId}-checkout`,
+    attribution: { ref: "smoke-reel", utm_source: "facebook", session_id: "smoke-session" },
+  }),
+})).json();
+check("checkout idempotency: duplicate key returns same order",
+  createDup.orderId === create.orderId, JSON.stringify(createDup));
+const createConflict = await req("/api/checkout/create", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    slug: `cookbook-${runId}`, email: "someone-else@example.com", bump: true,
+    coupon: couponCode, gateway: "test", termsAccepted: true, consent: "accepted",
+    idempotencyKey: `smoke-${runId}-checkout`,
+  }),
+});
+check("checkout idempotency: key reuse for different checkout is 409",
+  createConflict.status === 409);
 const testPay = await req(create.redirectUrl, { auth: false });
 check("test-pay page is clearly labelled", (await testPay.text()).includes("NO REAL MONEY"));
 const complete = await req("/api/checkout/test-complete", {
@@ -401,6 +573,1693 @@ check("retention purge deletes analytics events", purge.status === 302 && purged
 const analyticsAfterPurge = await (await req("/admin/analytics")).text();
 check("analytics empty after purge, orders unaffected",
   !analyticsAfterPurge.includes(">purchase<") && analyticsAfterPurge.includes("smoke-reel"));
+
+
+// ---------- Milestone B ----------
+
+// Reconciliation: a fresh pending order is stale at hours=0
+const pendingCreate = await (await req("/api/checkout/create", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    slug: `cookbook-${runId}`, email: "pending-buyer@example.com",
+    gateway: "test", termsAccepted: true, consent: "declined",
+    idempotencyKey: `smoke-${runId}-pending`,
+  }),
+})).json();
+check("pending order created for reconciliation", Boolean(pendingCreate.orderId));
+const opsPage = await (await req("/admin/ops?hours=0")).text();
+check("reconciliation flags stale pending order, no payment mismatches",
+  opsPage.includes("Stale pending orders") &&
+  opsPage.includes("pending-buyer@example.com") &&
+  opsPage.includes("Payment amount mismatches (0)"));
+check("webhook log shows unverified razorpay webhook as not replayable",
+  opsPage.includes("Webhook log") && opsPage.includes("not replayable"));
+
+// Verified webhook + replay (success and failed), idempotent
+await saveSettingsPartial({ razorpay_webhook_secret: "smoke-webhook-secret" });
+async function razorpayWebhook(orderId, paymentId) {
+  const payload = JSON.stringify({
+    event: "payment.captured",
+    payload: { payment: { entity: { id: paymentId, order_id: "order_smoke", notes: { order_id: orderId } } } },
+  });
+  const signature = createHmac("sha256", "smoke-webhook-secret").update(payload).digest("hex");
+  return req("/webhooks/razorpay", {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/json", "x-razorpay-signature": signature },
+    body: payload,
+  });
+}
+const goodWebhook = await razorpayWebhook(create.orderId, `pay_smoke_${runId}`);
+check("verified razorpay webhook accepted", goodWebhook.status === 200);
+const failedWebhook = await razorpayWebhook("00000000-0000-0000-0000-000000000000", `pay_missing_${runId}`);
+check("verified webhook for missing order acknowledged, marked unprocessed",
+  failedWebhook.status === 200);
+const ops2 = await (await req("/admin/ops")).text();
+const replayIds = [...ops2.matchAll(/\/admin\/ops\/webhooks\/([0-9a-f-]{36})\/replay/g)].map((m) => m[1]);
+check("ops lists replay actions for verified webhooks", replayIds.length >= 2);
+check("failed webhook error is visible in ops",
+  ops2.includes("not found") && ops2.includes("payment.captured"));
+// Newest first: failed webhook, then the good one.
+const replayFailed = await (await req(`/admin/ops/webhooks/${replayIds[0]}/replay`, {
+  method: "POST", headers: { accept: "application/json" },
+})).json();
+check("replay of failed webhook re-runs handler and reports failure",
+  replayFailed.ok === true && replayFailed.processed === false, JSON.stringify(replayFailed));
+const replayGood = await (await req(`/admin/ops/webhooks/${replayIds[1]}/replay`, {
+  method: "POST", headers: { accept: "application/json" },
+})).json();
+const replayGood2 = await (await req(`/admin/ops/webhooks/${replayIds[1]}/replay`, {
+  method: "POST", headers: { accept: "application/json" },
+})).json();
+check("webhook replay is idempotent (processed twice, order stays paid once)",
+  replayGood.processed === true && replayGood2.processed === true);
+const ops3 = await (await req("/admin/ops")).text();
+check("replay count recorded in webhook log", /<td>2<\/td>/.test(ops3));
+
+// Error log capture via test-mode probe
+const errProbe = await req("/api/__test/error", { auth: false });
+check("unhandled error returns generic 500", errProbe.status === 500);
+const ops4 = await (await req("/admin/ops")).text();
+check("error log viewer shows captured error",
+  ops4.includes("Error log") && ops4.includes("Smoke test error probe"));
+
+// Backup export: complete, and provably without secrets
+const backupRes = await req("/admin/data/export.json");
+const backupText = await backupRes.text();
+const backup = JSON.parse(backupText);
+check("JSON backup has products/orders/customers/coupons/policies/settings",
+  backupRes.status === 200 && backup.format === "shelfstack-backup" &&
+  backup.products.some((p) => p.slug === `cookbook-${runId}`) &&
+  backup.orders.length >= 2 && backup.customers.length >= 1 &&
+  backup.coupons.some((cp) => cp.code === couponCode) &&
+  backup.policies.length === 5 && backup.settings.store_name === "Smoke Store");
+check("JSON backup contains no secret keys or values",
+  !("zeptomail_api_key" in backup.settings) &&
+  !("razorpay_webhook_secret" in backup.settings) &&
+  !("stripe_secret_key" in backup.settings) &&
+  !("stripe_webhook_secret" in backup.settings) &&
+  !("phonepe_salt_key" in backup.settings) &&
+  !("phonepe_client_secret" in backup.settings) &&
+  !backupText.includes("fake-secret-value-1234") &&
+  !backupText.includes("smoke-webhook-secret"));
+const ordersCsv = await (await req("/admin/data/orders.csv")).text();
+check("orders CSV export", ordersCsv.startsWith("order_number,email,status") &&
+  ordersCsv.includes("pending-buyer@example.com"));
+const customersCsv = await (await req("/admin/data/customers.csv")).text();
+check("customers CSV export", customersCsv.startsWith("email,name,orders_count"));
+
+// Import: update by slug/code, create new coupon, idempotent re-import
+const importData = JSON.parse(backupText);
+importData.products = importData.products.map((p) =>
+  p.slug === `cookbook-${runId}` ? { ...p, title: `Imported Cookbook ${runId}` } : p);
+importData.coupons.push({
+  code: `IMPORTED${runId.toUpperCase()}`, kind: "percent", value: 25,
+  currency: "USD", active: 1, max_redemptions: null, expires_at: null,
+});
+async function doImport(data) {
+  const res = await req("/admin/data/import", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+    body: new URLSearchParams({ json: JSON.stringify(data) }),
+  });
+  return { status: res.status, json: await res.json().catch(() => ({})) };
+}
+const import1 = await doImport(importData);
+check("import updates products by slug and creates new coupon",
+  import1.status === 200 && import1.json.counts.productsUpdated >= 2 &&
+  import1.json.counts.productsCreated === 0 &&
+  import1.json.counts.couponsCreated === 1, JSON.stringify(import1.json.counts));
+const import2 = await doImport(importData);
+check("re-import is idempotent (no duplicates created)",
+  import2.json.counts.productsCreated === 0 && import2.json.counts.couponsCreated === 0 &&
+  import2.json.counts.couponsUpdated >= 2, JSON.stringify(import2.json.counts));
+const pdpImported = await (await req(`/p/cookbook-${runId}`, { auth: false })).text();
+check("imported product title is live", pdpImported.includes(`Imported Cookbook ${runId}`));
+const badImport = await req("/admin/data/import", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+  body: new URLSearchParams({ json: "{not json" }),
+});
+check("invalid import rejected", badImport.status === 400);
+
+// Sessions: second login appears, revoke-others kills it, ours survives
+async function rawLoginCookie() {
+  const pageRes = await fetch(`${base}/admin/login`, { redirect: "manual" });
+  const page = await pageRes.text();
+  const loginCsrf = page.match(/name="_csrf" value="([^"]+)"/)?.[1] ?? "";
+  const csrfCookie = (pageRes.headers.getSetCookie?.() ?? [])
+    .map((v) => v.split(";")[0]).join("; ");
+  const res = await fetch(`${base}/admin/login`, {
+    method: "POST", redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded", cookie: csrfCookie },
+    body: new URLSearchParams({ email: adminEmail, password: adminPassword, _csrf: loginCsrf }),
+  });
+  const session = (res.headers.getSetCookie?.() ?? [])
+    .map((v) => v.split(";")[0])
+    .find((v) => v.startsWith("shelfstack_admin=")) ?? "";
+  return { status: res.status, session };
+}
+const second = await rawLoginCookie();
+check("second session login works", second.status === 302 && Boolean(second.session), `status ${second.status}`);
+const securityPageHtml = await (await req("/admin/security")).text();
+check("security page lists sessions with current marked, 2FA status shown",
+  securityPageHtml.includes("Active sessions") &&
+  securityPageHtml.includes("this session") &&
+  securityPageHtml.includes("2FA is OFF"));
+const revokeOthers = await req("/admin/security/sessions/revoke-others", { method: "POST" });
+check("revoke other sessions", revokeOthers.status === 302);
+const secondAfter = await fetch(`${base}/admin`, {
+  redirect: "manual", headers: { cookie: second.session },
+});
+check("revoked session can no longer access admin",
+  secondAfter.status === 302 &&
+  (secondAfter.headers.get("location") ?? "").includes("/admin/login"));
+const stillIn = await req("/admin/security");
+check("current session survives revoke-others", stillIn.status === 200);
+
+// Audit log covers the milestone's events
+const auditPage = await (await req("/admin/security/audit")).text();
+check("audit log records login, settings, export, import, replay, revoke",
+  ["login", "settings_changed", "backup_export", "backup_import",
+   "webhook_replayed", "sessions_revoked_others", "customer_anonymised"]
+    .every((action) => auditPage.includes(action)));
+
+// TOTP 2FA: setup, verify-before-enable, recovery codes, anti-replay
+const totpSetup = await (await req("/admin/security/totp/setup", { method: "POST" })).text();
+const totpSecret = totpSetup.match(/data-totp-secret="([A-Z2-7]+)"/)?.[1] ?? "";
+check("2FA setup shows secret + otpauth URL",
+  totpSecret.length >= 26 && totpSetup.includes("otpauth://totp/"));
+const totpEnableBad = await req("/admin/security/totp/enable", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ code: "000000" === totpCode(totpSecret) ? "111111" : "000000" }),
+});
+check("2FA enable rejects wrong code", totpEnableBad.status === 401);
+const totpEnable = await (await req("/admin/security/totp/enable", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ code: totpCode(totpSecret, 0) }),
+})).text();
+const recoveryCodes = [...totpEnable.matchAll(/<li><code>([A-Z0-9]{5}-[A-Z0-9]{5})<\/code><\/li>/g)]
+  .map((m) => m[1]);
+check("2FA enabled with 8 recovery codes shown once",
+  totpEnable.includes("2FA is on") && recoveryCodes.length === 8);
+await doLogout();
+const loginNoTotp = await doLogin(adminPassword, "");
+check("login without 2FA code rejected when 2FA on", loginNoTotp.status === 401);
+const loginTotp = await doLogin(adminPassword, totpCode(totpSecret, 1));
+check("login with valid TOTP code succeeds", loginTotp.status === 302);
+await doLogout();
+const loginRecovery = await doLogin(adminPassword, recoveryCodes[0]);
+check("login with recovery code succeeds", loginRecovery.status === 302);
+await doLogout();
+const loginRecoveryReuse = await doLogin(adminPassword, recoveryCodes[0]);
+check("recovery code is single-use", loginRecoveryReuse.status === 401);
+const loginTotp2 = await doLogin(adminPassword, recoveryCodes[1]);
+check("login with second recovery code succeeds", loginTotp2.status === 302);
+const totpDisableBad = await req("/admin/security/totp/disable", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ password: adminPassword, code: "000000" }),
+});
+check("2FA disable rejects wrong code", totpDisableBad.status === 401);
+const totpDisable = await (await req("/admin/security/totp/disable", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ password: adminPassword, code: recoveryCodes[2] }),
+})).text();
+check("2FA disable with password + recovery code works", totpDisable.includes("disabled"));
+await doLogout();
+const loginAfterDisable = await doLogin();
+check("login without code works after 2FA disabled", loginAfterDisable.status === 302);
+
+// Turnstile: config validation, enabled path, then back off
+const turnstileBadConfig = await saveSettingsPartial({
+  turnstile_enabled: "1", _checkbox_turnstile_enabled: "1",
+  turnstile_site_key: "", turnstile_secret: "",
+});
+check("enabling Turnstile without keys is rejected", turnstileBadConfig === 400);
+const turnstileOn = await saveSettingsPartial({
+  turnstile_enabled: "1", _checkbox_turnstile_enabled: "1",
+  turnstile_site_key: "smoke-site-key", turnstile_secret: "smoke-turnstile-secret",
+});
+check("enabling Turnstile with both keys saves", turnstileOn === 302);
+const maskedTs = await (await req("/admin/api/settings")).json();
+check("Turnstile secret masked in settings API",
+  maskedTs.turnstile_enabled === "1" &&
+  !maskedTs.turnstile_secret.includes("smoke-turnstile"));
+const checkoutTs = await (await req(`/checkout/cookbook-${runId}`, { auth: false })).text();
+check("checkout shows Turnstile widget when enabled",
+  checkoutTs.includes('class="cf-turnstile"') && checkoutTs.includes("smoke-site-key"));
+const createNoCaptcha = await req("/api/checkout/create", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    slug: `cookbook-${runId}`, email: "captcha@example.com",
+    gateway: "test", termsAccepted: true, consent: "declined",
+    idempotencyKey: `smoke-${runId}-captcha`,
+  }),
+});
+check("checkout without captcha token rejected when Turnstile on",
+  createNoCaptcha.status === 400);
+const loginTsPage = await (await fetch(`${base}/admin/login`)).text();
+check("login shows Turnstile widget when enabled",
+  loginTsPage.includes('class="cf-turnstile"') && loginTsPage.includes("smoke-site-key"));
+// Disable again while still authenticated, then prove the disabled
+// path (normal login) works — Turnstile is off by default.
+const turnstileOff = await saveSettingsPartial({ _checkbox_turnstile_enabled: "1" });
+check("disabling Turnstile saves", turnstileOff === 302);
+await doLogout();
+const loginNoCaptcha = await doLogin();
+check("login works with Turnstile disabled (default path)",
+  loginNoCaptcha.status === 302);
+const checkoutNoTs = await (await req(`/checkout/cookbook-${runId}`, { auth: false })).text();
+check("checkout has no Turnstile widget when disabled",
+  !checkoutNoTs.includes('class="cf-turnstile"'));
+
+
+// ---------- Milestone C ----------
+
+async function buyTest(slug, email, extra = {}) {
+  const create = await (await req("/api/checkout/create", {
+    auth: false, method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      slug, email, gateway: "test", termsAccepted: true, consent: "accepted",
+      idempotencyKey: `smoke-${runId}-${Math.random().toString(36).slice(2)}`,
+      ...extra,
+    }),
+  })).json();
+  const complete = await req("/api/checkout/test-complete", {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ orderId: create.orderId }),
+  });
+  return { create, location: complete.headers.get("location") ?? "" };
+}
+async function funnelPost(location, action, step) {
+  const url = new URL(location, base);
+  return req(`${url.pathname}/${action}${url.search}`, {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ step }),
+  });
+}
+
+// Funnel products + main product with full funnel config
+const upsellProd = await createProduct({
+  title: `Upsell Workbook ${runId}`, slug: `upsell-${runId}`,
+  description: "The upsell workbook.", price: "9.99", currency: "USD", status: "active",
+}, "UPSELL FILE CONTENT");
+const downsellProd = await createProduct({
+  title: `Downsell Mini ${runId}`, slug: `downsell-${runId}`,
+  description: "The downsell mini guide.", price: "4.99", currency: "USD", status: "active",
+}, "DOWNSELL FILE CONTENT");
+const upsell2Prod = await createProduct({
+  title: `Second Upsell ${runId}`, slug: `upsell2-${runId}`,
+  description: "The second upsell.", price: "12.99", currency: "USD", status: "active",
+}, "UPSELL2 FILE CONTENT");
+const crossProd = await createProduct({
+  title: `Cross Sell ${runId}`, slug: `cross-${runId}`,
+  description: "The cross sell.", price: "6.99", currency: "USD", status: "active",
+}, "CROSS FILE CONTENT");
+const funnelMain = await createProduct({
+  title: `Funnel Main ${runId}`, slug: `funnel-main-${runId}`,
+  description: "Main funnel product.", price: "14.99", currency: "USD", status: "active",
+  upsell_product_id: upsellProd.id, upsell_price: "7.99",
+  upsell_headline: "Add the upsell workbook",
+  downsell_product_id: downsellProd.id,
+  upsell2_product_id: upsell2Prod.id,
+  cross_sell_product_id: crossProd.id,
+  cross_sell_headline: "Complete your set",
+}, "FUNNEL MAIN FILE");
+check("funnel products created", Boolean(funnelMain.id && upsellProd.id && downsellProd.id));
+
+// Flow 1: accept upsell (one-click TEST), decline second upsell,
+// decline cross-sell. Downsell must be skipped after an accept.
+const flow1 = await buyTest(`funnel-main-${runId}`, "funnel1@example.com");
+check("paid order redirects into funnel, not thank-you",
+  flow1.location.includes("/funnel/"), flow1.location);
+const funnelPage1 = await (await req(flow1.location, { auth: false })).text();
+check("upsell page shows headline, override price, one-click copy",
+  funnelPage1.includes("Add the upsell workbook") && funnelPage1.includes("$7.99") &&
+  funnelPage1.includes("One click"));
+const tampered = await req(flow1.location.replace(/sig=[a-f0-9]+/, "sig=deadbeef"), { auth: false });
+check("tampered funnel link rejected", tampered.status === 403);
+const accept1 = await funnelPost(flow1.location, "accept", "upsell");
+const afterAccept1 = accept1.headers.get("location") ?? "";
+check("upsell accept returns to funnel for next offer",
+  accept1.status === 302 && afterAccept1.includes("/funnel/"));
+const ordersAfterAccept = await (await req("/admin/orders")).text();
+const childOrderId = ordersAfterAccept.match(/\/admin\/orders\/([0-9a-f-]{36})/)?.[1] ?? "";
+const childPage = await (await req(`/admin/orders/${childOrderId}`)).text();
+check("upsell child order is paid, linked to parent, delivery email queued",
+  childPage.includes("paid") && childPage.includes("Funnel add-on (upsell)") &&
+  childPage.includes("parent order") && childPage.includes("Emails"));
+const funnelPage2 = await (await req(afterAccept1, { auth: false })).text();
+check("after upsell accept, second upsell shows (downsell skipped)",
+  funnelPage2.includes(`Second Upsell ${runId}`) && !funnelPage2.includes(`Downsell Mini ${runId}`));
+// Double-accept must not charge or create another order.
+const doubleAccept = await funnelPost(flow1.location, "accept", "upsell");
+const ordersAfterDouble = await (await req("/admin/orders")).text();
+const newestAfterDouble = ordersAfterDouble.match(/\/admin\/orders\/([0-9a-f-]{36})/)?.[1] ?? "";
+check("double accept is idempotent (no new order)",
+  doubleAccept.status === 302 && newestAfterDouble === childOrderId);
+const decline2 = await funnelPost(afterAccept1, "decline", "upsell2");
+const funnelDone1 = await req(decline2.headers.get("location") ?? "", { auth: false });
+const thankYou1Loc = funnelDone1.headers.get("location") ?? "";
+check("declining second upsell lands on thank-you",
+  thankYou1Loc.includes("/thank-you/"));
+const thankYou1 = await (await req(thankYou1Loc, { auth: false })).text();
+check("thank-you shows cross-sell offer",
+  thankYou1.includes("Complete your set") && thankYou1.includes(`Cross Sell ${runId}`));
+const funnelDeclineAction = thankYou1.match(/action="(\/funnel\/[^"]+\/decline[^"]*)"/)?.[1] ?? "";
+const declineCross = await req(funnelDeclineAction.replaceAll("&amp;", "&"), {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ step: "cross_sell" }),
+});
+const thankYou1b = await (await req(declineCross.headers.get("location") ?? "", { auth: false })).text();
+check("declining cross-sell returns to thank-you without the offer",
+  !thankYou1b.includes("Complete your set") && thankYou1b.includes("Download"));
+
+// Flow 2: decline upsell -> downsell accept -> second upsell accept
+// -> cross-sell accept.
+const flow2 = await buyTest(`funnel-main-${runId}`, "funnel2@example.com");
+await (await req(flow2.location, { auth: false })).text();
+const declineUp = await funnelPost(flow2.location, "decline", "upsell");
+const downsellLoc = declineUp.headers.get("location") ?? "";
+const downsellPage = await (await req(downsellLoc, { auth: false })).text();
+check("declining upsell shows downsell",
+  downsellPage.includes(`Downsell Mini ${runId}`) && downsellPage.includes("$4.99"));
+const acceptDown = await funnelPost(downsellLoc, "accept", "downsell");
+const upsell2Loc = acceptDown.headers.get("location") ?? "";
+const upsell2Page = await (await req(upsell2Loc, { auth: false })).text();
+check("after downsell accept, second upsell shows",
+  upsell2Page.includes(`Second Upsell ${runId}`));
+const acceptUp2 = await funnelPost(upsell2Loc, "accept", "upsell2");
+const funnelDone2 = await req(acceptUp2.headers.get("location") ?? "", { auth: false });
+const thankYou2Loc = funnelDone2.headers.get("location") ?? "";
+const thankYou2 = await (await req(thankYou2Loc, { auth: false })).text();
+const crossAcceptAction = thankYou2.match(/action="(\/funnel\/[^"]+\/accept[^"]*)"/)?.[1] ?? "";
+const acceptCross = await req(crossAcceptAction.replaceAll("&amp;", "&"), {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ step: "cross_sell" }),
+});
+const thankYou2b = await (await req(acceptCross.headers.get("location") ?? "", { auth: false })).text();
+check("cross-sell accept returns to thank-you without the offer",
+  acceptCross.status === 302 && !thankYou2b.includes("Complete your set"));
+const analyticsFunnel = await (await req("/admin/analytics")).text();
+check("analytics shows funnel take rates",
+  analyticsFunnel.includes("Post-purchase funnel") &&
+  analyticsFunnel.includes("Take rate") &&
+  /Upsell<\/td><td>2<\/td><td>1<\/td><td>1<\/td><td><strong>50\.0%<\/strong>/.test(analyticsFunnel) &&
+  /Downsell<\/td><td>1<\/td><td>1<\/td>/.test(analyticsFunnel) &&
+  /Thank-you cross-sell<\/td><td>2<\/td><td>1<\/td><td>1<\/td>/.test(analyticsFunnel));
+
+// Bundles: own files + included products' files delivered together
+const compA = await createProduct({
+  title: `Bundle Part A ${runId}`, slug: `bundle-a-${runId}`,
+  description: "Part A.", price: "5.99", currency: "USD", status: "active",
+}, "BUNDLE PART A CONTENT");
+const compB = await createProduct({
+  title: `Bundle Part B ${runId}`, slug: `bundle-b-${runId}`,
+  description: "Part B.", price: "5.99", currency: "USD", status: "active",
+}, "BUNDLE PART B CONTENT");
+const bundle = await createProduct({
+  title: `Complete Bundle ${runId}`, slug: `bundle-${runId}`,
+  description: "Everything together.", price: "19.99", currency: "USD", status: "active",
+  product_type: "bundle", bundle_product_ids: [compA.id, compB.id],
+}, "BUNDLE OWN CONTENT");
+check("bundle product created", Boolean(bundle.id));
+const bundlePdp = await (await req(`/p/bundle-${runId}`, { auth: false })).text();
+check("bundle PDP lists included products",
+  bundlePdp.includes("included in this bundle") &&
+  bundlePdp.includes(`Bundle Part A ${runId}`) && bundlePdp.includes(`Bundle Part B ${runId}`));
+const bundleBuy = await buyTest(`bundle-${runId}`, "bundle-buyer@example.com");
+const bundleThankYou = await (await req(bundleBuy.location, { auth: false })).text();
+check("bundle thank-you delivers own + included files",
+  bundleThankYou.includes(`bundle-${runId}.txt`) &&
+  bundleThankYou.includes(`bundle-a-${runId}.txt`) &&
+  bundleThankYou.includes(`bundle-b-${runId}.txt`));
+const compDl = bundleThankYou.match(new RegExp(`href="(?:https?://[^"]+)?(/download/[a-f0-9]+)"[^>]*>⬇ Download bundle-a-${runId}\\.txt`));
+const compDlRes = compDl ? await req(compDl[1], { auth: false }) : null;
+check("included product file downloads with correct content",
+  compDlRes?.status === 200 && (await compDlRes.text()) === "BUNDLE PART A CONTENT");
+const nestedBundle = await createProduct({
+  title: `Nested Bundle ${runId}`, slug: `nested-${runId}`,
+  description: "Should be rejected.", price: "29.99", currency: "USD", status: "active",
+  product_type: "bundle", bundle_product_ids: [bundle.id],
+}, "NESTED");
+check("bundle-in-bundle is rejected", nestedBundle.status === 400);
+
+// Refunds via TEST gateway: partial keeps downloads, full revokes
+const refundBuy = await buyTest(`companion-${runId}`, "refund-buyer@example.com");
+const refundThankYou = await (await req(refundBuy.location, { auth: false })).text();
+const refundDl = refundThankYou.match(/href="(?:https?:\/\/[^"]+)?(\/download\/[a-f0-9]+)"/)?.[1] ?? "";
+const partialRefund = await req(`/admin/orders/${refundBuy.create.orderId}/refund`, {
+  method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ amount: "2.00" }),
+});
+check("partial refund via gateway redirects with confirmation",
+  partialRefund.status === 302 &&
+  (partialRefund.headers.get("location") ?? "").includes("refunded="));
+const orderAfterPartial = await (await req(`/admin/orders/${refundBuy.create.orderId}`)).text();
+check("partial refund tracked, order stays paid",
+  orderAfterPartial.includes("Refunded so far") && orderAfterPartial.includes("$2.00") &&
+  orderAfterPartial.includes("partial — downloads still active") &&
+  orderAfterPartial.includes("Refunds"));
+const dlAfterPartial = await req(refundDl, { auth: false });
+check("download still works after partial refund", dlAfterPartial.status === 200);
+await dlAfterPartial.text();
+const overRefund = await req(`/admin/orders/${refundBuy.create.orderId}/refund`, {
+  method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ amount: "99.00" }),
+});
+check("over-refund is rejected",
+  (overRefund.headers.get("location") ?? "").includes("refund_error="));
+const fullRefund = await req(`/admin/orders/${refundBuy.create.orderId}/refund`, {
+  method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ amount: "" }),
+});
+const orderAfterFull = await (await req(`/admin/orders/${refundBuy.create.orderId}`)).text();
+check("full refund flips order to refunded",
+  fullRefund.status === 302 && orderAfterFull.includes("refunded") &&
+  orderAfterFull.includes("$9.99"));
+const dlAfterFull = await req(refundDl, { auth: false });
+check("download revoked after full refund", dlAfterFull.status === 403);
+await dlAfterFull.text();
+const auditAfterRefund = await (await req("/admin/security/audit")).text();
+check("refund recorded in audit log", auditAfterRefund.includes("refund_issued"));
+
+// Abandoned checkout recovery: finder, spacing, cap, suppression,
+// recovery-link attribution. Simulated clock is test-mode only.
+await saveSettingsPartial({
+  abandoned_enabled: "1", _checkbox_abandoned_enabled: "1",
+  abandoned_delay_hours: "1", abandoned_max_reminders: "2",
+  abandoned_spacing_hours: "24", site_url: base,
+});
+async function unpaidCheckout(slug, email) {
+  return (await req("/api/checkout/create", {
+    auth: false, method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      slug, email, gateway: "test", termsAccepted: true, consent: "accepted",
+      idempotencyKey: `smoke-${runId}-${Math.random().toString(36).slice(2)}`,
+    }),
+  })).json();
+}
+const abandonedCheckout = await unpaidCheckout(`cookbook-${runId}`, "abandoned@example.com");
+// A checkout whose buyer then completed a purchase of the same
+// product must never get a recovery email.
+const completedCheckout = await unpaidCheckout(`cookbook-${runId}`, "already-bought@example.com");
+await buyTest(`cookbook-${runId}`, "already-bought@example.com");
+const suppressedCheckout = completedCheckout;
+check("unpaid checkouts expose session ids",
+  Boolean(abandonedCheckout.checkoutSessionId && suppressedCheckout.checkoutSessionId));
+async function abandonedRun(simulateHoursAhead) {
+  const res = await req("/admin/api/abandoned/run", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ simulateHoursAhead }),
+  });
+  return res.json();
+}
+const run1 = await abandonedRun(2);
+check("abandoned finder sends after delay, skips buyer who completed",
+  run1.sessionIds.includes(abandonedCheckout.checkoutSessionId) &&
+  !run1.sessionIds.includes(suppressedCheckout.checkoutSessionId),
+  JSON.stringify(run1.sessionIds));
+const run2 = await abandonedRun(2);
+check("spacing blocks an immediate second reminder",
+  !run2.sessionIds.includes(abandonedCheckout.checkoutSessionId));
+const run3 = await abandonedRun(30);
+check("second reminder sends after spacing",
+  run3.sessionIds.includes(abandonedCheckout.checkoutSessionId));
+const run4 = await abandonedRun(80);
+check("reminder cap stops further emails",
+  !run4.sessionIds.includes(abandonedCheckout.checkoutSessionId));
+const recoveryLink = run1.links.find((l) => l.sessionId === abandonedCheckout.checkoutSessionId)?.url ?? "";
+const recoverRes = await req(new URL(recoveryLink).pathname + new URL(recoveryLink).search, { auth: false });
+const recoverLoc = recoverRes.headers.get("location") ?? "";
+check("recovery link redirects to prefilled checkout",
+  recoverRes.status === 302 && recoverLoc.includes("/checkout/cookbook-") &&
+  recoverLoc.includes("recover="));
+const recoveryCheckoutPage = await (await req(recoverLoc, { auth: false })).text();
+check("recovery checkout prefills email with welcome-back note",
+  recoveryCheckoutPage.includes("Welcome back") &&
+  recoveryCheckoutPage.includes('value="abandoned@example.com"'));
+const recoverParams = new URL(recoverLoc, base).searchParams;
+const recoveredBuy = await buyTest(`cookbook-${runId}`, "abandoned@example.com", {
+  recovery: {
+    sessionId: recoverParams.get("recover"),
+    exp: recoverParams.get("exp"),
+    sig: recoverParams.get("sig"),
+  },
+});
+const recoveredOrderPage = await (await req(`/admin/orders/${recoveredBuy.create.orderId}`)).text();
+check("recovered order is attributed to the abandoned session",
+  recoveredOrderPage.includes("Recovered from an abandoned checkout"));
+const analyticsAbandoned = await (await req("/admin/analytics")).text();
+check("analytics shows abandoned sent/recovered counts",
+  analyticsAbandoned.includes("Abandoned checkout recovery") &&
+  /Recovered orders<\/td><td>[1-9]/.test(analyticsAbandoned));
+
+// A/B testing: sticky assignment, variant price is the charged price,
+// stats, promote winner.
+const abProd = await createProduct({
+  title: `AB Product ${runId}`, slug: `ab-${runId}`,
+  description: "AB test product.", price: "20.00", currency: "USD", status: "active",
+  ab_enabled: "1", ab_headline: "Variant B headline wins", ab_price: "15.00",
+}, "AB FILE");
+check("A/B product created", Boolean(abProd.id));
+const abFirst = await fetch(`${base}/p/ab-${runId}`, { redirect: "manual" });
+await abFirst.text();
+const abSetCookie = (abFirst.headers.getSetCookie?.() ?? []).join("; ");
+check("first PDP visit assigns a sticky variant cookie",
+  /ss_ab_[a-f0-9]+=[AB]/.test(abSetCookie), abSetCookie.slice(0, 80));
+const abCookieName = abSetCookie.match(/(ss_ab_[a-f0-9]+)=/)?.[1] ?? "";
+const pdpB = await (await fetch(`${base}/p/ab-${runId}`, {
+  headers: { cookie: `${abCookieName}=B` },
+})).text();
+check("variant B PDP shows B headline and B price",
+  pdpB.includes("Variant B headline wins") && pdpB.includes("$15.00"));
+const pdpA = await (await fetch(`${base}/p/ab-${runId}`, {
+  headers: { cookie: `${abCookieName}=A` },
+})).text();
+check("variant A PDP shows original title and price",
+  pdpA.includes(`AB Product ${runId}`) && pdpA.includes("$20.00"));
+const quoteB = await (await fetch(`${base}/api/checkout/quote`, {
+  method: "POST",
+  headers: { "content-type": "application/json", cookie: `${abCookieName}=B` },
+  body: JSON.stringify({ slug: `ab-${runId}` }),
+})).json();
+check("variant B quote charges the B price",
+  quoteB.total === 1500 && quoteB.variant === "B", JSON.stringify(quoteB));
+await req("/api/events", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ consent: true, events: [
+    { event_type: "view_product", session_id: "ab-session", product_id: abProd.id, variant: "B" },
+    { event_type: "checkout_start", session_id: "ab-session", product_id: abProd.id, variant: "B" },
+  ] }),
+});
+const abBuyCreate = await (await fetch(`${base}/api/checkout/create`, {
+  method: "POST",
+  headers: { "content-type": "application/json", cookie: `${abCookieName}=B` },
+  body: JSON.stringify({
+    slug: `ab-${runId}`, email: "ab-buyer@example.com", gateway: "test",
+    termsAccepted: true, consent: "accepted",
+    idempotencyKey: `smoke-${runId}-ab-buy`,
+  }),
+})).json();
+await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ orderId: abBuyCreate.orderId }),
+});
+const abOrderPage = await (await req(`/admin/orders/${abBuyCreate.orderId}`)).text();
+check("order records variant B at the B price",
+  abOrderPage.includes("A/B variant: <strong>B</strong>") && abOrderPage.includes("$15.00"));
+const analyticsAb = await (await req("/admin/analytics")).text();
+check("analytics shows A/B stats per variant",
+  analyticsAb.includes("A/B tests") && analyticsAb.includes(`AB Product ${runId}`));
+const promoteB = await req(`/admin/products/${abProd.id}/ab/promote`, { method: "POST" });
+const pdpPromoted = await (await fetch(`${base}/p/ab-${runId}`)).text();
+check("promoting B makes its headline and price the product's",
+  promoteB.status === 302 && pdpPromoted.includes("Variant B headline wins") &&
+  pdpPromoted.includes("$15.00"));
+
+// Stripe + PhonePe settings (fake credentials), masking, health.
+await saveSettingsPartial({
+  stripe_enabled: "1", _checkbox_stripe_enabled: "1",
+  stripe_save_card: "1", _checkbox_stripe_save_card: "1",
+  stripe_publishable_key: "pk_test_smoke_fake",
+  stripe_secret_key: "sk_test_smoke_fake_secret",
+  stripe_webhook_secret: "whsec_smoke_fake_secret",
+  phonepe_enabled: "1", _checkbox_phonepe_enabled: "1",
+  phonepe_env: "sandbox", phonepe_merchant_id: "PGTESTSMOKE",
+  phonepe_client_id: "smoke-client-id",
+  phonepe_client_secret: "smoke-client-secret-value",
+  phonepe_client_version: "1",
+  phonepe_webhook_username: "smoke-hook-user",
+  phonepe_webhook_password: "smoke-hook-password",
+  phonepe_salt_key: "smoke-salt-key-value",
+  phonepe_salt_index: "1",
+});
+const maskedGateways = await (await req("/admin/api/settings")).json();
+check("stripe/phonepe secrets are masked in settings API",
+  !maskedGateways.stripe_secret_key.includes("smoke_fake") &&
+  !maskedGateways.stripe_webhook_secret.includes("smoke_fake") &&
+  !maskedGateways.phonepe_salt_key.includes("smoke-salt") &&
+  !maskedGateways.phonepe_client_secret.includes("smoke-client") &&
+  maskedGateways.stripe_enabled === "1" && maskedGateways.phonepe_enabled === "1");
+const healthGateways = await (await req("/api/health", { auth: false })).json();
+check("health reports stripe + phonepe configured",
+  healthGateways.configured.payments.stripe === true &&
+  healthGateways.configured.payments.phonepe === true);
+const checkoutStripe = await (await req(`/checkout/cookbook-${runId}`, { auth: false })).text();
+check("checkout offers Stripe", checkoutStripe.includes("Card (Stripe)"));
+const inrProd = await createProduct({
+  title: `INR Product ${runId}`, slug: `inr-${runId}`,
+  description: "INR product.", price: "499.00", currency: "INR", status: "active",
+}, "INR FILE");
+const checkoutInr = await (await req(`/checkout/inr-${runId}`, { auth: false })).text();
+check("INR checkout offers PhonePe", checkoutInr.includes("PhonePe"));
+
+// Stripe webhook signature verification with a fake secret: valid,
+// forged and stale deliveries against a pending order.
+const stripePending = await unpaidCheckout(`cookbook-${runId}`, "stripe-buyer@example.com");
+function stripeSigned(payload, secret, timestamp) {
+  const sig = createHmac("sha256", secret).update(`${timestamp}.${payload}`).digest("hex");
+  return `t=${timestamp},v1=${sig}`;
+}
+const stripePayload = JSON.stringify({
+  type: "checkout.session.completed",
+  data: { object: {
+    id: "cs_smoke_fake", payment_status: "paid",
+    client_reference_id: stripePending.orderId,
+    metadata: { order_id: stripePending.orderId },
+    customer: "cus_smoke_fake",
+    payment_intent: {
+      id: "pi_smoke_fake", customer: "cus_smoke_fake",
+      payment_method: "pm_smoke_fake",
+    },
+  } },
+});
+const stripeNow = Math.floor(Date.now() / 1000);
+const stripeHookBad = await req("/webhooks/stripe", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/json", "stripe-signature": stripeSigned(stripePayload, "whsec_wrong", stripeNow) },
+  body: stripePayload,
+});
+check("forged stripe webhook rejected", stripeHookBad.status === 400);
+const stripeHookStale = await req("/webhooks/stripe", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/json", "stripe-signature": stripeSigned(stripePayload, "whsec_smoke_fake_secret", stripeNow - 3600) },
+  body: stripePayload,
+});
+check("stale stripe webhook rejected (timestamp tolerance)", stripeHookStale.status === 400);
+const stripeHook = await req("/webhooks/stripe", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/json", "stripe-signature": stripeSigned(stripePayload, "whsec_smoke_fake_secret", stripeNow) },
+  body: stripePayload,
+});
+check("valid stripe webhook accepted", stripeHook.status === 200);
+const stripeOrderPage = await (await req(`/admin/orders/${stripePending.orderId}`)).text();
+check("stripe webhook completes order and saves card reference",
+  stripeOrderPage.includes("paid") && stripeOrderPage.includes("stripe") &&
+  stripeOrderPage.includes("Saved card on file"));
+
+// PhonePe v1 checksum construction + signed callback completion.
+const phonepePending = await unpaidCheckout(`inr-${runId}`, "phonepe-buyer@example.com");
+const phonepeOrderPage0 = await (await req(`/admin/orders/${phonepePending.orderId}`)).text();
+const phonepeOrderNumber = phonepeOrderPage0.match(/Order (SS-[A-Z0-9-]+)/)?.[1] ?? "";
+const checksumProbe = await (await req("/api/__test/gateway-helpers", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    action: "phonepe-v1-checksum",
+    payload: { merchantId: "PGTESTSMOKE", amount: 49900 },
+  }),
+})).json();
+const expectedBase64 = Buffer.from(
+  JSON.stringify({ merchantId: "PGTESTSMOKE", amount: 49900 }),
+).toString("base64");
+const expectedChecksum =
+  createHash("sha256")
+    .update(expectedBase64 + "/pg/v1/pay" + "smoke-salt-key-value")
+    .digest("hex") + "###1";
+check("phonepe v1 base64 + X-VERIFY checksum construction",
+  checksumProbe.base64Payload === expectedBase64 &&
+  checksumProbe.checksum === expectedChecksum,
+  JSON.stringify(checksumProbe));
+const phonepeCallback = Buffer.from(JSON.stringify({
+  success: true, code: "PAYMENT_SUCCESS",
+  data: {
+    merchantTransactionId: phonepeOrderNumber,
+    transactionId: "txn_smoke_fake", amount: 49900,
+  },
+})).toString("base64");
+const phonepeCallbackChecksum =
+  createHash("sha256")
+    .update(phonepeCallback + "smoke-salt-key-value")
+    .digest("hex") + "###1";
+const phonepeHookBad = await req("/webhooks/phonepe", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/json", "x-verify": "deadbeef###1" },
+  body: JSON.stringify({ response: phonepeCallback }),
+});
+check("phonepe callback with bad checksum rejected", phonepeHookBad.status === 400);
+const phonepeHook = await req("/webhooks/phonepe", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/json", "x-verify": phonepeCallbackChecksum },
+  body: JSON.stringify({ response: phonepeCallback }),
+});
+check("valid phonepe callback accepted", phonepeHook.status === 200, `order ${phonepeOrderNumber}`);
+const phonepeOrderPage = await (await req(`/admin/orders/${phonepePending.orderId}`)).text();
+check("phonepe callback completes the INR order",
+  phonepeOrderPage.includes("paid") && phonepeOrderPage.includes("phonepe"));
+
+// Backup still secret-free with new gateway credentials saved.
+const backup2Text = await (await req("/admin/data/export.json")).text();
+check("backup contains no stripe/phonepe secret values or saved-card tokens",
+  !backup2Text.includes("sk_test_smoke_fake_secret") &&
+  !backup2Text.includes("whsec_smoke_fake_secret") &&
+  !backup2Text.includes("smoke-salt-key-value") &&
+  !backup2Text.includes("smoke-client-secret-value") &&
+  !backup2Text.includes("pm_smoke_fake"));
+
+
+
+// ---------- Milestone D: customization, speed, conversion,
+// testimonials, countdown, templates, SEO ----------
+
+// Product with bold template, meta fields, availability, FAQ section off.
+const dProd = await createProduct({
+  title: `Design Book ${runId}`, slug: `design-${runId}`,
+  description: "A book about design systems.",
+  benefits: "Design tokens\nLayout grids",
+  faq: "Hidden question? | Hidden answer",
+  guarantee_text: "Love it or refund within 30 days.",
+  price: "20.00", compare_at: "30.00", currency: "USD", status: "active",
+  template: "bold",
+  meta_title: `Design Book SEO ${runId}`,
+  meta_description: "Learn design systems fast.",
+  availability_text: "Instant download, 2027 edition",
+  _section_show_benefits: "1", show_benefits: "1",
+  _section_show_faq: "1",
+  _section_show_guarantee: "1", show_guarantee: "1",
+  _section_show_testimonials: "1", show_testimonials: "1",
+  image_alt: "Design book cover",
+}, "DESIGN FILE", true);
+check("milestone D product created", dProd.status === 302 && Boolean(dProd.id));
+const dPdpRes = await fetch(`${base}/p/design-${runId}`);
+const dPdp = await dPdpRes.text();
+check("bold template renders with section toggles (FAQ off, benefits/guarantee on)",
+  dPdp.includes('data-pdp-template="bold"') && dPdp.includes("Design tokens") &&
+  dPdp.includes("Love it or refund") && !dPdp.includes("Hidden question?"));
+check("PDP SEO: meta title/description, canonical, OG/Twitter, JSON-LD product",
+  dPdp.includes(`<title>Design Book SEO ${runId}</title>`) &&
+  dPdp.includes('<meta name="description" content="Learn design systems fast.">') &&
+  dPdp.includes(`rel="canonical" href="${base}/p/design-${runId}"`) &&
+  dPdp.includes('property="og:title"') && dPdp.includes('name="twitter:card"') &&
+  dPdp.includes('"@type":"Product"') && dPdp.includes('"price":"20.00"') &&
+  dPdp.includes('"priceCurrency":"USD"') && dPdp.includes("InStock"));
+check("no aggregateRating and no testimonials/countdown/exit modal by default",
+  !dPdp.includes("aggregateRating") && !dPdp.includes("What buyers say") &&
+  !dPdp.includes("data-countdown") && !dPdp.includes("data-exit-intent"));
+check("availability line, trust badges (configured gateways only), sticky bar",
+  dPdp.includes("Instant download, 2027 edition") &&
+  dPdp.includes("Card via Stripe") && !dPdp.includes("via Razorpay") &&
+  dPdp.includes('class="stickybar"'));
+check("preconnect only for configured pixel/gateway domains",
+  dPdp.includes('rel="preconnect" href="https://connect.facebook.net"') &&
+  dPdp.includes('rel="preconnect" href="https://checkout.stripe.com"') &&
+  !dPdp.includes('rel="preconnect" href="https://checkout.razorpay.com"'));
+check("hero image has dimensions + fetchpriority; recently-viewed wired",
+  dPdp.includes('width="1200" height="900" fetchpriority="high"') &&
+  dPdp.includes('id="shelfstack-recent"') && dPdp.includes("shelfstack_recent"));
+const dPdpBytes = new TextEncoder().encode(dPdp).length;
+const inlineScriptBytes = [...dPdp.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)]
+  .reduce((n, m) => n + m[1].length, 0);
+const externalScripts = [...dPdp.matchAll(/<script[^>]*\bsrc="([^"]+)"([^>]*)>/g)];
+check("PDP budget: HTML and inline JS ceilings, no blocking external scripts",
+  dPdpBytes < 120000 && inlineScriptBytes < 45000 &&
+  externalScripts.every((m) => /\b(defer|async)\b/.test(m[2])),
+  `html=${dPdpBytes} inlineJs=${inlineScriptBytes} external=${externalScripts.length}`);
+
+// Template preview: admin session only, all three templates render.
+for (const tpl of ["classic", "minimal", "bold"]) {
+  const preview = await (await req(`/p/design-${runId}?preview_template=${tpl}`)).text();
+  check(`admin preview renders ${tpl} template`,
+    preview.includes(`data-pdp-template="${tpl}"`) && preview.includes("Previewing the"));
+}
+const previewAnon = await (await fetch(`${base}/p/design-${runId}?preview_template=minimal`)).text();
+check("preview param ignored without admin session",
+  previewAnon.includes('data-pdp-template="bold"') && !previewAnon.includes("Previewing the"));
+
+// Buy the D product (paid order for social proof + reorder link).
+const dOrder = await unpaidCheckout(`design-${runId}`, "d-buyer@example.com");
+const dComplete = await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ orderId: dOrder.orderId }),
+});
+check("design product purchase completes", dComplete.status === 302);
+
+// Theme save helper (full form each time, like the admin UI).
+async function saveTheme(overrides = {}) {
+  const form = new FormData();
+  const defaults = {
+    theme_primary_color: "#7c2d12", theme_accent_color: "#065f46",
+    theme_background_color: "#fffbeb", theme_text_color: "#1c1917",
+    theme_font: "serif", store_tagline: `Tagline ${runId}`,
+    footer_text: `Footer note ${runId}`,
+    announcement_enabled: "1", announcement_text: `Launch week ${runId}`,
+    announcement_link: `/p/design-${runId}`,
+    social_proof_enabled: "1", social_proof_threshold: "1",
+    exit_intent_enabled: "1", exit_intent_coupon: couponCode,
+    exit_intent_headline: "Wait — take 10% off",
+    exit_intent_text: "Use this code at checkout.",
+    custom_css: ".price{letter-spacing:1px}\n@import url(https://evil.example/x.css);\n.x{width:expression(alert(1));background:url(javascript:alert(1))}",
+    custom_js_enabled: "1", custom_js: "window.__ssCustom = 1;",
+  };
+  for (const [k, v] of Object.entries({ ...defaults, ...overrides })) {
+    if (v !== null) form.set(k, v);
+  }
+  return req("/admin/theme", { method: "POST", body: form });
+}
+const themeNoAck = await saveTheme();
+check("custom JS enable requires explicit warning acknowledgement",
+  themeNoAck.status === 400);
+const png1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
+const themeSave = await (async () => {
+  const form = new FormData();
+  const fields = {
+    theme_primary_color: "#7c2d12", theme_accent_color: "#065f46",
+    theme_background_color: "#fffbeb", theme_text_color: "#1c1917",
+    theme_font: "serif", store_tagline: `Tagline ${runId}`,
+    footer_text: `Footer note ${runId}`,
+    announcement_enabled: "1", announcement_text: `Launch week ${runId}`,
+    announcement_link: `/p/design-${runId}`,
+    social_proof_enabled: "1", social_proof_threshold: "1",
+    exit_intent_enabled: "1", exit_intent_coupon: couponCode,
+    exit_intent_headline: "Wait — take 10% off",
+    exit_intent_text: "Use this code at checkout.",
+    custom_css: ".price{letter-spacing:1px}\n@import url(https://evil.example/x.css);\n.x{width:expression(alert(1));background:url(javascript:alert(1))}",
+    custom_js_enabled: "1", custom_js_ack: "1",
+    custom_js: "window.__ssCustom = 1;",
+  };
+  for (const [k, v] of Object.entries(fields)) form.set(k, v);
+  form.set("logo", new Blob([png1], { type: "image/png" }), "logo.png");
+  return req("/admin/theme", { method: "POST", body: form });
+})();
+check("theme save with logo upload + ack", themeSave.status === 302);
+const themedPdp = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("theme applies: CSS variables, font stack, announcement, footer, logo",
+  themedPdp.includes("--ss-primary:#7c2d12") && themedPdp.includes("Georgia") &&
+  themedPdp.includes(`Launch week ${runId}`) &&
+  themedPdp.includes(`href="/p/design-${runId}"`) &&
+  themedPdp.includes(`Footer note ${runId}`) &&
+  /\/media\/images\/logo\//.test(themedPdp));
+check("custom CSS sanitised (@import/expression/javascript: stripped, legit kept)",
+  themedPdp.includes(".price{letter-spacing:1px}") &&
+  !themedPdp.includes("@import") && !themedPdp.includes("expression(") &&
+  !themedPdp.includes("url(javascript:"));
+check("custom JS ships consent-gated (inert text + loader)",
+  themedPdp.includes('type="text/plain" id="shelfstack-custom-js"') &&
+  themedPdp.includes("window.__ssCustom = 1;") &&
+  themedPdp.includes("__shelfstackConsent"));
+check("exit-intent modal gated on existing coupon, once-per-session script",
+  themedPdp.includes("data-exit-intent") && themedPdp.includes(couponCode) &&
+  themedPdp.includes("shelfstack_exit_shown") && themedPdp.includes("mouseleave"));
+check("social proof shows real paid-order count above threshold",
+  themedPdp.includes("1 order delivered"));
+const themedHome = await (await fetch(`${base}/`)).text();
+check("home shows tagline + theme + announcement",
+  themedHome.includes(`Tagline ${runId}`) && themedHome.includes("--ss-primary:#7c2d12") &&
+  themedHome.includes(`Launch week ${runId}`));
+const logoKey = themedPdp.match(/\/media\/(images\/logo\/[^"]+)/)?.[1] ?? "";
+const logoRes = await fetch(`${base}/media/${logoKey}`);
+const logoEtag = logoRes.headers.get("etag") ?? "";
+check("media served immutable with ETag",
+  logoRes.status === 200 &&
+  (logoRes.headers.get("cache-control") ?? "").includes("immutable") &&
+  Boolean(logoEtag));
+const logo304 = await fetch(`${base}/media/${logoKey}`, {
+  headers: { "if-none-match": logoEtag },
+});
+check("media If-None-Match returns 304", logo304.status === 304);
+
+// Contrast guard warning, then restore readable colours.
+await saveTheme({ theme_text_color: "#eeeeee", theme_background_color: "#ffffff", custom_js_ack: "1" });
+const themeWarnPage = await (await req("/admin/theme")).text();
+check("contrast guard warns on unreadable text/background",
+  themeWarnPage.includes("Contrast warning") && themeWarnPage.includes("4.5:1"));
+await saveTheme({ custom_js_ack: "1" });
+const themeOkPage = await (await req("/admin/theme")).text();
+check("contrast warning clears with readable colours",
+  !themeOkPage.includes("Contrast warning"));
+
+// Exit intent cannot enable with a coupon that does not exist.
+const exitBad = await saveTheme({ exit_intent_coupon: "NOSUCHCOUPON", custom_js_ack: "1" });
+check("exit-intent save rejected for nonexistent coupon", exitBad.status === 400);
+
+// Testimonials: create product + store-wide, rating summary, JSON-LD gating.
+async function createTestimonial(fields) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) form.set(k, v);
+  return req("/admin/testimonials", { method: "POST", body: form });
+}
+const t1 = await createTestimonial({
+  name: `Priya ${runId}`, location: "Punjab", stars: "5",
+  body: "Loved every page.", review_date: "2026-12-01",
+  product_id: dProd.id, verified_buyer: "1", visible: "1", sort_order: "1",
+});
+const t2 = await createTestimonial({
+  name: `Marco ${runId}`, stars: "4", body: "Great store overall.",
+  visible: "1", sort_order: "2",
+});
+check("testimonials created (product + store-wide)",
+  t1.status === 302 && t2.status === 302);
+const pdpReviews = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("PDP shows testimonials with average, verified badge, stars",
+  pdpReviews.includes(`Priya ${runId}`) && pdpReviews.includes(`Marco ${runId}`) &&
+  pdpReviews.includes("4.5 out of 5") && pdpReviews.includes("from 2 reviews") &&
+  pdpReviews.includes("Verified buyer"));
+check("aggregateRating still off until owner enables it",
+  !pdpReviews.includes("aggregateRating"));
+await saveTheme({ aggregate_rating_enabled: "1", custom_js_ack: "1" });
+const pdpAgg = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("aggregateRating JSON-LD appears when enabled with real reviews",
+  pdpAgg.includes('"@type":"AggregateRating"') &&
+  pdpAgg.includes('"ratingValue":"4.5"') && pdpAgg.includes('"reviewCount":2'));
+const homeReviews = await (await fetch(`${base}/`)).text();
+check("home shows testimonials section", homeReviews.includes("What buyers say") &&
+  homeReviews.includes(`Marco ${runId}`));
+
+// CSV import: quoted commas, invalid rows reported, re-import dedupes.
+const csvText = [
+  "name,location,stars,body,date,product_slug,verified,visible,sort_order",
+  `Csv Ana ${runId},"Ludhiana, Punjab",5,"Superb, honestly",2026-12-02,design-${runId},1,1,3`,
+  `Csv Ben ${runId},,3,Decent enough,2026-12-03,,0,1,4`,
+  `Csv Bad ${runId},,9,Stars out of range,,,0,1,5`,
+  `Csv Ghost ${runId},,5,Unknown product,,no-such-slug,0,1,6`,
+].join("\n");
+async function importCsv() {
+  const form = new FormData();
+  form.set("csv", csvText);
+  const res = await req("/admin/testimonials/import", { method: "POST", body: form });
+  return res.text();
+}
+const csvResult = await importCsv();
+check("CSV import creates valid rows and reports invalid ones",
+  csvResult.includes("2 created") && csvResult.includes("2 invalid") &&
+  csvResult.includes("stars must be 1-5") && csvResult.includes("unknown product_slug"));
+const csvAgain = await importCsv();
+check("CSV re-import is idempotent (duplicates skipped)",
+  csvAgain.includes("0 created") && csvAgain.includes("2 duplicates skipped"));
+const pdpCsv = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("CSV-imported reviews render on PDP",
+  pdpCsv.includes(`Csv Ana ${runId}`) && pdpCsv.includes("Superb, honestly"));
+
+// Hide / reorder / delete via admin actions.
+await createTestimonial({
+  name: `Throwaway ${runId}`, stars: "2", body: "Temporary review.",
+  visible: "1", sort_order: "999",
+});
+const tAdmin = await (await req("/admin/testimonials")).text();
+check("testimonials admin shows compliance note",
+  tAdmin.includes("genuine reviews") && tAdmin.includes("your responsibility"));
+const tEditIds = [...tAdmin.matchAll(/\/admin\/testimonials\?edit=([0-9a-f-]{36})/g)].map((m) => m[1]);
+const throwawayId = tEditIds[tEditIds.length - 1];
+const pdpThrow = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("throwaway review visible before hide", pdpThrow.includes(`Throwaway ${runId}`));
+const moveRes = await req(`/admin/testimonials/${throwawayId}/move`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ direction: "up" }),
+});
+check("testimonial reorder move works", moveRes.status === 302);
+await req(`/admin/testimonials/${throwawayId}/toggle`, { method: "POST" });
+const pdpHidden = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("hidden testimonial disappears from PDP",
+  !pdpHidden.includes(`Throwaway ${runId}`));
+await req(`/admin/testimonials/${throwawayId}/delete`, { method: "POST" });
+const tAdminAfter = await (await req("/admin/testimonials")).text();
+check("deleted testimonial gone from admin", !tAdminAfter.includes(`Throwaway ${runId}`));
+
+// Countdown: fixed mode with sale price, all placements.
+function utcLocal(offsetMs) {
+  return new Date(Date.now() + offsetMs).toISOString().slice(0, 16);
+}
+async function saveCountdown(path, fields) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) {
+    if (Array.isArray(v)) for (const item of v) form.append(k, item);
+    else if (v !== null) form.set(k, v);
+  }
+  return req(path, { method: "POST", body: form });
+}
+const cdFixed = await saveCountdown(`/admin/countdowns/product/${dProd.id}`, {
+  enabled: "1", mode: "fixed", ends_at: utcLocal(2 * 3600_000),
+  placements: ["announcement", "pdp", "sticky", "checkout"],
+  headline: `Offer ends soon ${runId}`, expiry_behavior: "message",
+  expired_message: "This offer has ended.", sale_price: "12.00",
+  bg_color: "#7c2d12", fg_color: "#ffffff",
+});
+check("fixed countdown with sale price saved", cdFixed.status === 302);
+const pdpCd = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("fixed countdown markup: mode, ends-at, placements, accessible timer",
+  pdpCd.includes("data-countdown") && pdpCd.includes('data-mode="fixed"') &&
+  /data-ends-at="\d{13}"/.test(pdpCd) &&
+  pdpCd.includes('data-placement="pdp"') && pdpCd.includes('data-placement="sticky"') &&
+  pdpCd.includes('data-placement="announcement"') &&
+  pdpCd.includes('aria-live="off"') && pdpCd.includes(`Offer ends soon ${runId}`));
+check("countdown sale price is the displayed price (base struck through)",
+  pdpCd.includes("$12.00") && pdpCd.includes('<span class="compare">$20.00</span>'));
+const quoteSale = await (await req("/api/checkout/quote", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ slug: `design-${runId}` }),
+})).json();
+check("quote charges countdown sale price server-side",
+  quoteSale.subtotal === 1200 && quoteSale.total === 1200, JSON.stringify(quoteSale));
+const checkoutCd = await (await fetch(`${base}/checkout/design-${runId}`)).text();
+check("countdown on checkout placement with sale price",
+  checkoutCd.includes('data-placement="checkout"') && checkoutCd.includes("$12.00"));
+
+// Fixed expiry: price reverts server-side, expired message shows.
+await saveCountdown(`/admin/countdowns/product/${dProd.id}`, {
+  enabled: "1", mode: "fixed", ends_at: utcLocal(-3600_000),
+  placements: ["pdp"], headline: `Offer ends soon ${runId}`,
+  expiry_behavior: "message", expired_message: "This offer has ended.",
+  sale_price: "12.00", bg_color: "#7c2d12", fg_color: "#ffffff",
+});
+const pdpExpired = await (await fetch(`${base}/p/design-${runId}`)).text();
+const quoteExpired = await (await req("/api/checkout/quote", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ slug: `design-${runId}` }),
+})).json();
+check("after fixed expiry price reverts and expired message shows",
+  pdpExpired.includes("This offer has ended.") && pdpExpired.includes("$20.00") &&
+  quoteExpired.subtotal === 2000, JSON.stringify(quoteExpired));
+await saveCountdown(`/admin/countdowns/product/${dProd.id}`, {
+  enabled: "1", mode: "fixed", ends_at: utcLocal(-3600_000),
+  placements: ["pdp"], headline: "Gone", expiry_behavior: "hide",
+  sale_price: "12.00", bg_color: "#7c2d12", fg_color: "#ffffff",
+});
+const pdpCdHidden = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("expired countdown with hide behaviour renders nothing",
+  !pdpCdHidden.includes("data-countdown"));
+const cdRestartBad = await saveCountdown(`/admin/countdowns/product/${dProd.id}`, {
+  enabled: "1", mode: "fixed", ends_at: utcLocal(3600_000),
+  placements: ["pdp"], expiry_behavior: "restart",
+});
+check("fixed + restart countdown rejected", cdRestartBad.status === 400);
+
+// Evergreen global countdown (product config disabled first).
+await saveCountdown(`/admin/countdowns/product/${dProd.id}`, {
+  mode: "fixed", ends_at: utcLocal(3600_000), placements: ["pdp"],
+  expiry_behavior: "hide",
+});
+const cdEvergreen = await saveCountdown("/admin/countdowns/global", {
+  enabled: "1", mode: "evergreen", duration_minutes: "45",
+  reset_policy: "daily", placements: ["announcement", "pdp"],
+  headline: `Evergreen offer ${runId}`, expiry_behavior: "restart",
+  bg_color: "#065f46", fg_color: "#ffffff",
+});
+check("evergreen global countdown saved", cdEvergreen.status === 302);
+const pdpEvergreen = await (await fetch(`${base}/p/design-${runId}`)).text();
+check("evergreen markup: duration, reset policy, expiry behaviour data attrs",
+  pdpEvergreen.includes('data-mode="evergreen"') &&
+  pdpEvergreen.includes('data-duration-seconds="2700"') &&
+  pdpEvergreen.includes('data-reset-policy="daily"') &&
+  pdpEvergreen.includes('data-expiry-behavior="restart"') &&
+  pdpEvergreen.includes("shelfstack_cd_"));
+const cdAdmin = await (await req("/admin/countdowns")).text();
+check("countdowns admin shows compliance note + configured list",
+  cdAdmin.includes("real offer end") && cdAdmin.includes("Global") &&
+  cdAdmin.includes("evergreen"));
+await saveCountdown("/admin/countdowns/global", {
+  mode: "evergreen", duration_minutes: "45", reset_policy: "daily",
+  placements: ["pdp"], expiry_behavior: "hide",
+});
+
+// Edge cache: headers, HIT, ETag/304, private surfaces never cached.
+const cacheFirst = await fetch(`${base}/p/design-${runId}`);
+await cacheFirst.text();
+const pdpEtag = cacheFirst.headers.get("etag") ?? "";
+check("PDP cache headers: public SWR + ETag",
+  (cacheFirst.headers.get("cache-control") ?? "").includes("stale-while-revalidate") &&
+  Boolean(pdpEtag), cacheFirst.headers.get("cache-control") ?? "");
+const cacheSecond = await fetch(`${base}/p/design-${runId}`);
+await cacheSecond.text();
+check("second PDP request served from edge cache",
+  cacheSecond.headers.get("x-shelfstack-cache") === "HIT",
+  cacheSecond.headers.get("x-shelfstack-cache") ?? "");
+const cache304 = await fetch(`${base}/p/design-${runId}`, {
+  headers: { "if-none-match": pdpEtag },
+});
+check("PDP If-None-Match returns 304", cache304.status === 304);
+const homeCache = await fetch(`${base}/`);
+await homeCache.text();
+const home304 = await fetch(`${base}/`, {
+  headers: { "if-none-match": homeCache.headers.get("etag") ?? "" },
+});
+check("home cached with ETag/304",
+  (homeCache.headers.get("cache-control") ?? "").includes("public") &&
+  home304.status === 304);
+const policyCache = await fetch(`${base}/policies/privacy`);
+await policyCache.text();
+check("policy page cached + themed",
+  (policyCache.headers.get("cache-control") ?? "").includes("public") &&
+  Boolean(policyCache.headers.get("etag")));
+const checkoutCache = await fetch(`${base}/checkout/design-${runId}`);
+await checkoutCache.text();
+check("checkout is private no-store, razorpay script deferred",
+  (checkoutCache.headers.get("cache-control") ?? "").includes("no-store"));
+const checkoutHtml = await (await fetch(`${base}/checkout/design-${runId}`)).text();
+check("checkout external script deferred, trust badges present",
+  /checkout\.razorpay\.com\/v1\/checkout\.js" defer/.test(checkoutHtml) &&
+  checkoutHtml.includes("Card via Stripe"));
+const adminCache = await req("/admin/theme");
+await adminCache.text();
+check("admin is private no-store",
+  (adminCache.headers.get("cache-control") ?? "").includes("no-store"));
+// A/B product pages bypass shared cache (variant-personalized).
+const ab2 = await createProduct({
+  title: `AB Cache ${runId}`, slug: `ab-cache-${runId}`,
+  description: "AB cache bypass.", price: "10.00", currency: "USD",
+  status: "active", ab_enabled: "1", ab_headline: "B headline", ab_price: "8.00",
+}, "AB CACHE FILE");
+const abPdp = await fetch(`${base}/p/ab-cache-${runId}`);
+await abPdp.text();
+check("A/B PDP bypasses shared cache",
+  abPdp.headers.get("x-shelfstack-cache") === "BYPASS" &&
+  (abPdp.headers.get("cache-control") ?? "").includes("no-store") &&
+  /ss_ab_[a-f0-9]+=[AB]/.test((abPdp.headers.getSetCookie?.() ?? []).join("; ")));
+
+// Sitemap + robots.
+const sitemapRes = await fetch(`${base}/sitemap.xml`);
+const sitemap = await sitemapRes.text();
+check("sitemap lists home, products, policies with lastmod",
+  sitemapRes.status === 200 &&
+  (sitemapRes.headers.get("content-type") ?? "").includes("xml") &&
+  sitemap.includes(`${base}/p/design-${runId}`) &&
+  sitemap.includes(`${base}/policies/privacy`) && sitemap.includes("<lastmod>"));
+const sitemap304 = await fetch(`${base}/sitemap.xml`, {
+  headers: { "if-none-match": sitemapRes.headers.get("etag") ?? "" },
+});
+check("sitemap ETag/304", sitemap304.status === 304);
+const robots = await (await fetch(`${base}/robots.txt`)).text();
+check("robots.txt disallows admin/api and points at sitemap",
+  robots.includes("Disallow: /admin") && robots.includes("Disallow: /api/") &&
+  robots.includes(`Sitemap: ${base}/sitemap.xml`));
+await saveTheme({ robots_txt: "User-agent: *\nDisallow: /p/design-" + runId, custom_js_ack: "1" });
+const robotsCustom = await (await fetch(`${base}/robots.txt`)).text();
+check("custom robots.txt served with sitemap line appended",
+  robotsCustom.includes(`Disallow: /p/design-${runId}`) &&
+  robotsCustom.includes(`Sitemap: ${base}/sitemap.xml`));
+await saveTheme({ robots_txt: "", aggregate_rating_enabled: "1", custom_js_ack: "1" });
+
+// Reorder link from the delivery email (via customer export).
+const customersHtml = await (await req("/admin/customers")).text();
+const custRow = customersHtml.split("<tr>").find((r) => r.includes("d-buyer@example.com")) ?? "";
+const dCustId = custRow.match(/\/admin\/customers\/([0-9a-f-]{36})\/export/)?.[1] ?? "";
+const dExport = await (await req(`/admin/customers/${dCustId}/export`)).json();
+const reorderMatch = JSON.stringify(dExport.emails_sent)
+  .match(/\/reorder\/[0-9a-f-]{36}\?exp=\d+&sig=[a-f0-9]+/);
+check("delivery email carries signed reorder link", Boolean(reorderMatch));
+const reorderRes = await fetch(`${base}${reorderMatch[0]}`, { redirect: "manual" });
+const reorderLoc = reorderRes.headers.get("location") ?? "";
+check("reorder link redirects to prefilled checkout",
+  reorderRes.status === 302 && reorderLoc.includes(`/checkout/design-${runId}`) &&
+  reorderLoc.includes("reorder="));
+const reorderCheckout = await (await fetch(`${base}${reorderLoc}`)).text();
+check("reorder checkout prefills buyer email",
+  reorderCheckout.includes('value="d-buyer@example.com"') &&
+  reorderCheckout.includes("reordering is one step"));
+const reorderBad = await fetch(
+  `${base}${reorderMatch[0].replace(/sig=[a-f0-9]+/, "sig=" + "0".repeat(64))}`,
+  { redirect: "manual" },
+);
+check("tampered reorder link rejected", reorderBad.status === 403);
+
+// Backup round-trips testimonials/countdowns/theme without secrets.
+const backupD = JSON.parse(await (await req("/admin/data/export.json")).text());
+check("backup includes testimonials, countdowns, theme settings",
+  Array.isArray(backupD.testimonials) && backupD.testimonials.length >= 4 &&
+  Array.isArray(backupD.countdowns) && backupD.countdowns.length >= 2 &&
+  backupD.settings.theme_primary_color === "#7c2d12" &&
+  !("stripe_secret_key" in backupD.settings));
+const importD = await doImport(backupD);
+check("backup re-import dedupes testimonials, upserts countdowns",
+  importD.json.counts.testimonialsCreated === 0 &&
+  importD.json.counts.countdownsUpserted >= 2,
+  JSON.stringify(importD.json.counts));
+
+// Audit trail for milestone D actions.
+const auditD = await (await req("/admin/security/audit")).text();
+check("audit log records theme/custom code/testimonial/countdown changes",
+  ["theme_saved", "custom_css_changed", "custom_js_changed",
+   "testimonial_created", "testimonials_imported", "countdown_saved"]
+    .every((action) => auditD.includes(action)));
+
+
+
+// ---------- Milestone E ----------
+// WYSIWYG + sanitisation, gallery/variants/srcset, integrations
+// (fake IDs only), custom code/pixels, analytics upgrade.
+
+async function postForm(path, fields) {
+  return req(path, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(fields),
+  });
+}
+
+// Editor markup on product, policies, settings (email), pages.
+const newProductPage = await (await req("/admin/products/new")).text();
+check("WYSIWYG editor on product description (toolbar, source toggle, paste cleanup, media insert)",
+  newProductPage.includes("data-ss-editor") &&
+  newProductPage.includes("ss-editor-toolbar") &&
+  newProductPage.includes("Toggle HTML source") &&
+  newProductPage.includes("cleanPasted") &&
+  newProductPage.includes("Insert image from uploaded media") &&
+  newProductPage.includes("data-ss-image-optimize") &&
+  newProductPage.includes("data-ss-variants"));
+const policiesEditorPage = await (await req("/admin/policies")).text();
+check("WYSIWYG editor on policy pages",
+  policiesEditorPage.includes('id="body-terms"') && policiesEditorPage.includes("data-ss-editor"));
+const settingsEditorPage = await (await req("/admin/settings")).text();
+check("WYSIWYG editor on delivery email template",
+  settingsEditorPage.includes('id="email_template_body"') &&
+  settingsEditorPage.includes("data-ss-editor"));
+const newPagePage = await (await req("/admin/pages/new")).text();
+check("WYSIWYG editor on custom pages + admin nav has Integrations/Pages",
+  newPagePage.includes("data-ss-editor") &&
+  newPagePage.includes('href="/admin/integrations"') &&
+  newPagePage.includes('href="/admin/pages"'));
+
+// Rich-text product: formatting survives, injection is stripped.
+const rich = await createProduct({
+  title: `Rich Book ${runId}`, slug: `rich-${runId}`,
+  description: `<h2>Rich heading ${runId}</h2><p>Some <strong>bold</strong> and <em>italic</em> text with a <a href="https://example.com/recipes" onclick="alert(1)">safe link</a> and a <a href="javascript:alert(1)">bad link</a>.</p><ul><li>First point</li><li>Second point</li></ul><blockquote style="text-align:center;color:red">A quote</blockquote><script>alert("xss")</script><iframe src="https://evil.example"></iframe><p style="color:red" class="MsoNormal">Styled paragraph</p><img src="/media/images/logo/x.png" alt="Inline image" onerror="alert(1)">`,
+  price: "11.99", currency: "USD", status: "active",
+}, "RICH FILE");
+check("rich-text product created", rich.status === 302 && Boolean(rich.id));
+const richPdp = await (await fetch(`${base}/p/rich-${runId}`)).text();
+check("PDP renders sanitised rich text (headings/bold/lists/links/quote kept)",
+  richPdp.includes(`<h2>Rich heading ${runId}</h2>`) &&
+  richPdp.includes("<strong>bold</strong>") &&
+  richPdp.includes("<li>First point</li>") &&
+  richPdp.includes('href="https://example.com/recipes"') &&
+  richPdp.includes('style="text-align:center"') &&
+  richPdp.includes('alt="Inline image"'));
+check("PDP strips script/iframe/event handlers/javascript: URLs/style+class attrs",
+  !richPdp.includes('alert("xss")') &&
+  !richPdp.includes("<iframe") &&
+  !richPdp.includes("onclick") &&
+  !richPdp.includes("onerror") &&
+  !richPdp.includes("javascript:alert") &&
+  !richPdp.includes("MsoNormal") &&
+  !richPdp.includes("color:red"));
+const homeRich = await (await fetch(`${base}/`)).text();
+check("home excerpt is plain text, no raw HTML from description",
+  homeRich.includes(`Rich heading ${runId}`) && !homeRich.includes(`<h2>Rich heading`));
+
+// Plain-text descriptions keep working (back-compat).
+const plain = await createProduct({
+  title: `Plain Book ${runId}`, slug: `plain-${runId}`,
+  description: `Plain line one ${runId}\nPlain line two\n\nSecond paragraph.`,
+  price: "5.99", currency: "USD", status: "active",
+}, "PLAIN FILE");
+const plainPdp = await (await fetch(`${base}/p/plain-${runId}`)).text();
+check("legacy plain-text description still renders as paragraphs",
+  plainPdp.includes(`Plain line one ${runId}<br>Plain line two`) &&
+  plainPdp.includes("<p>Second paragraph.</p>"));
+
+// Policy HTML save is sanitised; plain policy still renders.
+const policyHtmlSave = await postForm("/admin/policies/cookies", {
+  title: "Cookie Policy",
+  body: `<h2>Cookies ${runId}</h2><p>We use <strong>essential</strong> cookies.</p><script>alert("cookie-xss")</script>`,
+});
+const cookiePage = await (await fetch(`${base}/policies/cookies`)).text();
+check("policy rich text saves sanitised and renders",
+  policyHtmlSave.status === 302 &&
+  cookiePage.includes(`<h2>Cookies ${runId}</h2>`) &&
+  cookiePage.includes("<strong>essential</strong>") &&
+  !cookiePage.includes("cookie-xss"));
+
+// Custom pages: draft hidden, published in footer + sitemap.
+const pageCreate = await postForm("/admin/pages", {
+  title: `About ${runId}`, slug: `about-${runId}`,
+  body: `<p>About <strong>our store</strong> ${runId}.</p><script>alert("page-xss")</script>`,
+  status: "draft", show_in_footer: "1", sort_order: "1",
+});
+check("custom page created as draft", pageCreate.status === 302);
+const draftPage = await fetch(`${base}/pages/about-${runId}`, { redirect: "manual" });
+check("draft custom page is not public", draftPage.status === 404);
+const pagesList = await (await req("/admin/pages")).text();
+const pageId = pagesList.match(new RegExp(`/admin/pages/([0-9a-f-]{36})`))?.[1] ?? "";
+const pagePublish = await postForm(`/admin/pages/${pageId}`, {
+  title: `About ${runId}`, slug: `about-${runId}`,
+  body: `<p>About <strong>our store</strong> ${runId}.</p><script>alert("page-xss")</script>`,
+  status: "published", show_in_footer: "1", sort_order: "1",
+});
+const aboutPage = await (await fetch(`${base}/pages/about-${runId}`)).text();
+const homeWithPage = await (await fetch(`${base}/`)).text();
+const sitemapE = await (await fetch(`${base}/sitemap.xml`)).text();
+check("published custom page renders sanitised, footer-linked, in sitemap",
+  pagePublish.status === 302 &&
+  aboutPage.includes("<strong>our store</strong>") &&
+  !aboutPage.includes("page-xss") &&
+  homeWithPage.includes(`href="/pages/about-${runId}"`) &&
+  sitemapE.includes(`/pages/about-${runId}`));
+
+// Gallery: multiple images + client variants via manifest.
+const pngE = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
+const galleryForm = new FormData();
+galleryForm.set("title", `Gallery Book ${runId}`);
+galleryForm.set("slug", `gallery-${runId}`);
+galleryForm.set("description", "A book with a gallery.");
+galleryForm.set("price", "21.99");
+galleryForm.set("currency", "USD");
+galleryForm.set("status", "active");
+galleryForm.set("image_alt", `Gallery cover ${runId}`);
+galleryForm.append("image", new Blob([pngE], { type: "image/png" }), "cover-main.png");
+galleryForm.append("image", new Blob([pngE], { type: "image/png" }), "cover-400w.png");
+galleryForm.append("image", new Blob([pngE], { type: "image/png" }), "cover-800w.png");
+galleryForm.append("image", new Blob([pngE], { type: "image/png" }), "cover-1200w.png");
+galleryForm.append("image", new Blob([pngE], { type: "image/png" }), "inside-main.png");
+galleryForm.set("image_manifest", JSON.stringify([
+  { main: "cover-main.png", width: 1600, height: 1200, alt: `Gallery cover ${runId}`,
+    variants: [
+      { width: 400, filename: "cover-400w.png" },
+      { width: 800, filename: "cover-800w.png" },
+      { width: 1200, filename: "cover-1200w.png" },
+    ] },
+  { main: "inside-main.png", width: 1200, height: 900, alt: `Inside pages ${runId}`, variants: [] },
+]));
+galleryForm.set("deliverable", new Blob(["GALLERY FILE"], { type: "text/plain" }), "gallery.txt");
+const galleryCreate = await req("/admin/products", { method: "POST", body: galleryForm });
+const galleryId = (galleryCreate.headers.get("location") ?? "").split("/").pop();
+check("gallery product created with variants", galleryCreate.status === 302 && Boolean(galleryId));
+const galleryPdpRes = await fetch(`${base}/p/gallery-${runId}`);
+const galleryPdp = await galleryPdpRes.text();
+check("PDP gallery: srcset/sizes/width/height/fetchpriority/thumbs/alt",
+  galleryPdp.includes("400w") && galleryPdp.includes("800w") && galleryPdp.includes("1200w") &&
+  galleryPdp.includes("sizes=") &&
+  galleryPdp.includes('width="1600"') && galleryPdp.includes('height="1200"') &&
+  galleryPdp.includes('fetchpriority="high"') &&
+  galleryPdp.includes("data-ss-thumb") &&
+  galleryPdp.includes(`alt="Gallery cover ${runId}"`) &&
+  galleryPdp.includes("ArrowRight"));
+check("OG image uses the 1200w variant",
+  /property="og:image" content="[^"]*1200w/.test(galleryPdp));
+const homeGallery = await (await fetch(`${base}/`)).text();
+check("home card uses responsive srcset + lazy/eager correctly",
+  homeGallery.includes("srcset=") && homeGallery.includes("loading=\"lazy\""));
+const galleryEdit = await (await req(`/admin/products/${galleryId}`)).text();
+check("admin gallery manager lists images with variants + reorder/delete",
+  galleryEdit.includes("Image gallery") &&
+  (galleryEdit.includes("variants 1200/400/800") || galleryEdit.includes("variants 400/800/1200")));
+const mediaApi = await (await req("/admin/api/media")).json();
+check("media API lists uploaded images for the editor picker",
+  Array.isArray(mediaApi.images) && mediaApi.images.some((i) => i.url.includes("/media/images/")));
+
+// Reorder: move second image up, cover changes.
+const imageIds = [...galleryEdit.matchAll(new RegExp(`/admin/products/${galleryId}/images/([0-9a-f-]{36})/move`, "g"))].map((m) => m[1]);
+const uniqueImageIds = [...new Set(imageIds)];
+check("gallery has two manageable images", uniqueImageIds.length === 2, uniqueImageIds.join(","));
+await postForm(`/admin/products/${galleryId}/images/${uniqueImageIds[1]}/move`, { direction: "up" });
+const reorderedPdp = await (await fetch(`${base}/p/gallery-${runId}`)).text();
+check("gallery reorder changes the cover image",
+  reorderedPdp.includes(`alt="Inside pages ${runId}"`));
+// Alt update + delete back to one image.
+await postForm(`/admin/products/${galleryId}/images/${uniqueImageIds[1]}`, {
+  alt: `Inside pages updated ${runId}`, sort_order: "0",
+});
+const altPdp = await (await fetch(`${base}/p/gallery-${runId}`)).text();
+check("per-image alt text updates", altPdp.includes(`Inside pages updated ${runId}`));
+await postForm(`/admin/products/${galleryId}/images/${uniqueImageIds[0]}/delete`, {});
+const singlePdp = await (await fetch(`${base}/p/gallery-${runId}`)).text();
+check("gallery delete leaves a single cover image, no thumbs",
+  !singlePdp.includes("data-ss-thumb") && singlePdp.includes(`Inside pages updated ${runId}`));
+// Add via gallery endpoint (audit-logged).
+const addForm = new FormData();
+addForm.append("images", new Blob([pngE], { type: "image/png" }), "extra-main.png");
+addForm.set("gallery_alt", `Extra shot ${runId}`);
+const addRes = await req(`/admin/products/${galleryId}/images`, { method: "POST", body: addForm });
+const twoAgainPdp = await (await fetch(`${base}/p/gallery-${runId}`)).text();
+check("gallery add endpoint adds an image with alt",
+  addRes.status === 302 && twoAgainPdp.includes("data-ss-thumb") &&
+  twoAgainPdp.includes(`Extra shot ${runId}`));
+
+// Legacy single-image product keeps working (cookbook from phase 1).
+const legacyEdit = await (await req(`/admin/products/${main.id}`)).text();
+check("legacy cover product shows gallery migration note or gallery",
+  legacyEdit.includes("Image gallery"));
+
+// Integrations: invalid ID rejected, fake IDs save + markup + CSP.
+const badGa = await postForm("/admin/integrations", { ga4_measurement_id: "not-a-ga-id" });
+check("invalid GA4 measurement ID rejected", badGa.status === 400);
+const integrationsSave = await postForm("/admin/integrations", {
+  ga4_measurement_id: "G-FAKE123456",
+  ga4_api_secret: "fake-ga4-secret-9999",
+  google_site_verification: "fake-google-verification-token-123",
+  bing_site_verification: "fake-bing-verification-token-456",
+  meta_pixel_id: "1234567890",
+  meta_capi_token: "fake-capi-token-8888",
+  meta_test_event_code: "TEST12345",
+  meta_advanced_matching: "1", _checkbox_meta_advanced_matching: "1",
+  gtm_container_id: "GTM-FAKE123",
+  tiktok_pixel_id: "FAKETIKTOK123",
+  pinterest_tag_id: "123456789",
+  snapchat_pixel_id: "fake-snap-1234-5678",
+  x_pixel_id: "FAKEX123",
+});
+check("integrations save with fake IDs", integrationsSave.status === 302);
+const homeIntRes = await fetch(`${base}/`);
+const homeInt = await homeIntRes.text();
+const cspInt = homeIntRes.headers.get("content-security-policy") ?? "";
+const scriptSrcInt = cspInt.split(";").map((d) => d.trim()).find((d) => d.startsWith("script-src")) ?? "";
+check("GA4 gtag with Consent Mode v2 denied defaults + GTM present",
+  homeInt.includes("G-FAKE123456") &&
+  homeInt.includes("gtag('consent', 'default'") &&
+  homeInt.includes("analytics_storage: consentState") &&
+  homeInt.includes("GTM-FAKE123") &&
+  homeInt.includes("googletagmanager.com/gtag/js"));
+check("preset pixels configured + consent-gated loader markup",
+  homeInt.includes("FAKETIKTOK123") && homeInt.includes("123456789") &&
+  homeInt.includes("fake-snap-1234-5678") && homeInt.includes("FAKEX123") &&
+  homeInt.includes("loadPixels") && homeInt.includes("categoryAllowed"));
+check("Search Console + Bing verification metas present",
+  homeInt.includes('name="google-site-verification" content="fake-google-verification-token-123"') &&
+  homeInt.includes('name="msvalidate.01" content="fake-bing-verification-token-456"'));
+check("CSP allow-lists configured integration domains, no https: wildcard",
+  scriptSrcInt.includes("https://www.googletagmanager.com") &&
+  scriptSrcInt.includes("https://analytics.tiktok.com") &&
+  scriptSrcInt.includes("https://s.pinimg.com") &&
+  !/(^|\s)https:(\s|$)/.test(scriptSrcInt.replace("script-src", "")) &&
+  !scriptSrcInt.includes("unsafe-inline"));
+check("consent banner still gates marketing tools",
+  homeInt.includes('id="shelfstack-consent"') && homeInt.includes("shelfstack-consent-accept"));
+const richPdpInt = await (await fetch(`${base}/p/rich-${runId}`)).text();
+check("PDP fires view_item standard event with items/value/currency",
+  richPdpInt.includes("__shelfstackEvent('view_item'") && richPdpInt.includes("item_id"));
+const checkoutInt = await (await fetch(`${base}/checkout/rich-${runId}`)).text();
+check("checkout fires begin_checkout + add_payment_info + identify",
+  checkoutInt.includes("__shelfstackEvent('begin_checkout'") &&
+  checkoutInt.includes("__shelfstackEvent('add_payment_info'") &&
+  checkoutInt.includes("__shelfstackIdentify"));
+const maskedInt = await (await req("/admin/api/settings")).json();
+check("GA4 API secret + CAPI token masked in settings API",
+  maskedInt.ga4_api_secret.includes("9999") && !maskedInt.ga4_api_secret.includes("fake-ga4") &&
+  !maskedInt.meta_capi_token.includes("fake-capi"));
+
+// CF Image Resizing toggle: cdn-cgi srcset + fallback, then off.
+await postForm("/admin/integrations", {
+  cf_image_resizing_enabled: "1", _checkbox_cf_image_resizing_enabled: "1",
+});
+const cfPdp = await (await fetch(`${base}/p/gallery-${runId}`)).text();
+check("Cloudflare Image Resizing srcset with R2 fallback attribute",
+  cfPdp.includes("/cdn-cgi/image/width=400") && cfPdp.includes("data-ss-fallback="));
+await postForm("/admin/integrations", { _checkbox_cf_image_resizing_enabled: "1" });
+const cfOffPdp = await (await fetch(`${base}/p/gallery-${runId}`)).text();
+check("resizing off returns to stored R2 variants",
+  !cfOffPdp.includes("/cdn-cgi/image/"));
+
+// Custom code: ack gate, inert consent template, CSP exception, necessary, disable.
+const codeNoAck = await postForm("/admin/integrations", {
+  custom_code_enabled: "1", _checkbox_custom_code_enabled: "1",
+  custom_code_consent_category: "analytics",
+  custom_code_head: `<script>window.__ssHeadCode = 1;</script>`,
+});
+check("custom code enable requires warning acknowledgement", codeNoAck.status === 400);
+const codeSave = await postForm("/admin/integrations", {
+  custom_code_enabled: "1", _checkbox_custom_code_enabled: "1",
+  custom_code_ack: "1",
+  custom_code_consent_category: "analytics",
+  custom_code_head: `<script>window.__ssHeadCode = 1;</script>`,
+  custom_code_footer: `<div id="ss-footer-code">footer code</div>`,
+});
+check("custom code saves with acknowledgement", codeSave.status === 302);
+const homeCodeRes = await fetch(`${base}/`);
+const homeCode = await homeCodeRes.text();
+const cspCode = homeCodeRes.headers.get("content-security-policy") ?? "";
+check("analytics custom code is inert until consent (template) + CSP https: exception",
+  homeCode.includes('data-ss-custom-code="head"') &&
+  homeCode.includes("__ssHeadCode") &&
+  /(^|[\s;])https:([\s;]|$)/.test(cspCode.split(";").find((d) => d.includes("script-src")) ?? ""));
+await postForm("/admin/integrations", {
+  custom_code_enabled: "1", _checkbox_custom_code_enabled: "1",
+  custom_code_ack: "1",
+  custom_code_consent_category: "necessary",
+});
+const homeNecessary = await (await fetch(`${base}/`)).text();
+check("necessary custom code is injected directly",
+  homeNecessary.includes("__ssHeadCode") && !homeNecessary.includes('data-ss-custom-code="head"'));
+await postForm("/admin/integrations", { _checkbox_custom_code_enabled: "1" });
+const homeCodeOffRes = await fetch(`${base}/`);
+const homeCodeOff = await homeCodeOffRes.text();
+const cspOff = homeCodeOffRes.headers.get("content-security-policy") ?? "";
+check("disabling custom code removes it and restores strict CSP",
+  !homeCodeOff.includes("__ssHeadCode") &&
+  !/(^|[\s;])https:([\s;]|$)/.test(cspOff.split(";").find((d) => d.includes("script-src")) ?? ""));
+
+// Custom pixels: image + script, validation, toggle/delete.
+const badPixel = await req("/admin/integrations/pixels", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    name: "Bad pixel", kind: "image", consent_category: "marketing",
+    events: "purchase", image_url: "http://insecure.example/pixel.gif",
+  }),
+});
+check("custom image pixel requires https URL", badPixel.status === 400);
+const pixelForm = new URLSearchParams({
+  name: `Partner pixel ${runId}`, kind: "image", consent_category: "marketing",
+  image_url: "https://partner.example.com/pixel.gif?event={{event}}",
+});
+pixelForm.append("events", "purchase");
+pixelForm.append("events", "view_item");
+const pixelCreate = await req("/admin/integrations/pixels", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: pixelForm,
+});
+const scriptPixelForm = new URLSearchParams({
+  name: `Script pixel ${runId}`, kind: "script", consent_category: "analytics",
+  snippet: "window.__ssScriptPixel = window.__shelfstackCustomEvent;",
+});
+scriptPixelForm.append("events", "page_view");
+const scriptPixelCreate = await req("/admin/integrations/pixels", {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: scriptPixelForm,
+});
+check("custom image + script pixels created",
+  pixelCreate.status === 302 && scriptPixelCreate.status === 302);
+const homePixels = await (await fetch(`${base}/`)).text();
+check("custom pixels in consent runtime with event mapping",
+  homePixels.includes("partner.example.com/pixel.gif") &&
+  homePixels.includes("__ssScriptPixel") &&
+  homePixels.includes("ss_event="));
+
+// Server purchase dispatch in TEST MODE: logged, not sent; health panel.
+const eCreate = await (await req("/api/checkout/create", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    slug: `rich-${runId}`, email: "e-buyer@example.com", gateway: "test",
+    termsAccepted: true, consent: "accepted",
+    idempotencyKey: `smoke-${runId}-e-checkout`,
+    attribution: { ref: "smoke-e", utm_source: "smoke-utm", session_id: "smoke-e-session" },
+  }),
+})).json();
+const eComplete = await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ orderId: eCreate.orderId }),
+});
+const eThankYouPath = eComplete.headers.get("location") ?? "";
+const eThankYou = await (await req(eThankYouPath, { auth: false })).text();
+check("thank-you fires purchase event with transaction_id/items + advanced-matching hash",
+  eThankYou.includes("__shelfstackEvent('purchase'") &&
+  eThankYou.includes("transaction_id") &&
+  eThankYou.includes("__shelfstackMetaEmailHash"));
+const integrationsPage = await (await req("/admin/integrations")).text();
+check("integration health panel shows configured + test_mode server events",
+  integrationsPage.includes("Integration health") &&
+  integrationsPage.includes("Google Analytics 4") &&
+  integrationsPage.includes("test_mode") &&
+  integrationsPage.includes("Meta Pixel + Conversions API"));
+
+// Analytics upgrade: device/path ingestion, range, funnel, chart, CSV.
+const mobileEvents = await (await req("/api/events", {
+  auth: false, method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+  },
+  body: JSON.stringify({ consent: true, events: [
+    { event_type: "page_view", session_id: "smoke-e-mobile", path: `/p/rich-${runId}`, utm_source: "smoke-utm", utm_medium: "reel", utm_campaign: "launch" },
+    { event_type: "view_product", session_id: "smoke-e-mobile", path: `/p/rich-${runId}`, product_id: rich.id, utm_source: "smoke-utm", utm_medium: "reel", utm_campaign: "launch" },
+  ] }),
+})).json();
+check("events ingestion records device/path batch", mobileEvents.recorded === 2);
+const analyticsE = await (await req("/admin/analytics?range=30")).text();
+check("analytics: date-range picker + funnel with drop-off + revenue SVG chart",
+  analyticsE.includes('id="range-from"') &&
+  analyticsE.includes("Conversion funnel") &&
+  analyticsE.includes("Drop-off") &&
+  analyticsE.includes("data-ss-revenue-chart") &&
+  analyticsE.includes("Revenue by day"));
+check("analytics: UTM source table + device split + top pages",
+  analyticsE.includes("smoke-utm") &&
+  analyticsE.includes("mobile") &&
+  analyticsE.includes(`/p/rich-${runId}`));
+const today = new Date().toISOString().slice(0, 10);
+const analyticsCustom = await (await req(`/admin/analytics?from=${today}&to=${today}`)).text();
+check("analytics custom date range applies",
+  analyticsCustom.includes(`${today} to ${today}`));
+const csvRes = await req(`/admin/analytics/export.csv?from=${today}&to=${today}`);
+const analyticsCsvText = await csvRes.text();
+check("analytics CSV export (long format, revenue + events)",
+  csvRes.status === 200 &&
+  (csvRes.headers.get("content-type") ?? "").includes("text/csv") &&
+  analyticsCsvText.startsWith("date,metric,value,currency") &&
+  analyticsCsvText.includes("revenue_minor") &&
+  analyticsCsvText.includes("page_view"));
+
+// Cache headers still correct with integrations on.
+const pdpCacheRes = await fetch(`${base}/p/rich-${runId}`);
+const adminCacheRes = await req("/admin/integrations");
+check("cache headers: PDP public, admin private no-store",
+  (pdpCacheRes.headers.get("cache-control") ?? "").includes("public") &&
+  (adminCacheRes.headers.get("cache-control") ?? "").includes("no-store"));
+
+// Email template HTML sanitised on save.
+await saveSettingsPartial({
+  email_template_body: `<p>Hi {{customer_name}},</p><p><strong>Your files:</strong></p><p>{{download_links}}</p><script>alert("mail-xss")</script>`,
+});
+const maskedMail = await (await req("/admin/api/settings")).json();
+check("delivery email HTML template sanitised on save",
+  maskedMail.email_template_body.includes("<strong>Your files:</strong>") &&
+  !maskedMail.email_template_body.includes("mail-xss"));
+
+// Backup includes pages/custom pixels, excludes GA4 secret; import dedupes.
+const backupE = JSON.parse(await (await req("/admin/data/export.json")).text());
+check("backup includes pages + custom pixels + image metadata, no GA4 secret",
+  Array.isArray(backupE.pages) && backupE.pages.some((pg) => pg.slug === `about-${runId}`) &&
+  Array.isArray(backupE.custom_pixels) && backupE.custom_pixels.length >= 2 &&
+  Array.isArray(backupE.product_images) &&
+  !("ga4_api_secret" in backupE.settings) &&
+  !("meta_capi_token" in backupE.settings));
+const importE = await doImport(backupE);
+check("backup re-import dedupes custom pixels, upserts pages",
+  importE.json.counts.customPixelsCreated === 0 &&
+  importE.json.counts.pagesUpserted >= 1,
+  JSON.stringify(importE.json.counts));
+
+// Audit trail for milestone E actions.
+const auditE = await (await req("/admin/security/audit")).text();
+check("audit log records integrations/custom code/page/pixel/gallery changes",
+  ["integrations_saved", "custom_code_changed", "page_created",
+   "custom_pixel_created", "product_images_added"]
+    .every((action) => auditE.includes(action)));
+
+
+// Rate limiting: deterministic 429 on the download limiter, isolated
+// to a fake client IP so it cannot poison other checks.
+let rateLimitedAt = -1;
+for (let i = 0; i < 70; i++) {
+  const res = await fetch(`${base}/download/${"a".repeat(64)}`, {
+    redirect: "manual",
+    headers: { "cf-connecting-ip": "203.0.113.99" },
+  });
+  await res.text();
+  if (res.status === 429) { rateLimitedAt = i; break; }
+}
+check("download rate limiter returns 429 after limit",
+  rateLimitedAt >= 0 && rateLimitedAt <= 65, `429 at request ${rateLimitedAt + 1}`);
 
 console.log(failures === 0 ? "\nAll smoke checks passed." : `\n${failures} check(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);

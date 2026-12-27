@@ -12,11 +12,12 @@ export interface Env {
 export interface AdminUser {
   id: string;
   email: string;
+  sessionId?: string; // hashed session id of the current session
 }
 
 export type AppEnv = {
   Bindings: Env;
-  Variables: { admin?: AdminUser };
+  Variables: { admin?: AdminUser; nonce?: string; csrfToken?: string };
 };
 
 export function esc(s: string): string {
@@ -27,14 +28,25 @@ export function esc(s: string): string {
     .replaceAll('"', "&quot;");
 }
 
+// Shelfstack stores money as integer hundredths of the currency unit
+// for every currency. Zero-decimal currencies (JPY, KRW, ...) have no
+// minor unit at the gateway: Stripe expects whole units there, so the
+// conversion happens at the gateway boundary (see lib/stripe.ts) and
+// display formatting drops the fraction here.
+export const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF",
+  "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+
 export function fmtMoney(minor: number, currency: string): string {
+  const value = minor / 100;
   try {
     return new Intl.NumberFormat("en-US", {
       style: "currency",
       currency,
-    }).format(minor / 100);
+    }).format(value);
   } catch {
-    return `${currency} ${(minor / 100).toFixed(2)}`;
+    return `${currency} ${value.toFixed(ZERO_DECIMAL_CURRENCIES.has(currency) ? 0 : 2)}`;
   }
 }
 
@@ -143,7 +155,14 @@ export const SECRET_SETTING_KEYS = new Set([
   "razorpay_key_secret",
   "razorpay_webhook_secret",
   "meta_capi_token",
+  "ga4_api_secret",
   "zeptomail_webhook_secret",
+  "turnstile_secret",
+  "stripe_secret_key",
+  "stripe_webhook_secret",
+  "phonepe_salt_key",
+  "phonepe_client_secret",
+  "phonepe_webhook_password",
 ]);
 
 async function encryptionKey(master: string): Promise<CryptoKey> {
@@ -215,7 +234,31 @@ export async function getSettings(
   keys: string[],
 ): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  for (const key of keys) out[key] = (await getSetting(env, key)) ?? "";
+  for (const key of keys) out[key] = "";
+  if (!keys.length) return out;
+  // D1 caps bound variables at 100 per statement; chunk large key sets.
+  const allRows: Array<{ key: string; value: string }> = [];
+  for (let i = 0; i < keys.length; i += 50) {
+    const chunk = keys.slice(i, i + 50);
+    const placeholders = chunk.map(() => "?").join(",");
+    const rows = await env.DB.prepare(
+      `SELECT key, value FROM settings WHERE key IN (${placeholders})`,
+    )
+      .bind(...chunk)
+      .all<{ key: string; value: string }>();
+    allRows.push(...rows.results);
+  }
+  for (const row of allRows) {
+    if (SECRET_SETTING_KEYS.has(row.key)) {
+      try {
+        out[row.key] = await decryptSecret(env.MASTER_ENCRYPTION_KEY, row.value);
+      } catch {
+        out[row.key] = "";
+      }
+    } else {
+      out[row.key] = row.value;
+    }
+  }
   return out;
 }
 
@@ -259,6 +302,7 @@ export function parseCookies(header: string | undefined): Record<string, string>
 export async function createSession(
   env: Env,
   adminUserId: string,
+  meta: { ipHash?: string; userAgent?: string } = {},
 ): Promise<string> {
   const token = randomToken(32);
   const tokenHash = await sha256Hex(token);
@@ -267,9 +311,16 @@ export async function createSession(
     .replace("T", " ")
     .slice(0, 19);
   await env.DB.prepare(
-    "INSERT INTO sessions (id, admin_user_id, expires_at) VALUES (?, ?, ?)",
+    `INSERT INTO sessions (id, admin_user_id, expires_at, ip_hash, user_agent, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'))`,
   )
-    .bind(tokenHash, adminUserId, expires)
+    .bind(
+      tokenHash,
+      adminUserId,
+      expires,
+      meta.ipHash ?? "",
+      (meta.userAgent ?? "").slice(0, 300),
+    )
     .run();
   return token;
 }
@@ -282,12 +333,23 @@ export async function sessionAdmin(
   if (!token) return null;
   const tokenHash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    `SELECT a.id AS id, a.email AS email FROM sessions s
+    `SELECT a.id AS id, a.email AS email, s.id AS sessionId FROM sessions s
      JOIN admin_users a ON a.id = s.admin_user_id
      WHERE s.id = ? AND s.expires_at > datetime('now')`,
   )
     .bind(tokenHash)
     .first<AdminUser>();
+  if (row) {
+    // Throttled last-seen touch for the session list (max one write
+    // per session per 5 minutes).
+    await env.DB.prepare(
+      `UPDATE sessions SET last_seen_at = datetime('now')
+       WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at < datetime('now', '-5 minutes'))`,
+    )
+      .bind(tokenHash)
+      .run()
+      .catch(() => undefined);
+  }
   return row ?? null;
 }
 
@@ -330,13 +392,17 @@ export async function recordEvent(
     currency?: string;
     attribution?: Partial<Attribution>;
     meta?: Record<string, unknown>;
+    variant?: string;
+    device?: string;
+    path?: string;
   },
 ): Promise<void> {
   const a = event.attribution ?? {};
   await env.DB.prepare(
     `INSERT INTO events (id, event_type, session_id, product_id, order_id, ref,
-       utm_source, utm_medium, utm_campaign, value_minor, currency, meta_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       utm_source, utm_medium, utm_campaign, value_minor, currency, meta_json, variant,
+       device, path)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       crypto.randomUUID(),
@@ -351,6 +417,9 @@ export async function recordEvent(
       event.value_minor ?? null,
       event.currency ?? "",
       JSON.stringify(event.meta ?? {}),
+      event.variant === "A" || event.variant === "B" ? event.variant : "",
+      (event.device ?? "").slice(0, 20),
+      (event.path ?? "").slice(0, 300),
     )
     .run();
 }

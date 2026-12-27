@@ -34,20 +34,37 @@ Full guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ## What it does
 
-Phase 1 MVP + Milestone A policies & compliance (v0.2.1, private testing):
+Phase 1 MVP + Milestone A policies & compliance + Milestone B security &
+reliability + Milestone C funnel & gateways + Milestone D customization,
+speed & conversion + Milestone E editor, images, integrations &
+analytics (v0.5.0, private testing):
 
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
 - Order bump at checkout, charged in the same payment
 - Coupons (percent / fixed, expiry, redemption caps), totals recomputed server-side
-- Your own gateways: PayPal (Orders API, sandbox/live) and Razorpay (UPI/cards),
-  signature-verified webhooks, idempotent order completion
+- Your own gateways: PayPal (Orders API, sandbox/live), Razorpay (UPI/cards),
+  Stripe (hosted Checkout, saved card for one-click), PhonePe (INR, current
+  OAuth checkout + legacy salt flow); signature-verified webhooks,
+  idempotent order completion, gateway refunds (full/partial) from admin
+- Post-purchase funnel per product: upsell → downsell on decline → second
+  upsell → thank-you cross-sell, signed expiring links, one-click where the
+  gateway supports it (Stripe saved card, PayPal Vault opt-in, TEST),
+  prefilled second checkout otherwise, take-rate analytics
+- Bundles: own price, delivery grants for included products' files plus
+  bundle files, no bundle-in-bundle
+- Abandoned-checkout recovery: opt-in cron reminders with unsubscribe,
+  suppression/completed/anonymised exclusions, signed recovery links,
+  recovered-order attribution
+- A/B testing per product: sticky 50/50 variant B headline/price (the real
+  charged price), per-variant views/checkouts/purchases/revenue, promote
+  or stop from admin
 - Configurable email: ZeptoMail API, ZeptoMail SMTP, custom SMTP,
   Google Workspace SMTP; outbox with queue retries, suppression list,
   SPF/DKIM/DMARC checker, editable delivery template
 - First-party analytics with per-source and per-video revenue attribution
   (`?ref=` + UTM), Meta Pixel + Conversions API with deduplication
-- Admin: dashboard, products, orders (resend delivery, mark refunded),
+- Admin: dashboard, products, orders (resend delivery, gateway refunds),
   customers, coupons, analytics, settings with encrypted secrets
 - TEST gateway for local funnel testing (off by default, clearly labelled)
 - Editable policy pages (privacy, terms, refunds, digital delivery, cookies)
@@ -64,14 +81,81 @@ Phase 1 MVP + Milestone A policies & compliance (v0.2.1, private testing):
   see the tax note below
 - Accessibility: semantic landmarks, skip link, labelled forms, visible
   focus states, contrast-safe colours, product image alt text
+- Security: CSRF tokens on all admin actions, nonce CSP + security
+  headers (gateway-friendly), rate limiting, optional Cloudflare
+  Turnstile on checkout/login, TOTP two-factor authentication with
+  recovery codes, session list/revoke, full audit log
+- Backup & ops: one-click JSON export without secrets, orders/customers
+  CSV, idempotent products/coupons import, webhook log with replay,
+  order reconciliation, error log, extended health checks, checkout
+  idempotency keys
+- Theme editor: logo upload, brand colours with contrast warnings,
+  system font stacks (no external font requests), announcement bar,
+  tagline/footer, sanitised custom CSS, and custom JS behind an
+  explicit warning toggle (consent-gated, audit-logged; admin is never
+  themed, so you cannot lock yourself out)
+- Three PDP templates (classic / minimal / bold long-form) selectable
+  per product with admin preview links, plus per-product section
+  toggles (benefits / FAQ / guarantee / testimonials)
+- Testimonials manager: CRUD + reorder, star ratings, verified-buyer
+  badge, photo upload, product or store-wide, CSV import with
+  validation and dedupe, average-rating summary, and aggregateRating
+  structured data only from real reviews when you enable it. Nothing
+  is seeded — see the compliance note in Admin → Testimonials
+- Countdown timers: global and/or per product, fixed end time or
+  evergreen per-visitor duration (never/daily/every-visit reset),
+  announcement/PDP/sticky/checkout placements, expiry behaviour, and
+  an optional sale price that reverts server-side when a fixed timer
+  ends. No timer exists until you create one
+- Speed: edge caching (Cache API + stale-while-revalidate + ETag/304)
+  for home/PDP/policy/sitemap/robots with version-bump invalidation,
+  KV catalog cache, immutable media caching, preconnect only for
+  configured pixel/gateway domains, deferred gateway scripts, inline
+  critical CSS, lazy images with dimensions. Checkout, admin, account
+  and download pages are never shared-cached; A/B-variant and preview
+  pages bypass the cache
+- Conversion: sticky buy bar, trust badges for gateways you actually
+  configured, honest availability line, exit-intent coupon modal
+  (once per session, coupon must exist), recently-viewed cross-sell,
+  signed one-click reorder link in the delivery email, and real
+  paid-order social proof behind a threshold you set
+- SEO: per-product meta title/description, Open Graph/Twitter tags,
+  canonical URLs, sitemap.xml, editable robots.txt, Product JSON-LD
+  with the real charged price
+- WYSIWYG rich-text editor (no heavy framework) for product
+  descriptions, policy pages, custom pages and the delivery-email
+  template: toolbar, HTML-source toggle, paste cleanup, strict
+  server-side HTML sanitisation, plain-text back-compat, textarea
+  fallback without JavaScript
+- Custom pages (Admin → Pages): draft/published, footer links,
+  sitemap inclusion, per-page SEO meta
+- Image optimisation: in-browser compression/resize (canvas, WebP
+  where supported) with 400/800/1200w responsive variants in R2,
+  product image gallery (multiple images, reorder, per-image alt,
+  keyboard-accessible PDP gallery), srcset/sizes, CLS-safe
+  dimensions, lazy loading, OG variant, optional Cloudflare Image
+  Resizing with automatic fallback
+- Integrations (Admin → Integrations): GA4 with Consent Mode v2 +
+  ecommerce events + optional Measurement Protocol server purchases,
+  Search Console/Bing verification, Meta Pixel + CAPI (test event
+  code, advanced matching), GTM with dataLayer ecommerce, preset
+  TikTok/Pinterest/Snapchat/X pixels, custom code blocks
+  (head/body/footer, consent categories, warning + audit log) and
+  custom pixels (image/script, per-event, consent category), plus a
+  health panel with the last server purchase event per destination.
+  CSP allow-lists only configured domains; owner custom code is the
+  documented https: exception while enabled
+- Analytics upgrade: date-range picker, conversion funnel with
+  drop-off %, revenue-by-day SVG chart, traffic source/UTM table,
+  device split, top pages, CSV export, daily rollup via cron —
+  consented visitors only, as before
 
-Roadmap: one-click upsells/downsells, Stripe + PhonePe, abandoned-checkout
-recovery, Gmail API OAuth, A/B testing, more templates, affiliates.
+Roadmap: Gmail API OAuth, affiliates.
 
 ## Architecture
 
-One Cloudflare Worker per store: server-rendered storefront, Hono API,
-React admin, D1 database, R2 file storage, KV cache, Queues + Cron for
+One Cloudflare Worker per store: server-rendered storefront and admin,
+Hono API, D1 database, R2 file storage, KV cache, Queues + Cron for
 email and rollups. Designed to run inside Cloudflare's free tier;
 Workers Paid ($5/month) is the escape hatch if you outgrow it.
 

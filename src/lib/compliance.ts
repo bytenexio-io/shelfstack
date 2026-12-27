@@ -110,7 +110,7 @@ Product pages state the file format (for example PDF). Make sure your device can
     body: `${TEMPLATE_NOTICE}
 
 ## What we store on your device
-- Essential: nothing is required to browse or check out. Admin login uses a session cookie for the store owner only.
+- Essential / functional (stored only on your device, never sent to us for tracking): your consent choice, a countdown timer's start time if the store runs one, products you recently viewed on this device, and whether an offer popup was already shown this session. Admin login uses a session cookie for the store owner only.
 - With your consent: first-party analytics (a session identifier and campaign tags such as ref/UTM, stored in your browser) and, if the store has configured it, the Meta (Facebook) Pixel for measuring advertising.
 
 ## Consent

@@ -3,6 +3,224 @@
 All notable changes to Shelfstack are documented here. The project is in
 private development; versions are pre-1.0 and may change without notice.
 
+## 0.5.0 — Milestone E: WYSIWYG editor, image optimization, integrations, analytics
+
+- Rich-text editor (lightweight, no framework): product descriptions,
+  policy pages, custom pages and the delivery-email template get a
+  contenteditable toolbar (bold/italic/underline, H2/H3, lists,
+  links, image insert from uploaded media, blockquote, undo/redo),
+  HTML-source toggle, paste cleanup (styles/classes/Word junk) and
+  a textarea fallback without JavaScript. Server-side sanitisation
+  is a strict allowlist on save and render (no scripts, event
+  handlers, `javascript:` URLs or style/class attributes except
+  `text-align`); existing plain-text descriptions/policies keep
+  rendering as before. Rich email templates send HTML + plain text,
+  variables escaped after sanitisation.
+- Custom pages (Admin → Pages): draft/published, footer links,
+  sitemap inclusion, per-page SEO meta, rich-text body.
+- Image optimization: admin uploads compress/resize in-browser
+  (canvas, max 1600px, WebP where supported, original fallback) and
+  generate 400/800/1200w variants stored in R2 with the gallery row.
+  Product gallery: multiple images, reorder, per-image alt text,
+  delete; keyboard-accessible PDP gallery with thumbnails;
+  srcset/sizes on PDP and home, width/height CLS-safe markup, lazy
+  below the fold, `fetchpriority` hero, 1200w OG variant. Optional
+  Cloudflare Image Resizing (`/cdn-cgi/image/`) with automatic
+  fallback to R2 URLs. Legacy single-image products keep working.
+- Integrations (Admin → Integrations): GA4 Measurement ID with
+  Consent Mode v2 (denied defaults, update on accept) and
+  view_item/begin_checkout/add_payment_info/purchase events
+  (items/value/currency), optional encrypted Measurement Protocol
+  API secret for server purchases; Search Console + Bing
+  verification metas with sitemap-submission guidance; Meta Pixel
+  expanded (ViewContent/InitiateCheckout/AddPaymentInfo/Purchase,
+  CAPI dedup, test event code, consent-gated advanced matching);
+  GTM container with dataLayer ecommerce; preset TikTok/Pinterest/
+  Snapchat/X pixels with mapped standard events; custom code
+  head/body-start/footer (warning acknowledgement, audit log,
+  consent categories, inert until accept) and custom pixels
+  (image/script, per-event, consent category). Health panel shows
+  configured state and the last server purchase event per
+  destination. CSP allow-lists only configured integration domains;
+  owner custom code is the documented `https:` exception while
+  enabled — never `*`, never silent. Server events are
+  consent-gated and logged (not sent) in TEST MODE.
+- Analytics upgrade: date-range picker (presets + custom),
+  conversion funnel with drop-off %, revenue-by-day inline SVG
+  chart, traffic source/UTM table, device split (UA parsed at
+  ingestion), top pages, CSV export, daily rollup table via cron,
+  bounded queries. Consented visitors only, as before.
+- Backup export/import round-trips custom pages and custom pixels
+  (deduped), includes product image metadata; GA4/Meta secrets stay
+  excluded. Storefront event calls from body scripts are now queued
+  via head stubs and drained by the consent/integrations runtimes
+  (previously `__shelfstackTrack`/`__shelfstackPixel` calls in page
+  bodies ran before those functions were defined).
+- Migration `0007_milestone_e.sql`. Defaults: every integration
+  empty/off, custom code off, no custom pages or pixels.
+- Smoke suite extended from 250 to 307 checks (editor
+  markup, sanitisation injection tests, plain-text back-compat,
+  custom pages, gallery variants/srcset/reorder/alt/delete, CF
+  resizing fallback, GA4/GTM/preset/verification markup + CSP,
+  custom code ack/inert/exception, custom pixels, health log,
+  analytics range/funnel/chart/UTM/device/pages/CSV, backup).
+
+## 0.4.0 — Milestone D: customization, speed, conversion, testimonials, countdown
+
+- Theme editor (Admin → Theme): logo upload to R2, primary/accent/
+  background/text colours applied via CSS variables to storefront,
+  checkout and policies, contrast-ratio warnings (WCAG AA), system
+  font stacks (no external font dependency), announcement bar
+  text/link/toggle, store tagline, footer text. Admin stays unthemed
+  so a bad stylesheet cannot lock the owner out. Custom CSS is
+  sanitised on save and render (@import, scriptable url(),
+  expression(), behavior stripped) and audit-logged; custom JS sits
+  behind an explicit warning acknowledgement, is consent-gated,
+  never runs in admin, and is audit-logged.
+- PDP templates: classic (existing), minimal and bold long-form,
+  selectable per product with admin-only preview links (drafts
+  previewable, noindex). All templates share data, sections,
+  testimonials, countdown and theme. Per-product section toggles for
+  benefits/FAQ/guarantee/testimonials.
+- Testimonials manager (Admin → Testimonials): CRUD + reorder
+  (sort order, move up/down), name/location/stars/text/date,
+  product or store-wide association, photo/avatar upload,
+  verified-buyer badge, show/hide, CSV import with validation,
+  per-row error reporting and duplicate skipping. PDP + home display
+  with average-rating summary; aggregateRating JSON-LD only when
+  visible reviews exist AND the owner enables it. Compliance note in
+  admin + docs; no reviews are seeded.
+- Countdown timers (Admin → Countdowns): global and/or per product,
+  fixed end datetime or evergreen per-visitor duration with
+  never/daily/every-visit reset, announcement/PDP/sticky/checkout
+  placements, headline/subtext/colours, hide/message/restart expiry
+  (restart evergreen-only), optional sale-price tie-in that reverts
+  server-side after a fixed timer ends (evergreen behaviour
+  documented). Lightweight accessible timer JS, reserved space, no
+  per-second screen-reader announcements. Compliance note in admin
+  + docs; no countdown is seeded.
+- Speed/cache: Cache API edge caching with stale-while-revalidate
+  and ETag/304 for home/PDP/policy/sitemap/robots, version-bump
+  invalidation on product/settings/theme/policy/testimonial/
+  countdown/coupon change, KV catalog cache, immutable media
+  caching, preconnect/dns-prefetch only for configured pixel/gateway
+  domains, deferred gateway scripts, inline critical CSS, lazy
+  images with width/height and hero fetchpriority. Checkout/admin/
+  account/download/thank-you/funnel are never shared-cached;
+  A/B-variant and preview pages bypass (cache-safety rules for
+  consent, evergreen countdown, currency documented). PDP size and
+  inline-JS budgets asserted in smoke.
+- Conversion: sticky buy bar, trust/payment badges only for
+  configured gateways, honest availability line only when written,
+  exit-intent coupon modal (desktop mouseleave + mobile back/scroll
+  heuristics, once per session, coupon must exist), recently-viewed
+  cross-sell from localStorage, signed one-click reorder link in the
+  delivery email ({{reorder_url}}), real paid-order social proof
+  behind an owner threshold.
+- SEO: per-product meta title/description, Open Graph/Twitter tags,
+  canonical URLs, sitemap.xml with lastmod, editable robots.txt
+  (Worker-served via assets run_worker_first), Product JSON-LD with
+  the real effective price/availability.
+- Backup export/import round-trips testimonials, countdowns, theme
+  settings and product design fields (secrets still excluded).
+- Migration `0006_milestone_d.sql`. Defaults: classic template, all
+  sections on, announcement/exit-intent/social-proof/aggregate-
+  rating/custom-JS off, no testimonials, no countdowns.
+- Smoke suite extended from 180 to 250 checks (theme applies,
+  templates x3 + preview gating, testimonial create→PDP+rating+
+  JSON-LD gating, CSV import/dedupe, countdown fixed+evergreen+
+  expiry+sale-price revert, cache headers/HIT/ETag 304 + bypass,
+  exit-intent gating, sitemap/robots/OG/JSON-LD, budget assertions,
+  custom CSS sanitisation, reorder link).
+
+## 0.3.0 — Milestone C: funnel & gateways
+
+- Post-purchase funnel engine: per-product upsell (price override +
+  headline), downsell on decline, second upsell and thank-you
+  cross-sell behind signed expiring links (default 72h, also emailed).
+  One-click charge via Stripe saved card, PayPal Vault (opt-in) or the
+  TEST gateway; Razorpay/PhonePe (and missing saved instruments) fall
+  back to a prefilled second checkout. Funnel orders link to the
+  parent order with their step, get their own delivery grants/email,
+  and double-accept is idempotent. Analytics events
+  `upsell/downsell/upsell2/cross_sell` shown/accepted/declined with
+  take-rate stats in admin analytics.
+- Stripe adapter: hosted Checkout Session with customer creation and
+  `setup_future_usage=off_session` card saving (toggleable), saved
+  customer/payment-method references for one-click, manual
+  `Stripe-Signature` HMAC verification with timestamp tolerance,
+  refund API, zero-decimal currency conversion at the boundary.
+- PhonePe adapter (INR only): current Standard Checkout v2 OAuth flow
+  (token, create payment, status confirmation, refund, webhook
+  Authorization check + mandatory status verification) as primary,
+  legacy PG v1 base64 + `X-VERIFY` salt flow as fallback for older
+  merchants. Implemented from published docs; not yet live-tested
+  against a real merchant account.
+- Gateway refunds from the admin order page for PayPal, Razorpay,
+  Stripe, PhonePe and TEST: full or partial, refund ledger, audit log,
+  download grants revoked on full refund, mark-refunded-only retained
+  for dashboard refunds. Stripe dashboard refunds sync via webhook.
+- Bundles: product type with included products (multi-select), own
+  price/files, PDP included-items list, delivery grants expand to
+  included files; bundle-in-bundle prevented in admin and import.
+- Abandoned-checkout recovery (off by default): cron finder for unpaid
+  emailed sessions past a delay (default 1h), marketing-route emails
+  with unsubscribe, max reminders + spacing settings, never for
+  completed/anonymised/suppressed buyers, signed 7-day recovery links
+  resuming checkout, recovered-order attribution + analytics.
+- A/B testing per product: variant B headline and/or price, sticky
+  50/50 cookie, variant carried on events and orders, per-variant
+  views/checkouts/purchases/revenue in admin, promote-B / stop winner
+  selection. The variant price is the real charged price.
+- Backup/import round-trips funnel, bundle and A/B configuration by
+  product slug; saved-card/vault tokens are scrubbed from exports and
+  customer anonymisation. Health endpoint reports Stripe/PhonePe.
+- Migration `0005_milestone_c.sql`. New defaults: Stripe, PhonePe,
+  PayPal Vault and abandoned recovery off; Stripe save-card on when
+  Stripe is enabled; funnel links 72h.
+- Smoke suite extended to 180 checks (funnel flows, bundle delivery,
+  partial/full refunds, abandoned finder/spacing/cap/attribution, A/B
+  assignment/stats/promote, Stripe webhook valid/forged/stale, PhonePe
+  checksum + callback, secret masking).
+
+## 0.2.2 — Milestone B: security & data reliability
+
+- CSRF protection on every state-changing admin form/API: token bound
+  to the session (injected into forms + fetch calls), Origin/Referer
+  same-origin check as defence in depth, double-submit cookie on
+  login. Public checkout and signature-verified webhooks unchanged.
+- Strict CSP with per-request nonces (no `unsafe-inline` for scripts;
+  Razorpay/PayPal/Meta Pixel/Turnstile origins allow-listed) plus
+  HSTS, nosniff, Referrer-Policy, Permissions-Policy,
+  frame-ancestors and COOP/CORP. Documented exception:
+  `style-src-attr 'unsafe-inline'` for inline style attributes.
+- Rate limiting (D1 counters, hashed IPs) on setup, login, checkout
+  creation/quote, `/api/events`, downloads and unsubscribe, with
+  `429` + `Retry-After`.
+- Optional Cloudflare Turnstile on checkout + admin login (off by
+  default, secret encrypted, server-side siteverify, fail-closed;
+  enabling without both keys is rejected).
+- TOTP two-factor authentication for admin: setup with otpauth URL,
+  verify-before-enable, anti-replay, 8 single-use hashed recovery
+  codes, password+code to disable.
+- Admin → Security: session list (hashed IP/device/created/last-seen)
+  with revoke + revoke-others, and an audit-log viewer (setup,
+  logins, settings changes, refunds, anonymisation, 2FA, exports,
+  imports, replays).
+- Admin → Backup: one-click JSON export (products, orders, customers,
+  coupons, policies, settings — never secrets), orders/customers CSV,
+  and idempotent products/coupons import by slug/code with counts.
+- Admin → Ops: webhook log with replay of verified payloads
+  (idempotent), order reconciliation (stale pending orders,
+  payment-amount mismatches), structured error log viewer.
+- Extended `/api/health` (migration level, email/payment/Turnstile
+  configured flags), checkout idempotency keys (duplicate returns the
+  same order; conflicting reuse is a 409), timeouts on outbound
+  gateway/email/captcha calls, cron cleanup of rate-limit,
+  idempotency and error-log rows.
+- Migration `0004_milestone_b.sql`; existing installs upgrade in
+  place, 2FA/Turnstile default off.
+
 ## 0.2.1 — Milestone A: policies & compliance
 
 - Editable policy pages (Privacy, Terms, Refund, Digital Delivery,
