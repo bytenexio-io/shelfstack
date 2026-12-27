@@ -193,7 +193,7 @@ export function galleryHtml(
   opts: { title: string; cfResizing: boolean },
 ): string {
   if (!images.length) {
-    return `<div class="card" style="aspect-ratio:4/3;display:flex;align-items:center;justify-content:center;font-size:64px" aria-hidden="true">📘</div>`;
+    return `<div class="card" style="aspect-ratio:4/3;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:linear-gradient(150deg,var(--ss-warn-bg,#FBF0DC),var(--ss-surface,#FFFDF8));color:var(--ss-accent,#92400E)" aria-hidden="true"><svg width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.7A1.7 1.7 0 0 0 5 19.7z"/><path d="M5 18V4.5M19 18v3H6.5A1.5 1.5 0 0 1 5 19.5"/></svg><span style="font-family:Georgia,serif;font-size:19px;color:var(--ss-text,#1C1917);padding:0 24px;text-align:center">${esc(opts.title)}</span></div>`;
   }
   const main = images[0];
   const mainHtml = productImageHtml(main, {

@@ -17,7 +17,7 @@
     "run_worker_first": ["/robots.txt"]
   },
   "vars": {
-    "APP_VERSION": "0.10.0"
+    "APP_VERSION": "0.11.0"
   },
   "secrets": {
     "required": ["MASTER_ENCRYPTION_KEY"]

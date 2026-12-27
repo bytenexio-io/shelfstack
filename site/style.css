@@ -1,4 +1,4 @@
-:root{--bg:#faf9f7;--surface:#fff;--text:#1c1917;--muted:#57534e;--accent:#92400e;--border:#e7e5e4;--code:#f5f5f4;--warn-bg:#fffbeb;--warn-border:#b45309;--ok-bg:#ecfdf5}
+:root{--bg:#FAF7F0;--surface:#FFFDF8;--text:#1C1917;--muted:#5C554B;--accent:#92400E;--amber:#F59E0B;--border:#E7DFD2;--code:#F1EBDD;--warn-bg:#FBF0DC;--warn-border:#92400E;--ok-bg:#EFF4E2}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}
 a{color:var(--accent)}
@@ -7,7 +7,7 @@ a:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-off
 .skip-link:focus{left:0;color:#fff}
 header.site{background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
 header.site .bar{max-width:1180px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;gap:16px;justify-content:space-between}
-.logo{font-weight:800;font-size:20px;color:var(--text);text-decoration:none}
+.logo{font-weight:700;font-size:20px;color:var(--text);text-decoration:none;letter-spacing:-.02em;text-transform:lowercase;display:inline-flex;align-items:center;gap:9px}
 .logo span{color:var(--accent)}
 .badge{display:inline-block;padding:2px 10px;border-radius:999px;background:var(--ok-bg);color:#065f46;font-size:13px;font-weight:600}
 .badge.warn{background:var(--warn-bg);color:#92400e}
@@ -17,9 +17,9 @@ nav.side{position:sticky;top:76px}
 nav.side ul{list-style:none;margin:0;padding:0}
 nav.side a{display:block;padding:7px 12px;border-radius:10px;color:var(--text);text-decoration:none;font-size:15px}
 nav.side a:hover{background:var(--code)}
-nav.side a.active{background:#1c1917;color:#fff;font-weight:600}
+nav.side a.active{background:#E4DAC4;color:var(--text);font-weight:700;box-shadow:inset 3px 0 0 var(--amber)}
 main{min-width:0}
-main h1{font-size:34px;line-height:1.2;margin:0 0 12px}
+main h1{font-family:Georgia,"Times New Roman",serif;font-weight:600;font-size:38px;line-height:1.15;margin:0 0 12px;letter-spacing:-.01em}
 main h2{font-size:24px;margin:34px 0 10px}
 main h3{font-size:18px;margin:24px 0 8px}
 .lede{font-size:18px;color:var(--muted)}
@@ -53,3 +53,5 @@ footer.site{border-top:1px solid var(--border);padding:28px 20px;text-align:cent
   nav.side{display:none;position:static}
   nav.side.open{display:block}
 }
+
+@media (prefers-color-scheme:dark){:root{--bg:#171410;--surface:#211D17;--text:#F3EDE1;--muted:#B7AC9B;--accent:#E8A15C;--border:#38312A;--code:#2A241C;--warn-bg:#3A2C14;--ok-bg:#26331A}nav.side a.active{background:#33291B}pre{background:#100D0A}}

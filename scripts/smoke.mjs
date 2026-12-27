@@ -263,7 +263,7 @@ check("security headers present (nosniff, frame, referrer, permissions)",
 const health2 = await (await req("/api/health", { auth: false })).json();
 check("extended health: migration level + configured summary, no secrets",
   health2.ok === true && String(health2.migrationLevel).includes("0011") &&
-  health2.version === "0.10.0" &&
+  health2.version === "0.11.0" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -344,12 +344,19 @@ check("consent banner present with accept/decline, pixel gated behind consent",
   home.includes('id="shelfstack-consent"') && home.includes("shelfstack-consent-accept") &&
   home.includes("shelfstack-consent-decline") && home.includes("__shelfstackPixel") &&
   home.includes("if (consentAccepted()) loadPixel();"));
+const cssAssetPath = home.match(/href="(\/assets\/shelfstack\.css\?v=[^"]+)"/)?.[1] ?? "";
+const cssAssetRes = cssAssetPath ? await req(cssAssetPath, { auth: false }) : null;
+const cssAsset = cssAssetRes ? await cssAssetRes.text() : "";
 check("accessibility: skip link, main landmark, focus-visible styles",
-  home.includes('class="skip-link"') && home.includes('id="main"') && home.includes(":focus-visible"));
+  home.includes('class="skip-link"') && home.includes('id="main"') && cssAsset.includes(":focus-visible"));
+check("versioned stylesheet asset: immutable cache + design tokens",
+  cssAssetRes?.status === 200 &&
+  (cssAssetRes.headers.get("cache-control") ?? "").includes("immutable") &&
+  cssAsset.includes("--paper:#FAF7F0") && cssAsset.includes(".admin-bottom-nav"));
 const pdpRes = await req(`/p/cookbook-${runId}?ref=smoke-reel`, { auth: false });
 const pdp = await pdpRes.text();
 check("PDP renders price, sale, benefits, FAQ, guarantee",
-  pdpRes.status === 200 && pdp.includes("$14.99") && pdp.includes("SAVE 25%") &&
+  pdpRes.status === 200 && pdp.includes("$14.99") && pdp.includes("Save 25%") &&
   pdp.includes("Easy recipes") && pdp.includes("Format?") && pdp.includes("money-back"));
 check("PDP uses product image alt text",
   pdp.includes('alt="Cover of the smoke cookbook with a bowl of soup"'));
@@ -522,7 +529,7 @@ check("repeat completion is idempotent", completeAgain.status === 302);
 // Admin: order detail, analytics attribution, dashboard
 const orderPage = await (await req(`/admin/orders/${create.orderId}`)).text();
 check("order detail shows paid, bump item, email outbox",
-  orderPage.includes("paid") && orderPage.includes("bump") && orderPage.includes("Emails"));
+  orderPage.includes("Paid") && orderPage.includes("bump") && orderPage.includes("Emails"));
 check("order records terms acceptance (version+hash), tax and consent",
   orderPage.includes("Terms: accepted") && orderPage.includes("policy v1") &&
   orderPage.includes("hash ") && orderPage.includes("GST (10%, included in prices)") &&
@@ -576,7 +583,7 @@ check("unsubscribe POST confirms", unsubPost.status === 200 && (await unsubPost.
 await req(`/admin/orders/${create.orderId}/resend`, { method: "POST" });
 const orderAfterUnsub = await (await req(`/admin/orders/${create.orderId}`)).text();
 check("suppression integration: email to unsubscribed address is suppressed",
-  orderAfterUnsub.includes("suppressed"));
+  orderAfterUnsub.includes("Suppressed"));
 
 // Anonymisation: scrubbed everywhere, totals retained
 const anon = await req(`/admin/customers/${custMatch[1]}/anonymise`, { method: "POST" });
@@ -947,7 +954,7 @@ const ordersAfterAccept = await (await req("/admin/orders")).text();
 const childOrderId = ordersAfterAccept.match(/\/admin\/orders\/([0-9a-f-]{36})/)?.[1] ?? "";
 const childPage = await (await req(`/admin/orders/${childOrderId}`)).text();
 check("upsell child order is paid, linked to parent, delivery email queued",
-  childPage.includes("paid") && childPage.includes("Funnel add-on (upsell)") &&
+  childPage.includes("Paid") && childPage.includes("Funnel add-on (upsell)") &&
   childPage.includes("parent order") && childPage.includes("Emails"));
 const funnelPage2 = await (await req(afterAccept1, { auth: false })).text();
 check("after upsell accept, second upsell shows (downsell skipped)",
@@ -1036,10 +1043,13 @@ check("bundle thank-you delivers own + included files",
   bundleThankYou.includes(`bundle-${runId}.txt`) &&
   bundleThankYou.includes(`bundle-a-${runId}.txt`) &&
   bundleThankYou.includes(`bundle-b-${runId}.txt`));
-const compDl = bundleThankYou.match(new RegExp(`href="(?:https?://[^"]+)?(/download/[a-f0-9]+)"[^>]*>⬇ Download bundle-a-${runId}\\.txt`));
+const compDl = [...bundleThankYou.matchAll(/<a[^>]*href="(?:https?:\/\/[^"]+)?(\/download\/[a-f0-9]+)"[^>]*>([\s\S]*?)<\/a>/g)]
+  .find((m) => m[2].includes(`Download bundle-a-${runId}.txt`));
 const compDlRes = compDl ? await req(compDl[1], { auth: false }) : null;
+const compDlBody = compDlRes ? await compDlRes.text() : "";
 check("included product file downloads with correct content",
-  compDlRes?.status === 200 && (await compDlRes.text()) === "BUNDLE PART A CONTENT");
+  compDlRes?.status === 200 && compDlBody === "BUNDLE PART A CONTENT",
+  `href ${compDl?.[1] ?? "none"} status ${compDlRes?.status} body ${JSON.stringify(compDlBody.slice(0, 60))}`);
 const nestedBundle = await createProduct({
   title: `Nested Bundle ${runId}`, slug: `nested-${runId}`,
   description: "Should be rejected.", price: "29.99", currency: "USD", status: "active",
@@ -1078,7 +1088,7 @@ const fullRefund = await req(`/admin/orders/${refundBuy.create.orderId}/refund`,
 });
 const orderAfterFull = await (await req(`/admin/orders/${refundBuy.create.orderId}`)).text();
 check("full refund flips order to refunded",
-  fullRefund.status === 302 && orderAfterFull.includes("refunded") &&
+  fullRefund.status === 302 && orderAfterFull.includes("Refunded") &&
   orderAfterFull.includes("$9.99"));
 const dlAfterFull = await req(refundDl, { auth: false });
 check("download revoked after full refund", dlAfterFull.status === 403);
@@ -1299,7 +1309,7 @@ const stripeHook = await req("/webhooks/stripe", {
 check("valid stripe webhook accepted", stripeHook.status === 200);
 const stripeOrderPage = await (await req(`/admin/orders/${stripePending.orderId}`)).text();
 check("stripe webhook completes order and saves card reference",
-  stripeOrderPage.includes("paid") && stripeOrderPage.includes("stripe") &&
+  stripeOrderPage.includes("Paid") && stripeOrderPage.includes("stripe") &&
   stripeOrderPage.includes("Saved card on file"));
 
 // PhonePe v1 checksum construction + signed callback completion.
@@ -1349,7 +1359,7 @@ const phonepeHook = await req("/webhooks/phonepe", {
 check("valid phonepe callback accepted", phonepeHook.status === 200, `order ${phonepeOrderNumber}`);
 const phonepeOrderPage = await (await req(`/admin/orders/${phonepePending.orderId}`)).text();
 check("phonepe callback completes the INR order",
-  phonepeOrderPage.includes("paid") && phonepeOrderPage.includes("phonepe"));
+  phonepeOrderPage.includes("Paid") && phonepeOrderPage.includes("phonepe"));
 
 // Backup still secret-free with new gateway credentials saved.
 const backup2Text = await (await req("/admin/data/export.json")).text();
@@ -1644,8 +1654,8 @@ const pdpCd = await (await fetch(`${base}/p/design-${runId}`)).text();
 check("fixed countdown markup: mode, ends-at, placements, accessible timer",
   pdpCd.includes("data-countdown") && pdpCd.includes('data-mode="fixed"') &&
   /data-ends-at="\d{13}"/.test(pdpCd) &&
-  pdpCd.includes('data-placement="pdp"') && pdpCd.includes('data-placement="sticky"') &&
-  pdpCd.includes('data-placement="announcement"') &&
+  pdpCd.includes('data-placement="pdp"') &&
+  (pdpCd.match(/data-placement=/g) ?? []).length === 1 &&
   pdpCd.includes('aria-live="off"') && pdpCd.includes(`Offer ends soon ${runId}`));
 check("countdown sale price is the displayed price (base struck through)",
   pdpCd.includes("$12.00") && pdpCd.includes('<span class="compare">$20.00</span>'));
@@ -1731,15 +1741,16 @@ check("second PDP request served from edge cache",
 const cache304 = await fetch(`${base}/p/design-${runId}`, {
   headers: { "if-none-match": pdpEtag },
 });
-check("PDP If-None-Match returns 304", cache304.status === 304);
+check("PDP If-None-Match never 304 (CSP nonce pairing bug)",
+  cache304.status === 200 && (await cache304.text()).includes("/assets/shelfstack.css?v="));
 const homeCache = await fetch(`${base}/`);
 await homeCache.text();
 const home304 = await fetch(`${base}/`, {
   headers: { "if-none-match": homeCache.headers.get("etag") ?? "" },
 });
-check("home cached with ETag/304",
+check("home cached with ETag; revalidation never 304",
   (homeCache.headers.get("cache-control") ?? "").includes("public") &&
-  home304.status === 304);
+  home304.status === 200);
 const policyCache = await fetch(`${base}/policies/privacy`);
 await policyCache.text();
 check("policy page cached + themed",
@@ -1781,7 +1792,7 @@ check("sitemap lists home, products, policies with lastmod",
 const sitemap304 = await fetch(`${base}/sitemap.xml`, {
   headers: { "if-none-match": sitemapRes.headers.get("etag") ?? "" },
 });
-check("sitemap ETag/304", sitemap304.status === 304);
+check("sitemap revalidation never 304", sitemap304.status === 200);
 const robots = await (await fetch(`${base}/robots.txt`)).text();
 check("robots.txt disallows admin/api and points at sitemap",
   robots.includes("Disallow: /admin") && robots.includes("Disallow: /api/") &&
@@ -3006,7 +3017,7 @@ async function freshDownloadPath(thankYouPath) {
 const settingsPageH = await (await req("/admin/settings")).text();
 check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
   settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
-  settingsPageH.includes("Shelfstack v0.10.0") &&
+  settingsPageH.includes("Shelfstack v0.11.0") &&
   settingsPageH.includes("shinchan1907/shelfstack") &&
   settingsPageH.includes("Workers Paid is recommended") &&
   settingsPageH.includes("Check for updates now"));
@@ -3204,10 +3215,10 @@ check("backup re-import preserves pdf_watermark_enabled",
 
 // ---------- Update notice ----------
 const healthH = await (await req("/api/health", { auth: false })).json();
-check("health reports current version 0.10.0", healthH.version === "0.10.0");
+check("health reports current version 0.11.0", healthH.version === "0.11.0");
 const adminHomeH = await (await req("/admin")).text();
 check("admin footer shows current version",
-  adminHomeH.includes("Shelfstack v0.10.0") && adminHomeH.includes("Check for updates"));
+  adminHomeH.includes("Shelfstack v0.11.0") && adminHomeH.includes("Check for updates"));
 
 async function updateCheck(body) {
   const res = await req("/admin/api/updates/check", {
@@ -3250,8 +3261,8 @@ check("tags fallback picks highest semver tag, ignores junk",
 const newerRel = await updateCheck({
   testPayload: {
     release: {
-      tag_name: "v0.11.0", name: "Next increment",
-      html_url: "https://example.com/releases/v0.11.0",
+      tag_name: "v0.12.0", name: "Next increment",
+      html_url: "https://example.com/releases/v0.12.0",
       body: "Changelog notes",
     },
   },
@@ -3259,20 +3270,20 @@ const newerRel = await updateCheck({
 check("injected newer release reports update available",
   newerRel.json.update?.status === "ok" &&
   newerRel.json.update?.updateAvailable === true &&
-  newerRel.json.update?.latestVersion === "0.11.0" &&
-  newerRel.json.update?.currentVersion === "0.10.0");
+  newerRel.json.update?.latestVersion === "0.12.0" &&
+  newerRel.json.update?.currentVersion === "0.11.0");
 const bannerPage = await (await req("/admin")).text();
 check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
-  bannerPage.includes("Shelfstack 0.11.0 is available") &&
-  bannerPage.includes("https://example.com/releases/v0.11.0") &&
+  bannerPage.includes("Shelfstack 0.12.0 is available") &&
+  bannerPage.includes("https://example.com/releases/v0.12.0") &&
   bannerPage.includes("Sync fork") &&
   bannerPage.includes("/admin/updates/dismiss"));
-await postForm("/admin/updates/dismiss", { version: "0.11.0" });
+await postForm("/admin/updates/dismiss", { version: "0.12.0" });
 const dismissedPage = await (await req("/admin")).text();
 const settingsDismissed = await (await req("/admin/settings")).text();
 check("dismiss hides banner for that version; settings still shows it dismissed",
-  !dismissedPage.includes("Shelfstack 0.11.0 is available") &&
-  settingsDismissed.includes("0.11.0 is available") &&
+  !dismissedPage.includes("Shelfstack 0.12.0 is available") &&
+  settingsDismissed.includes("0.12.0 is available") &&
   settingsDismissed.includes("dismissed"));
 
 // Check failure: settings-only "could not check", no banner.
@@ -3304,7 +3315,7 @@ await saveSettingsPartial({ test_mode: "1", _checkbox_test_mode: "1" });
 
 // Leave update state clean: latest == current, no dismissal.
 await updateCheck({
-  testPayload: { release: { tag_name: "v0.10.0", html_url: "https://example.com/releases/v0.10.0" } },
+  testPayload: { release: { tag_name: "v0.11.0", html_url: "https://example.com/releases/v0.11.0" } },
 });
 await saveSettingsPartial({ update_dismissed_version: "" });
 const cleanAdmin = await (await req("/admin")).text();
@@ -3741,6 +3752,108 @@ const checkoutUi = await (await req(`/checkout/cookbook-${runId}`, { auth: false
 check("checkout steps + summary card",
   checkoutUi.includes("steps") && checkoutUi.includes("summary-card"));
 check("no emoji trust badges on PDP", !pdpUi.includes("🔒") && !pdpUi.includes("⚡"));
+
+// ---------- v0.11.0 UI/UX overhaul v2 ----------
+check("command palette markup: trigger, dialog, all pages + actions",
+  dashUi.includes("data-cmdk-open") && dashUi.includes("data-cmdk-input") &&
+  (dashUi.match(/data-cmdk-item/g) ?? []).length >= 28 &&
+  dashUi.includes("New product") && dashUi.includes("Log out"));
+check("admin shell: light sidebar brand, mode pill, bottom nav",
+  dashUi.includes("admin-bottom-nav") && dashUi.includes("mode-pill") &&
+  dashUi.includes("shelfstack") && dashUi.includes("data-theme-toggle"));
+const darkUi = await (await req("/admin", { auth: false, headers: { cookie: cookie + "; shelfstack_admin_theme=dark" } })).text();
+check("dark theme cookie server-rendered with theme-color",
+  darkUi.includes('data-theme="dark"') && darkUi.includes('content="#171410"'));
+const lightUi = await (await req("/admin", { auth: false, headers: { cookie: cookie + "; shelfstack_admin_theme=light" } })).text();
+check("light theme cookie server-rendered",
+  lightUi.includes('data-theme="light"') && lightUi.includes('content="#FAF7F0"'));
+const dash7 = await (await req("/admin?days=7")).text();
+check("dashboard KPI band with delta, sparkline, period switch",
+  dash7.includes("kpi-band") && dash7.includes("kpi-delta") &&
+  dash7.includes("sparkline") && dash7.includes("/admin?days=90") &&
+  dash7.includes("Net revenue") && dash7.includes("Average order value"));
+check("dashboard chart has previous-period legend",
+  dashUi.includes("chart-legend") && dashUi.includes("Previous 30 days"));
+const prodSearch = await (await req(`/admin/products?q=cookbook-${runId}`)).text();
+const editorId = prodSearch.match(/\/admin\/products\/([0-9a-f-]{36})/)?.[1] ?? "";
+check("products search filter finds the smoke product", editorId !== "");
+const prodNoMatch = await (await req("/admin/products?q=zzz-no-such-product")).text();
+check("products empty state on no match", prodNoMatch.includes("No products match"));
+const ordersPaid = await (await req("/admin/orders?status=paid")).text();
+check("orders status filter + pagination counts",
+  ordersPaid.includes("Showing") && ordersPaid.includes("table-cards"));
+const customersSearch = await (await req("/admin/customers?q=example")).text();
+check("customers search renders", customersSearch.includes("Search customers"));
+const editorUi = editorId ? await (await req(`/admin/products/${editorId}`)).text() : "";
+check("product editor rail: status seg, slug copy, SEO preview, adv sections",
+  editorUi.includes("editor-rail") && editorUi.includes("slug-field") &&
+  editorUi.includes("seo-preview") && editorUi.includes('class="adv"') &&
+  editorUi.includes("data-dirty-bar") && editorUi.includes('name="status"'));
+check("settings subnav covers all sections + secret status + danger zone",
+  ["#razorpay", "#stripe", "#phonepe", "#funnel", "#meta", "#turnstile", "#watermark", "#updates", "#danger"]
+    .every((a) => settingsUi.includes(a)) &&
+  settingsUi.includes("secret-status") && settingsUi.includes("data-secret-show"));
+check("home creator head + price pill + whole-card links",
+  homeUi.includes("creator-head") && homeUi.includes("price-pill") &&
+  homeUi.includes("product-card"));
+check("PDP mobile-first order, spec rows, closing CTA, sticky buy",
+  pdpUi.indexOf('<div class="pdp-mobile-head">') > -1 &&
+  pdpUi.indexOf('<div class="pdp-mobile-head">') < pdpUi.indexOf('<div class="pdp-media">') &&
+  pdpUi.includes("spec-rows") && pdpUi.includes("closing-cta") &&
+  pdpUi.includes("data-sticky-buy"));
+check("PDP countdown single in-page placement",
+  (pdpUi.match(/data-placement=/g) ?? []).length <= 1,
+  `placements ${(pdpUi.match(/data-placement=/g) ?? []).length}`);
+check("checkout server totals, payment cards, coupon, mobile summary",
+  checkoutUi.includes("data-total-due") && checkoutUi.includes("Total due") &&
+  !checkoutUi.includes("Calculating your total") &&
+  checkoutUi.includes("pay-methods") && checkoutUi.includes("coupon-box") &&
+  checkoutUi.includes("mobile-summary") && checkoutUi.includes("checkout-sticky-pay") &&
+  checkoutUi.includes('inputmode="email"'));
+const resendBad = await req("/thank-you/nope/resend?exp=1&sig=bad", { auth: false, method: "POST" });
+await resendBad.text();
+check("thank-you resend rejects bad signature", resendBad.status === 403);
+const cssBytes = cssAsset.length;
+const jsBytes = [...dashUi.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
+  .reduce((sum, m) => sum + m[1].length, 0);
+check("admin CSS budget", cssBytes > 0 && cssBytes < 85000, `css ${cssBytes} bytes`);
+check("admin inline JS budget", jsBytes > 0 && jsBytes < 34000, `js ${jsBytes} bytes`);
+const pdpCssBytes = cssAsset.length;
+check("PDP links versioned stylesheet (no inline base CSS)",
+  pdpUi.includes("/assets/shelfstack.css?v=") && !pdpUi.includes(".admin-bottom-nav{"));
+check("storefront CSS budget", pdpCssBytes > 0 && pdpCssBytes < 85000, `css ${pdpCssBytes} bytes`);
+const emojiRe = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+// Regression (27 Dec): unstyled PDP after admin save. Root cause was
+// ETag 304 revalidation pairing a fresh CSP nonce header with the
+// cached body (old nonce), blocking inline styles.
+await saveSettingsPartial({ store_name: "Smoke Store" });
+const pdpAfterSaveRes = await req(`/p/cookbook-${runId}`, { auth: false });
+const pdpAfterSave = await pdpAfterSaveRes.text();
+const pdpEtag2 = pdpAfterSaveRes.headers.get("etag") ?? "";
+check("PDP styled after admin save: stylesheet link + cache headers",
+  pdpAfterSaveRes.status === 200 &&
+  pdpAfterSave.includes("/assets/shelfstack.css?v=") &&
+  pdpAfterSave.includes("buy-box") &&
+  (pdpAfterSaveRes.headers.get("cache-control") ?? "").includes("public"));
+const pdpRevalRes = await req(`/p/cookbook-${runId}`, {
+  auth: false, headers: { "if-none-match": pdpEtag2 },
+});
+const pdpReval = await pdpRevalRes.text();
+const cspNonceMatch = (pdpRevalRes.headers.get("content-security-policy") ?? "")
+  .match(/style-src[^;]*'nonce-([^']+)'/);
+const styleNonces = [...pdpReval.matchAll(/<style nonce="([^"]+)"/g)].map((m) => m[1]);
+check("PDP revalidation never 304; style nonces match CSP nonce",
+  pdpRevalRes.status === 200 && pdpReval.length > 1000 &&
+  styleNonces.every((n) => n === cspNonceMatch?.[1]),
+  `status ${pdpRevalRes.status} etag ${pdpEtag2}`);
+const homeAfterSave = await (await req("/", { auth: false })).text();
+const checkoutAfterSave = await (await req(`/checkout/cookbook-${runId}`, { auth: false })).text();
+check("home + checkout styled after admin save",
+  homeAfterSave.includes("/assets/shelfstack.css?v=") &&
+  checkoutAfterSave.includes("/assets/shelfstack.css?v="));
+check("no emoji in key pages",
+  ![dashUi, settingsUi, homeUi, pdpUi, checkoutUi, editorUi].some((html) => emojiRe.test(html)));
+
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

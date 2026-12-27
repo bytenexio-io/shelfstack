@@ -18,7 +18,7 @@ import {
   securityHeaders,
   turnstileConfig,
 } from "./lib/security";
-import { passwordField, simplePage } from "./lib/html";
+import { BASE_CSS, CSS_VERSION, passwordField, simplePage } from "./lib/html";
 import { processOutboxMessage } from "./lib/email";
 import { processWatermarkJob, runWatermarkSweep } from "./lib/watermark";
 import {
@@ -125,7 +125,57 @@ app.use("*", async (c, next) => {
         // Banner is best-effort; never break pages for it.
       }
     }
+    if (c.req.path.startsWith("/admin")) {
+      // v0.11 admin theme: tri-state cookie, server-rendered so there
+      // is no flash of the wrong theme. theme-color follows suit.
+      const themeCookie = (c.req.header("cookie") ?? "").match(
+        /(?:^|; )shelfstack_admin_theme=(system|light|dark)/,
+      )?.[1] ?? "system";
+      html = html.replace('data-theme="system"', `data-theme="${themeCookie}"`);
+      if (themeCookie === "dark") {
+        html = html.replace(
+          '<meta name="theme-color" content="#FAF7F0">',
+          '<meta name="theme-color" content="#171410">',
+        );
+      }
+    }
     if (c.req.path.startsWith("/admin") && c.req.path !== "/admin/login") {
+      // Live/Test mode pill + cheap nav badges (pending orders,
+      // setup-incomplete dot), injected per request like the demo
+      // banner so every admin page carries them.
+      try {
+        const shellSettings = await getSettings(c.env, [
+          "test_mode", "email_from_address",
+          "paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled",
+        ]);
+        const testMode = shellSettings.test_mode === "1";
+        html = html.replace(
+          "<!--ss-mode-pill-->",
+          `<span class="mode-pill${testMode ? " test" : ""}" title="${testMode ? "Test mode: no real money moves" : "Live store"}"><span class="dot" aria-hidden="true"></span>${testMode ? "Test" : "Live"}</span>`,
+        );
+        const pending = await c.env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM orders WHERE status = 'pending'",
+        ).first<{ n: number }>().catch(() => null);
+        if (pending && pending.n > 0) {
+          html = html.replace(
+            '<span data-nav-badge="orders"></span>',
+            `<span class="nav-badge" aria-label="${pending.n} pending orders">${pending.n > 99 ? "99+" : pending.n}</span>`,
+          );
+        }
+        const setupIncomplete =
+          !shellSettings.email_from_address ||
+          !["paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled"].some(
+            (k) => shellSettings[k] === "1",
+          );
+        if (setupIncomplete) {
+          html = html.replace(
+            '<span data-nav-badge="settings"></span>',
+            '<span class="nav-dot" aria-label="Setup incomplete"></span>',
+          );
+        }
+      } catch {
+        // Shell chrome is best-effort; never break admin pages for it.
+      }
       // Update banner (from the KV cache only — no network on page
       // loads) + version footer. A stale cache refreshes in the
       // background, at most once a day.
@@ -175,7 +225,7 @@ app.use("*", async (c, next) => {
 // (except health + the wizard itself).
 app.use("*", async (c, next) => {
   const path = c.req.path;
-  if (path === "/api/health" || path === "/setup" || path === "/api/setup") {
+  if (path === "/api/health" || path === "/setup" || path === "/api/setup" || path === "/assets/shelfstack.css") {
     return next();
   }
   try {
@@ -188,6 +238,22 @@ app.use("*", async (c, next) => {
     return c.redirect("/setup");
   }
   return next();
+});
+
+
+// Versioned base stylesheet (see lib/html.ts CSS_VERSION). Immutable
+// when the version matches the deployed CSS; a stale version gets a
+// short cache so an old tab recovers after a deploy.
+app.get("/assets/shelfstack.css", (c) => {
+  const version = c.req.query("v") ?? "";
+  c.header("Content-Type", "text/css; charset=utf-8");
+  c.header(
+    "Cache-Control",
+    version === CSS_VERSION
+      ? "public, max-age=31536000, immutable"
+      : "public, max-age=300",
+  );
+  return c.body(BASE_CSS);
 });
 
 app.get("/api/health", async (c) => {

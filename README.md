@@ -40,8 +40,11 @@ speed & conversion + Milestone E editor, images, integrations &
 analytics + Increment F geo/PPP pricing & license keys +
 Increment G lead magnet funnel + Increment H PDF watermark &
 update notice + Increment I docs site, demo store, REST API &
-outbound webhooks (v0.10.0):
+outbound webhooks (v0.11.0):
 
+- Shopify-calibre admin (Cmd+K palette, dark mode, KPI dashboard
+  with period deltas, mobile bottom nav) and a creator-store
+  storefront — see `docs/UI-AUDIT-V2.md` for the design language
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
 - Order bump at checkout, charged in the same payment
@@ -140,7 +143,7 @@ outbound webhooks (v0.10.0):
   announcement/PDP/sticky/checkout placements, expiry behaviour, and
   an optional sale price that reverts server-side when a fixed timer
   ends. No timer exists until you create one
-- Speed: edge caching (Cache API + stale-while-revalidate + ETag/304)
+- Speed: edge caching (Cache API + stale-while-revalidate; versioned immutable CSS asset)
   for home/PDP/policy/sitemap/robots with version-bump invalidation,
   KV catalog cache, immutable media caching, preconnect only for
   configured pixel/gateway domains, deferred gateway scripts, inline

@@ -20,6 +20,12 @@ export type AppEnv = {
   Variables: { admin?: AdminUser; nonce?: string; csrfToken?: string };
 };
 
+// Build marker for cached HTML: part of every edge-cache key so a
+// deploy orphans HTML rendered by the previous build (old markup /
+// stylesheet links) instead of serving it for the cache TTL.
+// Bump with every release, alongside package.json APP_VERSION.
+export const HTML_CACHE_BUILD = "0.11.0";
+
 export function esc(s: string): string {
   return s
     .replaceAll("&", "&amp;")

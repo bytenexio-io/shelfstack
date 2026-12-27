@@ -11,6 +11,7 @@ import {
   Env,
   esc,
   getSettings,
+  HTML_CACHE_BUILD,
   hmacSha256Hex,
   sha256Hex,
   timingSafeEqual,
@@ -318,7 +319,9 @@ export function ratingSummary(rows: TestimonialRow[]): RatingSummary {
 
 export function starsHtml(stars: number): string {
   const full = Math.max(0, Math.min(5, Math.round(stars)));
-  return `<span role="img" aria-label="${full} out of 5 stars" style="color:#b45309;letter-spacing:2px">${"★".repeat(full)}<span style="color:#d6d3d1">${"★".repeat(5 - full)}</span></span>`;
+  const star = (on: boolean) =>
+    `<svg class="${on ? "" : "off"}" viewBox="0 0 24 24" fill="${on ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>`;
+  return `<span class="stars" role="img" aria-label="${full} out of 5 stars">${star(true).repeat(full)}${star(false).repeat(5 - full)}</span>`;
 }
 
 export function testimonialsSectionHtml(
@@ -670,7 +673,7 @@ function edgeCache(): Cache | null {
 
 export function pageCacheKey(version: string, path: string): Request {
   return new Request(
-    `https://cache.shelfstack.internal/v${encodeURIComponent(version)}${path}`,
+    `https://cache.shelfstack.internal/b${HTML_CACHE_BUILD}/v${encodeURIComponent(version)}${path}`,
   );
 }
 

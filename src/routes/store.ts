@@ -13,7 +13,7 @@ import {
   sha256Hex,
   timingSafeEqual,
 } from "../lib/core";
-import { simplePage, storePage } from "../lib/html";
+import { emptyState, icon, simplePage, storePage } from "../lib/html";
 import { emitOrderEvent, emitWebhookEvent } from "../lib/outbound";
 import {
   computeTax,
@@ -294,10 +294,10 @@ async function announcementCountdown(
 }
 
 // Inline SVG icons (no emoji, no external assets) for trust signals.
-const ICON_LOCK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true" focusable="false" style="vertical-align:-2px;margin-right:5px"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>`;
-const ICON_BOLT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false" style="vertical-align:-2px;margin-right:5px"><path d="M13 2 4 14h6l-1 8 9-12h-6z"/></svg>`;
-const ICON_CHECK = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true" focusable="false" style="flex:none;margin-top:2px"><circle cx="12" cy="12" r="10" stroke-opacity=".45"/><path d="m8 12.5 2.5 2.5L16 9.5"/></svg>`;
-const ICON_SHIELD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true" focusable="false" style="vertical-align:-4px;margin-right:7px"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/><path d="m9 12 2 2 4-4"/></svg>`;
+const ICON_LOCK = icon("lock", 15);
+const ICON_BOLT = icon("bolt", 15);
+const ICON_CHECK = icon("check", 18);
+const ICON_SHIELD = icon("shield", 20);
 
 function trustBadgesHtml(
   gateways: Array<{ id: string; label: string }>,
@@ -314,19 +314,19 @@ function trustBadgesHtml(
     .filter((g) => labels[g.id])
     .map((g) => `<span>${labels[g.id]}</span>`)
     .join("");
-  return `<div class="trust-badges" aria-label="Payment options"><span>${ICON_LOCK}Secure checkout</span>${badges}<span>${ICON_BOLT}Instant delivery</span></div>`;
+  return `<div class="trust-badges" aria-label="Payment options"><span style="display:inline-flex;gap:6px;align-items:center">${ICON_LOCK}Secure checkout</span>${badges}<span style="display:inline-flex;gap:6px;align-items:center">${ICON_BOLT}Instant delivery</span></div>`;
 }
 
 // Rating summary shown beside the title when real testimonials exist.
 function ratingHtml(rating: { count: number; average: number }): string {
   if (!rating.count) return "";
-  return `<p style="margin:8px 0 4px">${starsHtml(Math.round(rating.average))} <strong>${rating.average.toFixed(1)} out of 5</strong> <span class="muted">from ${rating.count} review${rating.count === 1 ? "" : "s"}</span></p>`;
+  return `<p class="rating-line">${starsHtml(Math.round(rating.average))} <strong>${rating.average.toFixed(1)} out of 5</strong> <span class="muted">from ${rating.count} review${rating.count === 1 ? "" : "s"}</span></p>`;
 }
 
 // Checkout progress: 1 = details/payment, 3 = done (thank-you).
 function stepsHtml(current: 1 | 3): string {
   const step = (n: number, label: string) =>
-    `<li class="${n < current ? "done" : n === current ? "active" : ""}"${n === current ? ' aria-current="step"' : ""}><span class="step-n" aria-hidden="true">${n < current ? "&#10003;" : n}</span> ${label}</li>`;
+    `<li class="${n < current ? "done" : n === current ? "active" : ""}"${n === current ? ' aria-current="step"' : ""}><span class="step-n" aria-hidden="true">${n < current ? icon("check", 14) : n}</span> ${label}</li>`;
   return `<ol class="steps" aria-label="Checkout progress">${step(1, "Details")}${step(2, "Payment")}${step(3, "Done")}</ol>`;
 }
 
@@ -403,7 +403,6 @@ async function cachedResponse(
   },
 ): Promise<Response> {
   const contentType = opts.contentType ?? "text/html; charset=utf-8";
-  const ifNoneMatch = c.req.header("if-none-match") ?? "";
   if (opts.bypass) {
     const { body, setCookie } = await opts.render();
     return new Response(body, {
@@ -418,17 +417,12 @@ async function cachedResponse(
   const version = await cacheVersion(c.env);
   const hit = await edgeCacheGet(version, opts.path);
   if (hit) {
+    // Never answer If-None-Match with 304 for HTML: the 304 would
+    // carry a fresh CSP nonce header while the browser keeps the
+    // cached body with the old nonce, blocking inline styles and
+    // rendering the page unstyled. Always send the full body; the
+    // middleware rewrites nonces to match this response's CSP.
     const etag = hit.headers.get("etag") ?? "";
-    if (etag && ifNoneMatch.includes(etag)) {
-      return new Response(null, {
-        status: 304,
-        headers: {
-          ETag: etag,
-          "Cache-Control": PAGE_CACHE_CONTROL,
-          "X-Shelfstack-Cache": "HIT",
-        },
-      });
-    }
     const body = await hit.text();
     return new Response(body, {
       headers: {
@@ -454,17 +448,6 @@ async function cachedResponse(
       ? Math.max(5, Math.min(3600, Math.floor(ttlCapSeconds)))
       : 3600;
   await edgeCachePut(version, opts.path, body, etag, edgeTtl);
-  if (ifNoneMatch.includes(etag)) {
-    return new Response(null, {
-      status: 304,
-      headers: {
-        ETag: etag,
-        "Cache-Control": cacheControl,
-        "X-Shelfstack-Cache": "MISS",
-        ...(setCookie ? { "Set-Cookie": setCookie } : {}),
-      },
-    });
-  }
   return new Response(body, {
     headers: {
       "Content-Type": contentType,
@@ -515,7 +498,7 @@ function priceHtml(
   const cur = currency ?? p.currency;
   const sale =
     compare && compare > price
-      ? `<span class="compare">${fmtMoney(compare, cur)}</span><span class="sale">SAVE ${Math.round((1 - price / compare) * 100)}%</span><span class="muted" style="display:block;margin-top:4px">You save ${fmtMoney(compare - price, cur)}</span>`
+      ? `<span class="compare">${fmtMoney(compare, cur)}</span><span class="sale">Save ${Math.round((1 - price / compare) * 100)}%</span>`
       : "";
   return `<span class="price">${fmtMoney(price, cur)}</span>${sale}`;
 }
@@ -622,16 +605,29 @@ store.get("/", async (c) => {
               price < p.price_minor ? p.price_minor : p.compare_at_minor;
             const compare = scaledCompare(compareBase, price, resolved.priceMinor);
             const cover = firstImages.get(p.id);
-            return `<article class="product-card">
-        ${cover ? `<a href="/p/${esc(p.slug)}" aria-label="View ${esc(p.title)}">${productImageHtml(cover, { title: p.title, cfResizing: ch.cfResizing, sizes: "(max-width: 760px) 100vw, 520px", eager: index === 0, style: "width:100%;height:auto;border-radius:12px;aspect-ratio:4/3;object-fit:cover" })}</a>` : ""}
-        <div class="product-card-body">
-        <h3><a href="/p/${esc(p.slug)}" style="color:inherit;text-decoration:none">${esc(p.title)}</a></h3>
-        <p class="muted" style="line-height:1.6;margin:0 0 12px">${esc(richTextPlain(p.description, 140))}</p>
-        <div style="margin-top:auto">${priceHtml(p, resolved.priceMinor, compare, resolved.currency)}${taxNote(compliance)}</div>
-        ${p.availability_text ? `<p class="muted" style="margin:8px 0 0">${esc(p.availability_text)}</p>` : ""}
-        <p style="margin:8px 0 0"><a class="btn" style="width:100%" href="/p/${esc(p.slug)}" aria-label="View product: ${esc(p.title)}">View product</a></p>
+            const pricePill = `<span class="price-pill">${priceHtml(p, resolved.priceMinor, compare, resolved.currency)}</span>${taxNote(compliance)}`;
+            if (index === 0 && products.length > 1) {
+              return `<a class="card featured-card" href="/p/${esc(p.slug)}" aria-label="Featured product: ${esc(p.title)}">
+        <div class="fc-media">${cover ? productImageHtml(cover, { title: p.title, cfResizing: ch.cfResizing, sizes: "(max-width: 760px) 100vw, 620px", eager: true, style: "width:100%;height:100%;object-fit:cover;display:block" }) : ""}</div>
+        <div class="fc-body">
+        <span class="eyebrow">Featured</span>
+        <h3 class="display" style="margin:0;font-size:clamp(24px,3.4vw,34px);line-height:1.18">${esc(p.title)}</h3>
+        <p class="muted" style="line-height:1.65;margin:0">${esc(richTextPlain(p.description, 220))}</p>
+        <div>${pricePill}</div>
+        ${p.availability_text ? `<p class="muted" style="margin:0">${esc(p.availability_text)}</p>` : ""}
+        <span class="card-cta">View product ${icon("arrow", 16)}</span>
         </div>
-      </article>`;
+      </a>`;
+            }
+            return `<a class="product-card" href="/p/${esc(p.slug)}" aria-label="View product: ${esc(p.title)}">
+        ${cover ? productImageHtml(cover, { title: p.title, cfResizing: ch.cfResizing, sizes: "(max-width: 760px) 100vw, 520px", eager: index === 0, style: "width:100%;height:auto;aspect-ratio:4/3;object-fit:cover;display:block" }) : ""}
+        <div class="product-card-body">
+        <h3>${esc(p.title)}</h3>
+        <p class="muted" style="line-height:1.6;margin:0">${esc(richTextPlain(p.description, 140))}</p>
+        <div style="margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">${pricePill}<span class="card-cta">View ${icon("arrow", 16)}</span></div>
+        ${p.availability_text ? `<p class="muted" style="margin:0">${esc(p.availability_text)}</p>` : ""}
+        </div>
+      </a>`;
           }),
         )
       ).join("");
@@ -662,15 +658,16 @@ store.get("/", async (c) => {
         }),
         body: `<main class="wrap" id="main" tabindex="-1" style="padding-bottom:48px">
         ${homeSwitcher ? `<div class="currency-switcher" style="display:flex;justify-content:flex-end;padding-top:10px">${homeSwitcher}</div>` : ""}
-        <section class="home-hero">
-          <h1 style="font-size:clamp(32px,5vw,44px);line-height:1.15;margin:0 0 10px">${esc(name)}</h1>
-          <p class="muted" style="font-size:18px;line-height:1.6;max-width:640px;margin:0 auto">${esc(tagline)}</p>
+        <section class="creator-head home-hero">
+          <div class="creator-avatar" aria-hidden="true">${theme.logoKey ? `<img src="/media/${esc(theme.logoKey)}" alt="">` : esc((name.trim().charAt(0) || "S").toUpperCase())}</div>
+          <h1 class="creator-name">${esc(name)}</h1>
+          <p class="creator-bio">${esc(tagline)}</p>
           ${await socialProofHtml(c.env, theme, null)}
-          <div class="trust-badges" aria-label="Why buy here"><span>${ICON_LOCK}Secure checkout</span><span>${ICON_BOLT}Instant delivery</span></div>
+          <div class="trust-badges" aria-label="Why buy here"><span style="display:inline-flex;gap:6px;align-items:center">${ICON_LOCK}Secure checkout</span><span style="display:inline-flex;gap:6px;align-items:center">${ICON_BOLT}Instant delivery</span></div>
         </section>
         <section class="section" aria-labelledby="home-products" style="padding-top:8px">
-          <h2 id="home-products" style="margin:0 0 18px">Products</h2>
-          ${cards ? `<div class="product-grid">${cards}</div>` : `<div class="empty-state card"><h3 style="margin:0 0 8px">No products yet</h3><p class="muted" style="line-height:1.6;margin:0">New products are on the way. Check back soon — everything here is delivered instantly after checkout.</p></div>`}
+          <h2 id="home-products" class="display" style="margin:0 0 20px;font-size:28px">Products</h2>
+          ${cards ? `<div class="product-grid">${cards}</div>` : `<div class="card">${emptyState({ icon: "box", title: "No products yet", why: "New products are on the way. Check back soon — everything here is delivered instantly after checkout." })}</div>`}
         </section>
         ${testimonialsSectionHtml(testimonials)}
         <script>window.__shelfstackTrack && __shelfstackTrack('page_view', {});</script>
@@ -870,20 +867,54 @@ store.get("/p/:slug", async (c) => {
           : "";
       const guaranteeHtml =
         p.show_guarantee && p.guarantee_text
-          ? `<div class="guarantee-box" style="margin-top:18px;text-align:left">${ICON_SHIELD}<div><h3>Our guarantee</h3><p>${esc(p.guarantee_text)}</p></div></div>`
+          ? `<div class="guarantee-box" id="pdp-guarantee" style="margin-top:18px;text-align:left">${ICON_SHIELD}<div><h3>Our guarantee</h3><p>${esc(p.guarantee_text)}</p></div></div>`
           : "";
       const includedHtml = included.length
         ? `<div class="card" style="margin-top:18px;text-align:left"><strong>What's included in this bundle</strong><ul style="line-height:1.8;padding-left:22px;margin:10px 0 0">${included.map((i) => `<li><strong>${esc(i.title)}</strong>${i.description ? ` — ${esc(richTextPlain(i.description, 120))}` : ""}</li>`).join("")}</ul></div>`
         : "";
       const galleryImages = await listProductImages(c.env, p);
       const imageHtml = galleryHtml(galleryImages, { title: p.title, cfResizing: ch.cfResizing });
+      const guaranteeLine = p.show_guarantee && p.guarantee_text
+        ? `<p class="guarantee-line">${ICON_SHIELD}<span>${esc(p.guarantee_text.split(/(?<=[.!?])\s/)[0])} <a href="#pdp-guarantee">Read the guarantee</a></span></p>`
+        : "";
+      const specRows = `<div class="spec-rows" aria-label="Product details">
+        <div class="spec-row"><span class="k">Delivery</span><span class="v">Instant download by email</span></div>
+        ${p.license_enabled ? `<div class="spec-row"><span class="k">License key</span><span class="v">Included${p.license_seats > 0 ? ` · ${p.license_seats} device${p.license_seats === 1 ? "" : "s"}` : ""}</span></div>` : ""}
+        ${p.availability_text ? `<div class="spec-row"><span class="k">Availability</span><span class="v">${esc(p.availability_text)}</span></div>` : ""}
+        <div class="spec-row"><span class="k">Checkout</span><span class="v">Secure · no account needed</span></div>
+      </div>`;
       const buyBlock = `
         ${countdown ? countdownHtml(countdown, "pdp") : ""}
-        <p style="margin:22px 0 0"><a class="btn" style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access</a></p>
+        ${guaranteeLine}
+        <p style="margin:18px 0 0"><a class="btn" data-pdp-cta style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access — ${fmtMoney(geoResolved.priceMinor, displayCurrency)}</a></p>
         ${trustBadgesHtml(gateways)}
-        ${p.license_enabled ? `<p class="muted" style="text-align:center">Includes a license key${p.license_seats > 0 ? ` for ${p.license_seats} device${p.license_seats === 1 ? "" : "s"}` : ""}, delivered by email.</p>` : ""}
-        ${p.availability_text ? `<p class="muted" style="text-align:center">${esc(p.availability_text)}</p>` : ""}
+        ${specRows}
         ${await socialProofHtml(c.env, theme, p.id)}`;
+      const subhead = richTextPlain(p.description, 160);
+      const topBenefits = p.show_benefits && benefits.length
+        ? `<ul class="benefit-list">${benefits.slice(0, 3).map((b) => `<li><span>${esc(b)}</span></li>`).join("")}</ul>`
+        : "";
+      const mobileHead = `<div class="pdp-mobile-head">
+        <span class="eyebrow">${esc(name)}</span>
+        <h1 class="display" style="font-size:32px;line-height:1.16;margin:8px 0 6px">${esc(displayHeadline)}</h1>
+        ${subhead ? `<p class="pdp-subhead">${esc(subhead)}</p>` : ""}
+        ${ratingHtml(rating)}
+        <div aria-label="Price" style="margin:10px 0">${priceHtml(p, geoResolved.priceMinor, compare, displayCurrency)}${taxNote(compliance)}</div>
+        ${topBenefits}
+      </div>`;
+      const deskHead = `<div class="pdp-desk-head">
+        <span class="eyebrow">${esc(name)}</span>
+        <h1 style="margin-top:8px">${esc(displayHeadline)}</h1>
+        ${subhead ? `<p class="pdp-subhead">${esc(subhead)}</p>` : ""}
+        ${ratingHtml(rating)}
+      </div>`;
+      const closingCta = `<section class="closing-cta" aria-label="Get ${esc(displayHeadline)}">
+        <h2 class="display" style="margin:0 0 8px;font-size:27px">${esc(displayHeadline)}</h2>
+        ${ratingHtml(rating)}
+        <div style="margin:12px 0">${priceHtml(p, geoResolved.priceMinor, compare, displayCurrency)}${taxNote(compliance)}</div>
+        <p style="margin:16px 0 0"><a class="btn" style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access</a></p>
+        ${trustBadgesHtml(gateways)}
+      </section>`;
       const priceBlock = `<div aria-label="Price" style="margin:10px 0">${priceHtml(p, geoResolved.priceMinor, compare, displayCurrency)}${taxNote(compliance)}</div>`;
       // Currency switcher sits in the header area (first in body,
       // under the store header) rather than buried in the buy box.
@@ -895,17 +926,21 @@ store.get("/p/:slug", async (c) => {
       let mainHtml = "";
       if (template === "minimal") {
         mainHtml = `<main class="wrap tpl-minimal" id="main" tabindex="-1" data-pdp-template="minimal" style="padding-top:28px">
-          <h1 style="font-size:32px;line-height:1.2;margin:0 0 6px">${esc(displayHeadline)}</h1>
+          <span class="eyebrow">${esc(name)}</span>
+          <h1 class="display" style="font-size:34px;line-height:1.16;margin:8px 0 6px">${esc(displayHeadline)}</h1>
+          ${subhead ? `<p class="pdp-subhead">${esc(subhead)}</p>` : ""}
           ${ratingHtml(rating)}
           ${priceBlock}
+          ${topBenefits}
+          <div class="buy-box" style="margin:20px 0">${buyBlock}</div>
           <div style="margin:20px 0">${imageHtml}</div>
           <section aria-label="About this product">${descriptionHtml}</section>
           ${includedHtml}
-          ${benefitsHtml}
-          <div class="buy-box">${buyBlock}</div>
+          ${benefits.length > 3 ? benefitsHtml : ""}
           ${guaranteeHtml}
           ${testimonialsSectionHtml(testimonials)}
           ${faqHtml}
+          ${closingCta}
           <div style="height:30px"></div>
         </main>`;
       } else if (template === "bold") {
@@ -927,32 +962,29 @@ store.get("/p/:slug", async (c) => {
           </div>
           ${p.show_benefits && benefits.length ? `<section class="section" style="max-width:980px;margin:48px auto"><h2 style="text-align:center">What you get</h2><div class="grid cols2">${benefits.map((b) => `<div class="card" style="display:flex;gap:10px;align-items:flex-start;font-size:17px;line-height:1.6">${ICON_CHECK}<span>${esc(b)}</span></div>`).join("")}</div></section>` : ""}
           ${testimonialsSectionHtml(testimonials)}
-          <div style="max-width:640px;margin:40px auto;text-align:center">
-            <div style="font-size:20px">${priceBlock}</div>
-            <p style="margin-top:16px"><a class="btn" style="width:100%;font-size:19px;padding:18px" href="${checkoutUrl}">Get instant access</a></p>
-            ${trustBadgesHtml(gateways)}
-          </div>
+          ${closingCta}
           ${faqHtml}
           <div style="height:30px"></div>
         </main>`;
       } else {
         mainHtml = `<main class="wrap" id="main" tabindex="-1" data-pdp-template="classic" style="padding-top:28px">
+          ${mobileHead}
           <div class="pdp-grid">
             <div class="pdp-media">${imageHtml}
-              <section aria-label="About this product" style="margin-top:24px">${descriptionHtml}</section>
+              <section aria-label="About this product" style="margin-top:28px">${descriptionHtml}</section>
+              ${benefits.length > 3 ? benefitsHtml : ""}
+              ${includedHtml}
+              ${guaranteeHtml}
             </div>
             <div class="buy-box" style="align-self:start">
-              <h1 style="font-size:34px;line-height:1.2;margin:0 0 6px">${esc(displayHeadline)}</h1>
-              ${ratingHtml(rating)}
-              ${priceBlock}
-              ${benefitsHtml}
-              ${includedHtml}
+              ${deskHead}
+              <div class="pdp-desk-only">${priceBlock}${topBenefits}</div>
               ${buyBlock}
-              ${guaranteeHtml}
             </div>
           </div>
           ${testimonialsSectionHtml(testimonials)}
           ${faqHtml}
+          ${closingCta}
           <div style="height:30px"></div>
         </main>`;
       }
@@ -992,8 +1024,7 @@ store.get("/p/:slug", async (c) => {
         <h2>You recently viewed</h2>
         <div class="grid cols4" id="shelfstack-recent-list"></div>
       </section>
-      <div class="stickybar" role="region" aria-label="Buy ${esc(displayHeadline)}">
-        ${countdown ? countdownHtml(countdown, "sticky") : ""}
+      <div class="stickybar" data-sticky-buy role="region" aria-label="Buy ${esc(displayHeadline)}">
         <div class="wrap" style="display:flex;justify-content:space-between;align-items:center;gap:16px">
           <div style="min-width:0"><strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(displayHeadline)}</strong><div>${fmtMoney(geoResolved.priceMinor, displayCurrency)}${compare && compare > geoResolved.priceMinor ? ` <span class="compare" style="font-size:15px;margin-left:4px">${fmtMoney(compare, displayCurrency)}</span>` : ""}</div></div>
           <a class="btn" style="flex:none" href="${checkoutUrl}">Get instant access</a>
@@ -1037,6 +1068,16 @@ store.get("/p/:slug", async (c) => {
         list = [current].concat(list.filter(function(x){ return x && x.slug !== current.slug; })).slice(0, 8);
         try { localStorage.setItem('shelfstack_recent', JSON.stringify(list)); } catch(e) {}
 
+        // Sticky buy bar (mobile): only after the main CTA scrolls out.
+        var stickyBar = document.querySelector('[data-sticky-buy]');
+        var mainCta = document.querySelector('[data-pdp-cta]');
+        if (stickyBar && mainCta && 'IntersectionObserver' in window) {
+          new IntersectionObserver(function(entries){
+            entries.forEach(function(en){
+              stickyBar.classList.toggle('show', !en.isIntersecting && en.boundingClientRect.top < 0);
+            });
+          }, { threshold: 0 }).observe(mainCta);
+        }
         // Exit intent: once per session. Desktop: mouse leaves toward
         // the top. Mobile: back-button heuristic + fast scroll-up
         // after scrolling deep into the page.
@@ -1089,7 +1130,7 @@ store.get("/p/:slug", async (c) => {
         theme,
         ...chromeProps(ch),
         preconnect: ch.preconnect,
-        announcementCountdownHtml: countdown
+        announcementCountdownHtml: countdown && !countdownHtml(countdown, "pdp")
           ? countdownHtml(countdown, "announcement")
           : "",
         extraHead:
@@ -1316,6 +1357,27 @@ store.get("/checkout/:slug", async (c) => {
     nextPath: `/checkout/${p.slug}${geo.source === "test_override" && geo.country ? `?country=${geo.country}` : ""}`,
   });
 
+  const initialQuote = await computeQuote(c.env, p, false, couponPrefill, displayPrice, geo, geoSettings);
+  const totalsHtml = (q: Quote) => `
+      <div class="summary-row"><span>Subtotal</span><strong>${fmtMoney(q.subtotal, q.currency)}</strong></div>
+      ${q.discount ? `<div class="summary-row"><span>Discount</span><strong>-${fmtMoney(q.discount, q.currency)}</strong></div>` : ""}
+      ${q.tax ? `<div class="summary-row"><span>${esc(q.taxLabel)} (${q.taxRatePercent}%${q.pricesIncludeTax ? ", included" : ""})</span><strong>${fmtMoney(q.tax, q.currency)}</strong></div>` : ""}
+      ${q.couponError ? `<p class="field-error" role="alert">${esc(q.couponError)}</p>` : ""}
+      <div class="summary-row total"><span>Total due</span><span data-total-due>${fmtMoney(q.total, q.currency)}</span></div>`;
+  const gatewaySub: Record<string, string> = {
+    test: "Simulated payment for testing — no real money moves.",
+    paypal: "Pay with your PayPal balance or a card. You will confirm on PayPal.",
+    stripe: "Cards via Stripe's secure hosted checkout. We never see your card.",
+    razorpay: "UPI, cards and netbanking via Razorpay.",
+    phonepe: "UPI and cards via PhonePe.",
+  };
+  const gatewayCta: Record<string, string> = {
+    test: "Complete test payment",
+    paypal: "Continue with PayPal",
+    stripe: "Continue to secure payment",
+    razorpay: "Pay with Razorpay",
+    phonepe: "Pay with PhonePe",
+  };
   const body = `<main class="wrap" id="main" tabindex="-1" style="padding-top:28px;padding-bottom:56px">
     <p style="margin:0 0 14px"><a href="/p/${esc(p.slug)}">&larr; Back to product</a></p>
     ${stepsHtml(1)}
@@ -1326,14 +1388,22 @@ store.get("/checkout/:slug", async (c) => {
     ${reorderEmail ? `<div class="flash success">Welcome back — reordering is one step: confirm payment below. Your email is filled in.</div>` : ""}
     ${countdown ? countdownHtml(countdown, "checkout") : ""}
     ${testMode ? `<div class="flash warn"><strong>TEST MODE is on.</strong> The TEST gateway simulates payment. No real money moves. Turn test mode off in admin settings before selling for real.</div>` : ""}
+    <div class="mobile-summary">
+      <details>
+        <summary><span>Order summary</span><span data-total-due>${fmtMoney(initialQuote.total, displayCurrency)}</span></summary>
+        <div class="summary-row"><span>${esc(variantHeadline(p, variant))}</span><strong>${fmtMoney(geoResolved.priceMinor, displayCurrency)}</strong></div>
+        <div data-totals>${totalsHtml(initialQuote)}</div>
+      </details>
+    </div>
     <div class="checkout-grid">
     <div class="card">
     <form id="checkout-form" novalidate>
       <fieldset style="margin-top:0">
         <legend>Your details</legend>
         <label for="email">Email address (delivery goes here)</label>
-        <input id="email" type="email" required autocomplete="email" placeholder="you@example.com" aria-describedby="email-help" value="${esc(recovery?.email ?? reorderEmail)}">
+        <input id="email" type="email" required autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" placeholder="you@example.com" aria-describedby="email-help email-error" value="${esc(recovery?.email ?? reorderEmail)}">
         <p class="muted" id="email-help" style="margin:6px 0 0">Your download links and receipt are sent to this address. Double-check it before paying.</p>
+        <p class="field-error" id="email-error" role="alert" hidden></p>
       </fieldset>
       <fieldset>
         <legend>Extras and coupon</legend>
@@ -1341,33 +1411,44 @@ store.get("/checkout/:slug", async (c) => {
           <label for="bump" style="margin:0">${esc(p.bump_headline || `Add ${bump.title}`)} — ${fmtMoney(bumpPrice, displayCurrency)}</label>
           <div class="muted">${esc(richTextPlain(bump.description, 160))}</div>
         </div></div>` : ""}
-        <label for="coupon">Coupon code (optional)</label>
-        <div style="display:flex;gap:10px"><input id="coupon" placeholder="SAVE10" autocomplete="off" aria-describedby="coupon-help" value="${esc(couponPrefill)}"><button class="btn secondary" id="applyCoupon" type="button">Apply</button></div>
-        <p class="muted" id="coupon-help" style="margin:6px 0 0">Have a code? Enter it and press Apply — the order summary updates before you pay.</p>
+        <details class="coupon-box" ${couponPrefill ? "open" : ""}>
+          <summary>Have a coupon code?</summary>
+          <label for="coupon">Coupon code</label>
+          <div style="display:flex;gap:10px"><input id="coupon" placeholder="SAVE10" autocomplete="off" autocapitalize="characters" aria-describedby="coupon-help" value="${esc(couponPrefill)}"><button class="btn secondary" id="applyCoupon" type="button">Apply</button></div>
+          <p class="muted" id="coupon-help" style="margin:6px 0 12px">Enter it and press Apply — the order summary updates before you pay.</p>
+        </details>
       </fieldset>
       <fieldset>
         <legend>Payment method</legend>
-        ${gateways.length ? gateways.map((g, i) => `<div style="margin:10px 0"><input type="radio" id="gateway-${g.id}" name="gateway" value="${g.id}" ${i === 0 ? "checked" : ""} style="width:auto"> <label for="gateway-${g.id}" style="display:inline;font-weight:500;margin:0">${esc(g.label)}</label></div>`).join("") : `<p class="muted">No payment gateway is available for ${esc(displayCurrency)} yet. Razorpay and PhonePe settle INR only; Stripe and PayPal cover most other currencies. The store owner can add a gateway in admin settings, or switch currency above.</p>`}
+        ${gateways.length ? `<div class="pay-methods">${gateways.map((g, i) => `<label class="pay-method" for="gateway-${g.id}"><input type="radio" id="gateway-${g.id}" name="gateway" value="${g.id}" data-cta="${esc(gatewayCta[g.id] ?? "Pay now")}" ${i === 0 ? "checked" : ""}><span><span class="pm-title">${esc(g.label)}</span><span class="pm-sub">${esc(gatewaySub[g.id] ?? "Secure payment via this gateway.")}</span></span></label>`).join("")}</div>` : `<p class="muted">No payment gateway is available for ${esc(displayCurrency)} yet. Razorpay and PhonePe settle INR only; Stripe and PayPal cover most other currencies. The store owner can add a gateway in admin settings, or switch currency above.</p>`}
       </fieldset>
-      <div class="checkline" style="background:#fff;border:1px solid #a8a29e">
+      <div class="checkline plain" style="margin-top:18px">
         <input type="checkbox" id="terms" required>
-        <div><label for="terms" style="margin:0">I agree to the <a href="/policies/terms" target="_blank" rel="noopener">Terms of Service</a>, <a href="/policies/refund" target="_blank" rel="noopener">Refund Policy</a> and <a href="/policies/delivery" target="_blank" rel="noopener">Digital Delivery Policy</a>, and I consent to immediate digital delivery.</label></div>
+        <div><label for="terms" class="terms-line" style="margin:0;font-weight:500">I agree to the <a href="/policies/terms" target="_blank" rel="noopener">Terms</a>, <a href="/policies/refund" target="_blank" rel="noopener">Refund Policy</a> and <a href="/policies/delivery" target="_blank" rel="noopener">Delivery Policy</a>, and consent to immediate digital delivery.</label></div>
       </div>
       ${turnstileWidgetHtml(turnstile)}
       <div class="err" id="err" role="alert" aria-live="assertive" tabindex="-1"></div>
-      <button class="btn" id="pay" type="submit" aria-describedby="secure-note" style="width:100%;margin-top:22px;font-size:18px;padding:16px" ${gateways.length ? "" : "disabled"}>Pay now</button>
-      <p class="muted" id="secure-note" style="text-align:center;margin-top:12px">${ICON_LOCK}Payments are processed securely by the gateway. We never see your card details. See our <a href="/policies/privacy">Privacy Policy</a>.</p>
+      <button class="btn" id="pay" type="submit" aria-describedby="secure-note" style="width:100%;margin-top:22px;font-size:18px;padding:16px" ${gateways.length ? "" : "disabled"}>${gateways.length ? `${esc(gatewayCta[gateways[0].id] ?? "Pay")} · ${fmtMoney(initialQuote.total, displayCurrency)}` : "Pay now"}</button>
+      <div class="trust-stack" id="secure-note">
+        <span class="row">${ICON_LOCK}Payments are processed securely by the gateway — we never see your card details.</span>
+        <span class="row">${ICON_BOLT}Instant delivery by email after payment.</span>
+        <span class="row">See our <a href="/policies/privacy">Privacy Policy</a> and <a href="/policies/refund">Refund Policy</a>.</span>
+      </div>
     </form>
     </div>
     <aside class="summary-card" aria-label="Order summary">
       <h2 style="margin:0 0 16px;font-size:20px">Order summary</h2>
       <div class="summary-row"><span>${esc(variantHeadline(p, variant))}</span><strong>${fmtMoney(geoResolved.priceMinor, displayCurrency)}</strong></div>
       ${bump ? `<div class="summary-row"><span class="muted">${esc(bump.title)} (optional add-on)</span><span class="muted">${fmtMoney(bumpPrice, displayCurrency)}</span></div>` : ""}
-      <div id="totals" aria-live="polite" style="margin-top:18px;padding-top:16px;border-top:1px solid #e7e5e4;line-height:1.9"><span class="muted">Calculating your total…</span></div>
+      <div id="totals" data-totals aria-live="polite" style="margin-top:8px">${totalsHtml(initialQuote)}</div>
       <p class="muted" style="margin:12px 0 0">Coupon discounts and any tax are included in the total above before you pay.</p>
       ${trustBadgesHtml(gateways)}
       <p class="muted" style="text-align:center;margin:0">${ICON_BOLT}Delivered instantly by email after payment.</p>
     </aside>
+    </div>
+    <div class="checkout-sticky-pay" aria-label="Total and pay">
+      <div><div class="muted" style="font-size:12px">Total due</div><div class="total" data-total-due>${fmtMoney(initialQuote.total, displayCurrency)}</div></div>
+      <button class="btn" type="submit" form="checkout-form" data-sticky-pay ${gateways.length ? "" : "disabled"}>Pay ${fmtMoney(initialQuote.total, displayCurrency)}</button>
     </div>
   </main>
   <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
@@ -1396,17 +1477,47 @@ store.get("/checkout/:slug", async (c) => {
         body: JSON.stringify({slug: slug, bump: !!(bumpEl && bumpEl.checked), coupon: document.getElementById('coupon').value.trim()})});
       var q = await res.json();
       var fmt = function(m){ return new Intl.NumberFormat('en-US',{style:'currency',currency:q.currency}).format(m/100); };
-      document.getElementById('totals').innerHTML =
-        'Subtotal: <strong>' + fmt(q.subtotal) + '</strong><br>' +
-        (q.discount ? 'Discount: <strong>-' + fmt(q.discount) + '</strong><br>' : '') +
-        (q.tax ? q.taxLabel + ' (' + q.taxRatePercent + '%' + (q.pricesIncludeTax ? ', included' : '') + '): <strong>' + fmt(q.tax) + '</strong><br>' : '') +
-        (q.couponError ? '<span style="color:#b91c1c">' + q.couponError + '</span><br>' : '') +
-        'Total due: <strong style="font-size:20px">' + fmt(q.total) + '</strong>';
+      var totalsHtml =
+        '<div class="summary-row"><span>Subtotal</span><strong>' + fmt(q.subtotal) + '</strong></div>' +
+        (q.discount ? '<div class="summary-row"><span>Discount</span><strong>-' + fmt(q.discount) + '</strong></div>' : '') +
+        (q.tax ? '<div class="summary-row"><span>' + q.taxLabel + ' (' + q.taxRatePercent + '%' + (q.pricesIncludeTax ? ', included' : '') + ')</span><strong>' + fmt(q.tax) + '</strong></div>' : '') +
+        (q.couponError ? '<p class="field-error" role="alert">' + q.couponError + '</p>' : '') +
+        '<div class="summary-row total"><span>Total due</span><span data-total-due>' + fmt(q.total) + '</span></div>';
+      document.querySelectorAll('[data-totals]').forEach(function(el){ el.innerHTML = totalsHtml; });
+      document.querySelectorAll('[data-total-due]').forEach(function(el){ el.textContent = fmt(q.total); });
+      var gw = document.querySelector('input[name=gateway]:checked');
+      var cta = gw && gw.dataset.cta ? gw.dataset.cta : 'Pay';
       var payBtn = document.getElementById('pay');
-      if (payBtn && !payBtn.disabled) { payBtn.textContent = 'Pay ' + fmt(q.total); payBtn.dataset.label = payBtn.textContent; }
+      if (payBtn && !payBtn.disabled) { payBtn.textContent = cta + ' · ' + fmt(q.total); payBtn.dataset.label = payBtn.textContent; }
+      var stickyBtn = document.querySelector('[data-sticky-pay]');
+      if (stickyBtn && !stickyBtn.disabled) stickyBtn.textContent = 'Pay ' + fmt(q.total);
       return q;
     }
-    quote();
+    document.body.classList.add('has-checkout-bar');
+    // Email: blur validation + common-domain typo suggestion.
+    var emailEl = document.getElementById('email');
+    var emailErr = document.getElementById('email-error');
+    var typoMap = {'gmial.com':'gmail.com','gamil.com':'gmail.com','gmail.co':'gmail.com','gmail.con':'gmail.com','yahooo.com':'yahoo.com','yaho.com':'yahoo.com','hotmial.com':'hotmail.com','outlok.com':'outlook.com','icloud.co':'icloud.com'};
+    function validateEmail(show){
+      var v = emailEl.value.trim();
+      var msg = '';
+      if (v && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) msg = 'That email address does not look complete — check for a missing @ or domain.';
+      else if (v) {
+        var domain = v.split('@')[1].toLowerCase();
+        if (typoMap[domain]) msg = 'Did you mean ' + v.split('@')[0] + '@' + typoMap[domain] + '? Delivery goes to this address.';
+      }
+      if (show || msg) {
+        emailErr.textContent = msg;
+        emailErr.hidden = !msg;
+        emailEl.setAttribute('aria-invalid', msg && msg.indexOf('Did you mean') !== 0 ? 'true' : 'false');
+      }
+      return !msg || msg.indexOf('Did you mean') === 0;
+    }
+    emailEl.addEventListener('blur', function(){ validateEmail(true); });
+    emailEl.addEventListener('input', function(){ if (!emailErr.hidden) validateEmail(true); });
+    document.querySelectorAll('input[name=gateway]').forEach(function(r){
+      r.addEventListener('change', quote);
+    });
     document.getElementById('applyCoupon').addEventListener('click', quote);
     var bumpEl2 = document.getElementById('bump');
     if (bumpEl2) bumpEl2.addEventListener('change', function(){
@@ -1459,6 +1570,7 @@ store.get("/checkout/:slug", async (c) => {
     });
   </script>`;
   return c.html(storePage({
+    minimalChrome: true,
     title: `Checkout · ${p.title}`,
     storeName: name,
     pixelId,
@@ -1466,7 +1578,7 @@ store.get("/checkout/:slug", async (c) => {
     theme,
     ...chromeProps(ch),
     preconnect: ch.preconnect,
-    announcementCountdownHtml: countdown
+    announcementCountdownHtml: countdown && !countdownHtml(countdown, "checkout")
       ? countdownHtml(countdown, "announcement")
       : "",
     extraHead: '<meta name="robots" content="noindex,nofollow">',
@@ -2002,7 +2114,7 @@ store.get("/thank-you/:orderId", async (c) => {
         <h2 id="license-heading" style="font-size:18px;margin:0 0 6px">Your license key${licenseKeys.length === 1 ? "" : "s"}</h2>
         <p class="muted" style="margin:0 0 12px">Copy each key exactly as shown and enter it in the product to activate.</p>
         ${licenseKeys.map((k) => k.key
-          ? `<div style="margin:12px 0"><span class="muted">${esc(k.productTitle)}</span><br><code style="display:block;margin-top:6px;padding:12px 14px;background:#f5f5f4;border:1px dashed #a8a29e;border-radius:10px;font-size:16px;font-weight:700;word-break:break-all;user-select:all" data-license-key>${esc(k.key)}</code>${k.expiresAt ? `<span class="muted">Expires ${esc(k.expiresAt.slice(0, 10))}</span>` : ""}</div>`
+          ? `<div style="margin:12px 0"><span class="muted">${esc(k.productTitle)}</span><br><span class="license-key-box"><code id="license-key-${esc(k.last4 || "key")}" data-license-key>${esc(k.key)}</code><button type="button" class="btn secondary" data-copy-key="#license-key-${esc(k.last4 || "key")}" aria-label="Copy license key">${icon("copy", 16)} Copy</button></span>${k.expiresAt ? `<span class="muted">Expires ${esc(k.expiresAt.slice(0, 10))}</span>` : ""}</div>`
           : `<p style="margin:8px 0"><span class="muted">${esc(k.productTitle)}: license ${esc(k.status)}${k.status === "pending" ? " — we will email your key shortly" : ""}.</span></p>`).join("")}
         <p class="muted">Keep your key safe — it is also in your delivery email.</p>
       </section>`
@@ -2102,10 +2214,23 @@ store.get("/thank-you/:orderId", async (c) => {
           <p class="muted" style="line-height:1.65;margin:0">Order ${esc(order.order_number)}${invoice ? "" : ` · Total paid: <strong>${fmtMoney(order.total_minor, order.currency)}</strong>`}<br>Receipt and download links sent to ${esc(order.email)}</p>
           <section aria-labelledby="download-heading" style="margin-top:26px">
             <h2 id="download-heading" style="font-size:20px;margin:0 0 14px">Download your files</h2>
-            ${links.length ? links.map((l) => `<p style="margin:10px 0"><a class="btn" style="width:100%;font-size:17px;padding:16px" href="${esc(l.url)}">⬇ Download ${esc(l.filename)}</a></p>`).join("") : "<p>Your files will arrive by email shortly.</p>"}
+            ${links.length ? links.map((l) => `<p style="margin:10px 0"><a class="btn" style="width:100%;font-size:17px;padding:16px" href="${esc(l.url)}">${icon("download", 19)} Download ${esc(l.filename)}</a></p>`).join("") : "<p>Your files will arrive by email shortly.</p>"}
             <p class="muted">Links are valid for 72 hours, up to 5 downloads each. Save your files somewhere safe.</p>
             ${watermarkNote}
           </section>
+          <div class="thankyou-trio" aria-label="Your order actions">
+            <div class="trio-card"><div class="trio-icon">${icon("download", 20)}</div>
+              <h3>Download</h3><p>Save your files now — links last 72 hours, up to 5 downloads each.</p>
+              ${links.length ? `<a class="btn secondary" href="${esc(links[0].url)}">Download files</a>` : `<span class="muted">Arriving by email</span>`}</div>
+            <div class="trio-card"><div class="trio-icon">${icon("key", 20)}</div>
+              <h3>${licenseKeys.length ? "Copy your key" : "Receipt"}</h3>
+              <p>${licenseKeys.length ? "Your license key is below and in your delivery email." : `Order ${esc(order.order_number)} — receipt sent to ${esc(order.email)}.`}</p>
+              ${licenseKeys.length ? `<a class="btn secondary" href="#license-heading">Go to key</a>` : `<a class="btn secondary" href="/">Back to store</a>`}</div>
+            <div class="trio-card"><div class="trio-icon">${icon("mail", 20)}</div>
+              <h3>Resend email</h3><p>Lost the delivery email? Send fresh download links to ${esc(order.email)}.</p>
+              <form method="post" action="/thank-you/${esc(order.id)}/resend?exp=${exp}&sig=${esc(sig)}" style="margin:0"><button class="btn secondary" type="submit">Resend delivery email</button></form></div>
+          </div>
+          ${c.req.query("resent") ? `<p class="flash success" role="status" style="margin-top:18px;text-align:left">Delivery email resent to ${esc(order.email)} with fresh download links.</p>` : ""}
           ${licenseHtml}
           <section aria-labelledby="next-steps-heading" style="text-align:left;margin-top:24px;border-top:1px solid #e7e5e4;padding-top:20px">
             <h2 id="next-steps-heading" style="font-size:18px;margin:0 0 10px">What to do next</h2>
@@ -2120,9 +2245,40 @@ store.get("/thank-you/:orderId", async (c) => {
         </div>
         ${crossSellHtml}
       </main>
+<script>
+document.querySelectorAll('[data-copy-key]').forEach(function(btn){
+  btn.addEventListener('click', function(){
+    var el = document.querySelector(btn.getAttribute('data-copy-key'));
+    if (!el) return;
+    function done(){ var t = btn.textContent; btn.textContent = 'Copied'; setTimeout(function(){ btn.textContent = t; }, 1600); }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(el.textContent.trim()).then(done, function(){});
+  });
+});
+</script>
 <script>window.__shelfstackEvent && __shelfstackEvent('purchase',{value:${order.total_minor / 100},currency:${JSON.stringify(order.currency)},transaction_id:${JSON.stringify(order.order_number)},event_id:${JSON.stringify(order.id)},items:${JSON.stringify(purchaseItems)}});</script>`
     }),
   );
+});
+
+// Buyer resend: same signed link that guards the thank-you page,
+// rate-limited, fresh grants + delivery email to the order address.
+store.post("/thank-you/:orderId/resend", async (c) => {
+  const orderId = c.req.param("orderId");
+  const exp = Number(c.req.query("exp") ?? 0);
+  const sig = c.req.query("sig") ?? "";
+  const expected = await hmacSha256Hex(c.env.MASTER_ENCRYPTION_KEY, `${orderId}.${exp}`);
+  if (!timingSafeEqual(expected, sig) || exp < Date.now()) {
+    return c.html(simplePage("Link expired", "<h1>This link has expired</h1><p>Use the download links in your email, or contact support.</p>"), 403);
+  }
+  if (await tooMany(c, "download")) {
+    return c.html(simplePage("Too many requests", "<h1>Too many resend attempts</h1><p>Please wait a few minutes and try again.</p>"), 429);
+  }
+  const order = await getOrder(c.env, orderId);
+  if (!order || order.status !== "paid") {
+    return c.html(simplePage("Order pending", "<h1>Payment is still confirming</h1><p>Your download email will arrive as soon as payment confirms.</p>"));
+  }
+  await createGrantsAndEmail(c.env, order, new URL(c.req.url).origin, `buyer-resend:${Date.now()}`);
+  return c.redirect(`/thank-you/${orderId}?exp=${exp}&sig=${encodeURIComponent(sig)}&resent=1`);
 });
 
 store.get("/download/:token", async (c) => {
@@ -2807,7 +2963,7 @@ store.post("/free/confirm/:token", async (c) => {
           <h1 style="margin:14px 0 8px">Your free download is ready</h1>
           <p class="muted">${esc(result.magnet.title)} · links also sent to ${esc(result.lead.email)}</p>
           ${result.links.length
-            ? result.links.map((l) => `<p><a class="btn" style="width:100%" href="${esc(l.url)}">⬇ Download ${esc(l.filename)}</a></p>`).join("")
+            ? result.links.map((l) => `<p><a class="btn" style="width:100%" href="${esc(l.url)}">${icon("download", 18)} Download ${esc(l.filename)}</a></p>`).join("")
             : "<p>Your file is being prepared — it will arrive by email shortly.</p>"}
           <p class="muted">Links are valid for 72 hours, up to 5 downloads each.</p>
         </div>

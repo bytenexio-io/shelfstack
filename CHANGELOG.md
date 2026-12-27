@@ -3,6 +3,53 @@
 All notable changes to Shelfstack are documented here. The project is in
 early public development; versions are pre-1.0 and may change without notice.
 
+## 0.11.0 — World-class UI/UX overhaul v2 ("independent shop counter")
+
+- Design language in `docs/UI-AUDIT-V2.md` (24 expert lenses): warm
+  paper/ink/deep-ochre tokens, shelf-amber highlights only, logo mark
+  (three shelf planks + amber book) with favicon, lowercase wordmark,
+  Georgia serif display on storefront/docs, 4pt spacing, one SVG icon
+  system (no emoji anywhere in UI), motion tokens with hover gating
+  and reduced-motion support, `emptyState` component.
+- Admin: light 240px sidebar with collapsible Configure/System,
+  pending-orders badge + setup-incomplete dot, 56px topbar with
+  store identity, Live/Test pill, Cmd+K command palette (all 22 pages
+  + actions, keyboard + aria), tri-state dark mode
+  (system/light/dark cookie, server-rendered, no FOUC), mobile
+  5-slot bottom nav + drawer sheet (scrim/inert/focus trap).
+- Dashboard: fixed 4-KPI hero band (net revenue/orders/AOV/
+  conversion) with 7/30/90-day period, previous-period deltas and
+  sparklines; revenue chart with gridlines, y ticks, previous-period
+  dashed line and tooltips; onboarding next-step with required/
+  optional split; zero-state ghost preview; exception banners only;
+  "kept 100%" platform-fee-avoided estimate from real paid orders.
+- Product editor: two-column main + 320px rail (segmented status,
+  type, `/p/` slug + copy, SEO preview, at-a-glance), pricing with
+  currency prefix + discount hint, deliverables promoted,
+  funnel/advanced in collapsed sections with status chips, sticky
+  dirty save bar, header Preview/Save.
+- Lists: server-GET search/filter + pagination counts for
+  products/orders/customers, sticky thead, tabular numerics, status
+  dot-pills, mobile card rows. Settings: left subnav covering every
+  section (scroll-snap + scroll-spy on mobile), danger zone, secret
+  saved-status outside the placeholder with show-typed toggle,
+  dirty-only save bar, 44px check rows.
+- Storefront: creator header (avatar/logo, serif name, bio),
+  featured first product wide card, whole-card links with price
+  pill and one discount signal; PDP mobile-first order, 380px
+  sticky buy panel with spec rows, guarantee line above CTA,
+  single countdown placement, sticky bar only after CTA scrolls
+  out (mobile), closing CTA; checkout with minimal chrome,
+  server-rendered totals + "Pay {total}", collapsible mobile
+  summary + sticky pay bar, payment-method cards with consequence
+  sublabels and dynamic CTA, collapsed coupon, email blur
+  validation with typo suggestion, trust stack; thank-you
+  download/copy-key/resend trio (signed-link buyer resend).
+- All features/behaviour preserved: CSP nonce, owner theme colours,
+  consent gating, terms-consent checkbox, AA contrast, server
+  rendering. Smoke extended with palette/dark/bottom-nav/KPI/
+  editor/table/checkout/PDP/budget/no-emoji assertions.
+
 ## 0.10.0 — UI/UX redesign: grouped admin, password UX, storefront polish
 
 - Deep UI/UX audit in `docs/UI-AUDIT.md` (findings ranked by impact).

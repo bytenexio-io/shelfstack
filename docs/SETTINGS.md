@@ -472,7 +472,9 @@ availability. Checkout, thank-you, funnel and preview pages are
 
 Home, product, policy, sitemap and robots pages are edge-cached
 (Cloudflare Cache API) with `Cache-Control: public, max-age=60,
-stale-while-revalidate=300`, ETag/`If-None-Match` 304 handling, and
+stale-while-revalidate=300` with ETags (HTML revalidation always
+returns the full body, never `304` — a 304 would pair a fresh CSP
+nonce header with the cached body and block its inline styles), and
 a KV catalog cache for the home product list. Any product, settings,
 theme, policy, testimonial, countdown or coupon change bumps the
 cache version, which orphans every previously cached page at once —
@@ -492,7 +494,8 @@ thank-you, funnel, reorder and API responses are always
 with immutable year-long caching (keys are unique per upload) plus
 ETag/304. Preconnect/dns-prefetch hints are emitted only for the
 Meta Pixel and gateway domains you have actually configured;
-gateway scripts are deferred, critical CSS is inline, and images
+gateway scripts are deferred, base CSS is a versioned immutable
+asset (`/assets/shelfstack.css?v=<hash>`), and images
 carry width/height with lazy loading (hero image excepted).
 
 ## Rich-text editor, custom pages & image gallery (Milestone E)
