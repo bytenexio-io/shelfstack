@@ -38,8 +38,8 @@ Phase 1 MVP + Milestone A policies & compliance + Milestone B security &
 reliability + Milestone C funnel & gateways + Milestone D customization,
 speed & conversion + Milestone E editor, images, integrations &
 analytics + Increment F geo/PPP pricing & license keys +
-Increment G lead magnet funnel (v0.7.0,
-private testing):
+Increment G lead magnet funnel + Increment H PDF watermark &
+update notice (v0.8.0, private testing):
 
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
@@ -181,6 +181,29 @@ private testing):
   drop-off %, revenue-by-day SVG chart, traffic source/UTM table,
   device split, top pages, CSV export, daily rollup via cron —
   consented visitors only, as before
+
+- PDF watermarking (per-product opt-in): buyers get a personalised
+  copy of PDF deliverables stamped with their email + order number
+  (diagonal and/or footer; template, opacity, position, size in
+  Settings), generated in the background on the queue and cached in
+  R2 per order. The original file is never modified, and downloads
+  fall back to it while a stamp is preparing or when a PDF cannot be
+  stamped (encrypted, corrupt, over the size/page guard) — buyers
+  are never blocked. Per-order status and regenerate in admin.
+  Honest limits: the built-in stamper handles unencrypted PDFs with
+  classic xref tables or xref streams, including dictionaries
+  compressed in FlateDecode object streams (modern pdfTeX/qpdf/Adobe
+  output); encrypted PDFs cannot be stamped. It is a deterrent, not
+  DRM. Stamping parses the whole PDF in the Worker, so the free
+  plan's ~10ms CPU budget only suits small PDFs — Workers Paid is
+  recommended beyond a few MB or a few dozen pages
+- Update notice: admin checks the configured GitHub repo (Settings →
+  Updates; default is a placeholder to point at your upstream) for a
+  newer release at most once a day (KV-cached, force-check button),
+  shows a dismissible banner with the changelog link and Sync fork
+  instructions, and displays the current version in the admin footer,
+  Settings and `/api/health`. No auto-update, ever; a private repo or
+  one with no releases shows "could not check" in Settings only
 
 Roadmap: Gmail API OAuth, affiliates.
 

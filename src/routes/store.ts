@@ -117,6 +117,12 @@ import {
 } from "../lib/customize";
 import { renderRichText, richTextPlain } from "../lib/richtext";
 import {
+  ensureWatermarkJobs,
+  getWatermarkJob,
+  isPdfFile,
+  listOrderWatermarks,
+} from "../lib/watermark";
+import {
   firstImagesForProducts,
   galleryHtml,
   listProductImages,
@@ -1885,6 +1891,12 @@ store.get("/thank-you/:orderId", async (c) => {
   await ensureLicenseAssignments(c.env, order).catch(() => undefined);
   const links = await createGrantsAndEmail(c.env, order, origin, `thankyou:${exp}`);
   const licenseKeys = await listOrderLicenseKeys(c.env, order.id).catch(() => []);
+  const watermarkJobs = await listOrderWatermarks(c.env, order.id).catch(() => []);
+  const watermarkNote = watermarkJobs.some((j) => j.status === "ready")
+    ? `<p class="muted">Your PDF download is personalised with your email and order number.</p>`
+    : watermarkJobs.some((j) => j.status === "pending" || j.status === "processing")
+      ? `<p class="muted">Your personalised PDF copy (stamped with your email and order number) is being prepared. You can download right away; the same link will serve the stamped copy once it is ready.</p>`
+      : "";
   const licenseHtml = licenseKeys.length
     ? `<div style="text-align:left;margin-top:20px;border-top:1px solid #e7e5e4;padding-top:16px">
         <h2 style="font-size:17px;margin:0 0 8px">Your license key${licenseKeys.length === 1 ? "" : "s"}</h2>
@@ -1988,6 +2000,7 @@ store.get("/thank-you/:orderId", async (c) => {
           <p class="muted">Order ${esc(order.order_number)} · Receipt and download links sent to ${esc(order.email)}</p>
           ${links.length ? links.map((l) => `<p><a class="btn" style="width:100%" href="${esc(l.url)}">⬇ Download ${esc(l.filename)}</a></p>`).join("") : "<p>Your files will arrive by email shortly.</p>"}
           <p class="muted">Links are valid for 72 hours, up to 5 downloads each.</p>
+          ${watermarkNote}
           ${licenseHtml}
           ${invoice}
         </div>
@@ -2004,10 +2017,18 @@ store.get("/download/:token", async (c) => {
   }
   const tokenHash = await sha256Hex(c.req.param("token"));
   const grant = await c.env.DB.prepare(
-    `SELECT g.id, g.max_downloads, g.download_count, g.expires_at, g.revoked_at, f.r2_key, f.filename, f.content_type, o.status AS order_status
+    `SELECT g.id, g.max_downloads, g.download_count, g.expires_at, g.revoked_at,
+            g.order_id, g.order_item_id, g.product_file_id,
+            f.r2_key, f.filename, f.content_type, f.product_id AS file_product_id,
+            o.status AS order_status, o.email AS buyer_email, o.order_number,
+            fp.pdf_watermark_enabled AS file_watermark_enabled,
+            ip.pdf_watermark_enabled AS item_watermark_enabled
      FROM download_grants g
      JOIN product_files f ON f.id = g.product_file_id
      JOIN orders o ON o.id = g.order_id
+     LEFT JOIN products fp ON fp.id = f.product_id
+     LEFT JOIN order_items oi ON oi.id = g.order_item_id
+     LEFT JOIN products ip ON ip.id = oi.product_id
      WHERE g.token_hash = ?`,
   )
     .bind(tokenHash)
@@ -2017,10 +2038,18 @@ store.get("/download/:token", async (c) => {
       download_count: number;
       expires_at: string;
       revoked_at: string | null;
+      order_id: string;
+      order_item_id: string | null;
+      product_file_id: string;
       r2_key: string;
       filename: string;
       content_type: string;
+      file_product_id: string;
       order_status: string;
+      buyer_email: string;
+      order_number: string;
+      file_watermark_enabled: number | null;
+      item_watermark_enabled: number | null;
     }>();
   if (!grant) return c.html(simplePage("Invalid link", "<h1>Download link not found</h1>"), 404);
   if (grant.revoked_at) {
@@ -2035,7 +2064,43 @@ store.get("/download/:token", async (c) => {
   if (grant.download_count >= grant.max_downloads) {
     return c.html(simplePage("Limit reached", "<h1>Download limit reached</h1><p>Contact support and we will resend your link.</p>"), 410);
   }
-  const obj = await c.env.FILES.get(grant.r2_key);
+  // PDF watermarking: serve the buyer-stamped copy when one exists
+  // (including while a regeneration is in flight), otherwise the
+  // untouched original. A missing/pending/unsupported stamp never
+  // blocks the buyer; a not-yet-queued stamp (toggle enabled after
+  // purchase, legacy grant) is queued lazily here.
+  let serveKey = grant.r2_key;
+  let serveContentType = grant.content_type;
+  if (isPdfFile(grant.filename, grant.content_type) && grant.order_item_id) {
+    const job = await getWatermarkJob(c.env, grant.order_item_id, grant.product_file_id)
+      .catch(() => null);
+    if (job?.stamped_r2_key) {
+      serveKey = job.stamped_r2_key;
+      serveContentType = "application/pdf";
+    } else if (
+      !job &&
+      (grant.file_watermark_enabled === 1 || grant.item_watermark_enabled === 1)
+    ) {
+      await ensureWatermarkJobs(
+        c.env,
+        { id: grant.order_id, email: grant.buyer_email, order_number: grant.order_number },
+        [{
+          orderItemId: grant.order_item_id,
+          productId: grant.file_product_id,
+          productFileId: grant.product_file_id,
+          filename: grant.filename,
+          contentType: grant.content_type,
+          watermarkEnabled: true,
+        }],
+      ).catch(() => undefined);
+    }
+  }
+  let obj = await c.env.FILES.get(serveKey);
+  if (!obj && serveKey !== grant.r2_key) {
+    // Stamped copy vanished from R2: fall back to the original.
+    obj = await c.env.FILES.get(grant.r2_key);
+    serveContentType = grant.content_type;
+  }
   if (!obj) return c.html(simplePage("File missing", "<h1>File not found</h1><p>Contact support.</p>"), 404);
   await c.env.DB.prepare(
     "UPDATE download_grants SET download_count = download_count + 1 WHERE id = ?",
@@ -2044,7 +2109,7 @@ store.get("/download/:token", async (c) => {
     .run();
   return new Response(obj.body, {
     headers: {
-      "Content-Type": grant.content_type,
+      "Content-Type": serveContentType,
       "Content-Disposition": `attachment; filename="${grant.filename.replaceAll('"', "")}"`,
       "Cache-Control": "private, no-store",
     },

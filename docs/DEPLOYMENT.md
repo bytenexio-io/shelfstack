@@ -22,12 +22,29 @@ are automatic.
 
 ## Updates
 
-Your deployed repo is your fork. The admin panel checks for new releases
-and notifies you; update by clicking **Sync fork** on GitHub. Workers
-Builds redeploys automatically and migrations run as part of the deploy
-script. All customisation lives in admin settings, not code, so syncs
-stay conflict-free. Do not edit code in your fork unless you are ready
-to resolve merge conflicts on update.
+Your deployed repo is your fork. The admin panel checks the repo
+configured in **Settings → Updates** (default `shelfstack/shelfstack`,
+a placeholder — point it at the upstream repo you deployed from) for a
+newer GitHub release at most once a day, and shows a dismissible banner
+with the changelog link when one exists. It never updates itself.
+To update: download a backup first (Admin → Backup), click **Sync fork**
+on GitHub (or `git fetch upstream && git merge upstream/main`), then
+redeploy. Workers Builds redeploys automatically and migrations run as
+part of the deploy script. All customisation lives in admin settings,
+not code, so syncs stay conflict-free. Do not edit code in your fork
+unless you are ready to resolve merge conflicts on update. The current
+version is shown in the admin footer, Settings → Updates and
+`/api/health`.
+
+## CPU limits and PDF watermarking
+
+Most of Shelfstack fits the Workers free plan. PDF watermarking is the
+exception: stamping parses the whole PDF in the Worker, and the free
+plan's ~10ms CPU budget per invocation only suits small PDFs. If you
+enable watermarking for files beyond a few MB or a few dozen pages,
+use **Workers Paid** ($5/month, 30s+ CPU). The size/page guards in
+Settings → PDF watermark bound each job either way, and buyers always
+fall back to the original file if a stamp cannot be produced.
 
 ## Manual deploy (developers)
 

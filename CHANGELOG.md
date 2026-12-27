@@ -3,6 +3,60 @@
 All notable changes to Shelfstack are documented here. The project is in
 private development; versions are pre-1.0 and may change without notice.
 
+## 0.8.0 — Increment H: PDF watermark + update notice
+
+- PDF watermarking, per-product opt-in (product form toggle; bundles
+  stamp when the bundle or the file's own product has it on; non-PDF
+  files unaffected). On a paid order, one job per order item + PDF
+  file is queued on the existing queue (new `watermark` message type;
+  cron sweep re-queues lost/stuck jobs) and the buyer-stamped copy is
+  cached in R2 under `watermarked/...`. Downloads serve the stamped
+  copy when one exists and the untouched original otherwise —
+  pending, unsupported and failed jobs never block the buyer, and the
+  thank-you page + delivery email say when a personalised copy is
+  ready or still preparing. Original/stamped SHA-256, page count,
+  stamp text and failure reason are recorded per job; the order page
+  shows status with a regenerate button (old stamped copy keeps
+  serving until the new one is ready).
+- Built-in minimal PDF stamper (no new dependency): appends an
+  incremental update — Helvetica font, transparency states, one stamp
+  content stream per page, rewritten page dictionaries with merged
+  resources — so the original file is a byte-for-byte prefix of the
+  stamped copy. Supports unencrypted PDFs with classic xref tables
+  or xref streams, including FlateDecode object streams (modern
+  pdfTeX/qpdf/Adobe output; verified against a real pdfTeX file).
+  Encrypted PDFs, non-Flate object streams, corrupt files and PDFs
+  over the size/page guards are detected and fall back to the
+  original with an admin-visible reason. Settings: stamp text
+  template (`{{email}}`, `{{order_number}}`, `{{order_id}}`,
+  `{{store_name}}`, `{{product_title}}`, `{{date}}`), position
+  (diagonal/footer/both), opacity, font size, size + page guards.
+  CPU honesty in admin/docs: free-plan ~10ms CPU only suits small
+  PDFs; Workers Paid recommended beyond a few MB / a few dozen
+  pages. Rotated pages stamp in unrotated page space; stamp text is
+  WinAnsi. A deterrent, not DRM.
+- Update notice: Settings → Updates configures the GitHub repo
+  (default `shelfstack/shelfstack` placeholder), checks releases API
+  then tags fallback, KV-cached to at most one automatic check per
+  day (cron + admin visits; force-check button), semver compare
+  against the running version, dismissible admin banner with
+  release/changelog link and Sync fork instructions, current version
+  in the admin footer, Settings and `/api/health`. No auto-update.
+  Private repo / no releases / network failure shows "could not
+  check" in Settings only, never a banner.
+- Migration `0010_increment_h.sql` (`products.pdf_watermark_enabled`,
+  `watermark_jobs`). Backup export/import round-trips the toggle.
+  Nothing is seeded.
+- Smoke suite extended from 390 to 420 checks (hand-crafted
+  multi-page PDF fixture bought via TEST gateway, queue processing,
+  stamped download with original prefix + hashes + page count,
+  non-PDF unaffected, xref-stream-without-pages/corrupt/encrypted
+  fallback to the exact original, xref-stream + object-stream PDF
+  stamping ready, size guard, template/position regenerate, backup
+  round-trip; injected release/tag payloads and semver compare in
+  test mode, banner + dismiss, error state, invalid repo, injection
+  rejected outside test mode, version surfaces).
+
 ## 0.7.0 — Increment G: Lead magnet funnel
 
 - Lead magnet product type (product form: headline, button text,

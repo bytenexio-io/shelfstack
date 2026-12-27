@@ -64,6 +64,19 @@ import { registerAdminIntegrations } from "./admin_integrations";
 import { registerAdminContent } from "./admin_content";
 import { registerAdminPricingLicenses } from "./admin_pricing_licenses";
 import { registerAdminLeads } from "./admin_leads";
+import { registerAdminWatermarkUpdates } from "./admin_watermark";
+import {
+  DEFAULT_WATERMARK_TEMPLATE,
+  WATERMARK_SETTING_KEYS,
+  listOrderWatermarks,
+} from "../lib/watermark";
+import {
+  DEFAULT_UPDATE_REPO,
+  SYNC_FORK_INSTRUCTIONS,
+  UPDATE_SETTING_KEYS,
+  appVersion,
+  getCachedUpdate,
+} from "../lib/updates";
 import { listOrderLicenseKeys, revokeOrderLicenses } from "../lib/licenses";
 import { cleanRichTextForSave, richTextField } from "../lib/richtext";
 import {
@@ -439,6 +452,7 @@ interface ProductRow {
   lead_button_text: string;
   lead_stop_mode: string;
   lead_related_product_id: string | null;
+  pdf_watermark_enabled: number;
 }
 
 admin.get("/admin/products", async (c) => {
@@ -675,6 +689,12 @@ async function productForm(
       </div>
     </div>
     <div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">PDF watermark</h2>
+      <p class="muted">When on, every buyer of this product gets a personalised copy of its PDF files, stamped with their email and order number (diagonal and/or footer; template, opacity, position and size in <a href="/admin/settings#watermark">Settings → PDF watermark</a>). The stamped copy is generated in the background after payment and cached per order; until it is ready — and if a PDF cannot be stamped (encrypted, corrupt, over the size guard) — buyers download the original, so nobody is ever blocked. The original file is never modified. Non-PDF files are unaffected. Bundles: files are stamped when the bundle or the file's own product has this on. Per-order status and regenerate live on the order page.</p>
+      <div style="margin:14px 0"><input type="hidden" name="_watermark_marker" value="1"><input type="checkbox" id="pdf_watermark_enabled" name="pdf_watermark_enabled" value="1" ${p?.pdf_watermark_enabled ? "checked" : ""} style="width:auto">
+      <label for="pdf_watermark_enabled" style="display:inline;font-weight:500;margin:0">Stamp buyer email + order number onto PDF downloads</label></div>
+    </div>
+    <div class="card" style="margin-top:18px">
       <h2 style="margin-top:0">Deliverable files</h2>
       ${files.length ? `<table><tr><th scope="col">File</th><th scope="col">Size</th></tr>${files.map((f) => `<tr><td>${esc(f.filename)}</td><td>${(f.size_bytes / 1024).toFixed(1)} KB</td></tr>`).join("")}</table>` : "<p class='muted'>No files yet. Buyers receive these as signed download links.</p>"}
       <label for="deliverable">Add file (PDF, zip, audio…)</label><input id="deliverable" type="file" name="deliverable">
@@ -862,6 +882,7 @@ function productFieldsFromForm(form: FormData) {
     })(),
     license_prefix: String(form.get("license_prefix") ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8),
     license_auto_generate: !form.has("_license_marker") || form.get("license_auto_generate") === "1" ? 1 : 0,
+    pdf_watermark_enabled: form.has("_watermark_marker") && form.get("pdf_watermark_enabled") === "1" ? 1 : 0,
   };
 }
 
@@ -933,8 +954,9 @@ admin.post("/admin/products", async (c) => {
          template, show_benefits, show_faq, show_guarantee, show_testimonials,
          meta_title, meta_description, availability_text,
          license_enabled, license_seats, license_expiry_days, license_prefix, license_auto_generate,
-         lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode, lead_related_product_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode, lead_related_product_id,
+         pdf_watermark_enabled)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(id, f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
@@ -949,7 +971,7 @@ admin.post("/admin/products", async (c) => {
         f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
         f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate,
         f.product_type === "lead_magnet" ? 1 : 0, f.lead_headline, f.lead_button_text,
-        f.lead_stop_mode, f.lead_related_product_id)
+        f.lead_stop_mode, f.lead_related_product_id, f.pdf_watermark_enabled)
       .run();
   } catch {
     return c.html(adminPage({ title: "New product", active: "products", body: "<p>That slug is already used by another product. Change the slug and try again.</p>" }), 400);
@@ -990,6 +1012,7 @@ admin.post("/admin/products/:id", async (c) => {
          license_prefix = ?, license_auto_generate = ?,
          lead_magnet_enabled = ?, lead_headline = ?, lead_button_text = ?,
          lead_stop_mode = ?, lead_related_product_id = ?,
+         pdf_watermark_enabled = ?,
          updated_at = datetime('now')
        WHERE id = ?`,
     )
@@ -1006,7 +1029,7 @@ admin.post("/admin/products/:id", async (c) => {
         f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
         f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate,
         f.product_type === "lead_magnet" ? 1 : 0, f.lead_headline, f.lead_button_text,
-        f.lead_stop_mode, f.lead_related_product_id, id)
+        f.lead_stop_mode, f.lead_related_product_id, f.pdf_watermark_enabled, id)
       .run();
   } catch {
     return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>That slug is already used by another product.</p>" }), 400);
@@ -1083,6 +1106,7 @@ admin.get("/admin/orders/:id", async (c) => {
     .bind(order.id)
     .all<{ gateway: string; gateway_refund_id: string; amount_minor: number; currency: string; status: string; actor: string; created_at: string }>();
   const orderLicenses = await listOrderLicenseKeys(c.env, order.id).catch(() => []);
+  const orderWatermarks = await listOrderWatermarks(c.env, order.id).catch(() => []);
   const refundedMinor = order.refunded_minor ?? 0;
   const refundable = order.total_minor - refundedMinor;
   const refundError = c.req.query("refund_error");
@@ -1138,6 +1162,12 @@ admin.get("/admin/orders/:id", async (c) => {
         <table><tr><th scope="col">Amount</th><th scope="col">Gateway</th><th scope="col">Refund ID</th><th scope="col">Status</th><th scope="col">By</th><th scope="col">Date</th></tr>
         ${refunds.results.map((r) => `<tr><td>${fmtMoney(r.amount_minor, r.currency)}</td><td>${esc(r.gateway)}</td><td>${esc(r.gateway_refund_id)}</td><td>${esc(r.status)}</td><td>${esc(r.actor)}</td><td>${esc(r.created_at)}</td></tr>`).join("")}
         </table></div>` : ""}
+      ${orderWatermarks.length ? `<div class="card" style="margin-top:18px"><h2 style="margin-top:0">PDF watermarks</h2>
+      <p class="muted">Buyer-stamped PDF copies for this order. Downloads serve the stamped copy when one exists and the original otherwise, so pending/unsupported/failed never blocks the buyer.</p>
+      <table><tr><th scope="col">File</th><th scope="col">Status</th><th scope="col">Stamp</th><th scope="col">Pages</th><th scope="col">Updated</th><th scope="col"></th></tr>
+      ${orderWatermarks.map((j) => `<tr><td>${esc(j.filename)}${j.detail ? `<div class="muted">${esc(j.detail)}</div>` : ""}</td><td>${statusBadge(j.status)}${j.reason ? ` <span class="muted">${esc(j.reason)}</span>` : ""}</td><td>${esc(j.stamp_text || "—")}</td><td>${j.page_count ?? "—"}</td><td>${esc(j.updated_at)}</td>
+        <td><form method="post" action="/admin/orders/${order.id}/watermarks/${j.id}/regenerate"><button class="btn secondary small" type="submit">Regenerate</button></form></td></tr>`).join("")}
+      </table></div>` : ""}
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Emails</h2>
       ${emails.results.length ? `<table><tr><th scope="col">Status</th><th scope="col">Provider</th><th scope="col">Attempts</th><th scope="col">Error</th><th scope="col">Date</th></tr>
         ${emails.results.map((e) => `<tr><td>${statusBadge(e.status)}</td><td>${esc(e.provider || "—")}</td><td>${e.attempts}</td><td>${esc(e.last_error || "—")}</td><td>${esc(e.created_at)}</td></tr>`).join("")}</table>` : "<p class='muted'>No emails for this order.</p>"}
@@ -1669,6 +1699,8 @@ const SETTINGS_FORM_KEYS = [
     ...ABANDONED_SETTING_KEYS,
     ...THEME_SETTING_KEYS,
     ...INTEGRATION_SETTING_KEYS,
+    ...WATERMARK_SETTING_KEYS,
+    ...UPDATE_SETTING_KEYS,
   ]),
 ];
 
@@ -1687,10 +1719,21 @@ const CHECKBOX_SETTING_KEYS = new Set([
   "meta_advanced_matching",
   "custom_code_enabled",
   "cf_image_resizing_enabled",
+  "update_check_enabled",
 ]);
 
 admin.get("/admin/settings", async (c) => {
   const s = await getSettings(c.env, SETTINGS_FORM_KEYS);
+  const updateInfo = await getCachedUpdate(c.env).catch(() => null);
+  const updateStatusHtml = !updateInfo
+    ? `<p class="muted">Not checked yet. Automatic checks run at most once a day (cron + admin visits); use the button to check now.</p>`
+    : updateInfo.status === "disabled"
+      ? `<p class="muted">Update checks are off.</p>`
+      : updateInfo.status === "error"
+        ? `<p class="muted">Could not check for updates${updateInfo.checkedAt ? ` (last tried ${esc(updateInfo.checkedAt.slice(0, 16).replace("T", " "))} UTC)` : ""}. ${esc(updateInfo.detail)}</p>`
+        : updateInfo.updateAvailable
+          ? `<p><strong>Shelfstack ${esc(updateInfo.latestVersion ?? "")} is available</strong> (you are on ${esc(updateInfo.currentVersion)})${updateInfo.dismissed ? " — banner dismissed for this version" : ""}. ${updateInfo.releaseUrl ? `<a href="${esc(updateInfo.releaseUrl)}" target="_blank" rel="noopener">View release &amp; changelog</a>` : ""}</p>`
+          : `<p class="muted">You are on the latest known version (${esc(updateInfo.latestVersion ?? updateInfo.currentVersion)}${updateInfo.checkedAt ? `, checked ${esc(updateInfo.checkedAt.slice(0, 16).replace("T", " "))} UTC` : ""}).</p>`;
   const secretField = (key: string, label: string) => `
     <label for="${key}">${label}</label>
     <input id="${key}" name="${key}" type="password" autocomplete="off"
@@ -1857,6 +1900,34 @@ admin.get("/admin/settings", async (c) => {
         <input id="reconciliation_stale_hours" name="reconciliation_stale_hours" type="number" min="0" step="1" value="${esc(s.reconciliation_stale_hours || "24")}" style="max-width:220px">
       </div>
 
+      <div class="card" style="margin-top:18px" id="watermark"><h2 style="margin-top:0">PDF watermark</h2>
+        <p class="muted">Applies to products with PDF watermarking on (Admin → Products → edit). Each buyer gets a copy stamped with the text below; the original file is never modified, and buyers always get a download — the stamped copy once it is ready, the original until then or if stamping is not possible. Supported: unencrypted PDFs with a classic xref table or an xref stream, including dictionaries compressed in FlateDecode object streams (modern pdfTeX/qpdf/Adobe output). Encrypted PDFs cannot be stamped and fall back to the original; the order page shows the reason. <strong>CPU limits:</strong> stamping parses the whole PDF in the Worker. The free plan allows about 10ms CPU per invocation — enough only for small PDFs; <strong>Workers Paid is recommended</strong> for watermarking beyond a few MB or a few dozen pages. Guidance: keep stamped PDFs under ~10MB / ~200 pages on Paid, smaller on free; the guards below bound each job.</p>
+        ${textField("watermark_text_template", "Stamp text — variables: {{email}} {{order_number}} {{order_id}} {{store_name}} {{product_title}} {{date}}", "", DEFAULT_WATERMARK_TEMPLATE)}
+        <div class="grid cols2">
+          <div>${selectField("watermark_position", "Position", [["both", "Diagonal + footer"], ["diagonal", "Diagonal only"], ["footer", "Footer only"]])}</div>
+          <div><label for="watermark_opacity_percent">Diagonal opacity % (3–90; footer stays at least 40% so it remains legible)</label>
+          <input id="watermark_opacity_percent" name="watermark_opacity_percent" type="number" min="3" max="90" step="1" value="${esc(s.watermark_opacity_percent || "18")}"></div>
+          <div><label for="watermark_font_size">Diagonal font size (pt; footer size is derived, both shrink to fit)</label>
+          <input id="watermark_font_size" name="watermark_font_size" type="number" min="10" max="96" step="1" value="${esc(s.watermark_font_size || "28")}"></div>
+          <div><label for="watermark_max_size_mb">Size guard: do not stamp PDFs larger than (MB)</label>
+          <input id="watermark_max_size_mb" name="watermark_max_size_mb" type="number" min="0" step="any" value="${esc(s.watermark_max_size_mb || "25")}"></div>
+          <div><label for="watermark_max_pages">Page guard: do not stamp PDFs with more pages than</label>
+          <input id="watermark_max_pages" name="watermark_max_pages" type="number" min="1" step="1" value="${esc(s.watermark_max_pages || "500")}"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:18px" id="updates"><h2 style="margin-top:0">Updates</h2>
+        <p class="muted">Current version: <strong>Shelfstack v${esc(appVersion(c.env))}</strong>. Shelfstack checks the GitHub repo below for a newer release (releases first, then version tags) at most once a day and shows a banner in admin when one exists. It never updates itself. The default repo is a placeholder — set it to the repo you deployed from (your fork's upstream) once that exists. A private repo or one with no releases simply shows "could not check" here, with no banner.</p>
+        ${updateStatusHtml}
+        ${textField("update_repo", "Update source repo (owner/repo)", DEFAULT_UPDATE_REPO, DEFAULT_UPDATE_REPO)}
+        ${checkField("update_check_enabled", "Check for updates automatically (at most once a day)", true)}
+        <p class="muted">${esc(SYNC_FORK_INSTRUCTIONS)}</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px">
+          <button class="btn secondary" type="button" id="updateCheck">Check for updates now</button>
+        </div>
+        <div id="updateCheckResult" style="margin-top:14px"></div>
+      </div>
+
       <p style="margin-top:22px"><button class="btn" type="submit">Save settings</button></p>
       </form>
       <script>
@@ -1879,6 +1950,26 @@ admin.get("/admin/settings", async (c) => {
         document.getElementById('testConn').addEventListener('click', function(){ call('/admin/api/email/test-connection'); });
         document.getElementById('testSend').addEventListener('click', function(){ call('/admin/api/email/test-send'); });
         document.getElementById('dnsCheck').addEventListener('click', function(){ call('/admin/api/email/dns-check'); });
+        var updateBtn = document.getElementById('updateCheck');
+        if (updateBtn) updateBtn.addEventListener('click', async function(){
+          var box = document.getElementById('updateCheckResult');
+          box.innerHTML = '<p class="muted">Checking GitHub… (save settings first if you just changed the repo)</p>';
+          try {
+            var csrf = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+            var res = await fetch('/admin/api/updates/check', {method:'POST', headers:{'content-type':'application/json','x-csrf-token':csrf}, body: JSON.stringify({force:true})});
+            var data = await res.json();
+            var u = data.update || {};
+            if (u.status === 'ok' && u.updateAvailable) {
+              box.innerHTML = '<p>✅ <strong>Shelfstack ' + u.latestVersion + ' is available</strong> (you are on ' + u.currentVersion + '). Reload the page to see the banner and update instructions.</p>';
+            } else if (u.status === 'ok') {
+              box.innerHTML = '<p>✅ You are on the latest known version (' + (u.latestVersion || u.currentVersion) + ').</p>';
+            } else if (u.status === 'disabled') {
+              box.innerHTML = '<p>Update checks are off. Enable them above and save settings first.</p>';
+            } else {
+              box.innerHTML = '<p>❌ ' + (u.detail || data.error || 'Could not check for updates.') + '</p>';
+            }
+          } catch (e) { box.innerHTML = '<p>❌ ' + e.message + '</p>'; }
+        });
         var abandonedBtn = document.getElementById('abandonedRun');
         if (abandonedBtn) abandonedBtn.addEventListener('click', async function(){
           var box = document.getElementById('abandonedResult');
@@ -2040,3 +2131,4 @@ registerAdminIntegrations(admin);
 registerAdminContent(admin);
 registerAdminPricingLicenses(admin);
 registerAdminLeads(admin);
+registerAdminWatermarkUpdates(admin);

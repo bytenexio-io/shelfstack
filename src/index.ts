@@ -20,6 +20,15 @@ import {
 } from "./lib/security";
 import { simplePage } from "./lib/html";
 import { processOutboxMessage } from "./lib/email";
+import { processWatermarkJob, runWatermarkSweep } from "./lib/watermark";
+import {
+  adminFooterHtml,
+  appVersion,
+  checkForUpdate,
+  getCachedUpdate,
+  updateBannerHtml,
+  updateCacheStale,
+} from "./lib/updates";
 import { getComplianceSettings, purgeOldEvents } from "./lib/compliance";
 import { runAbandonedRecovery } from "./lib/abandoned";
 import { runLeadSequences } from "./lib/leads";
@@ -95,6 +104,29 @@ app.use("*", async (c, next) => {
       .replace(/<script(?![^>]*\bnonce=)/g, `<script nonce="${nonce}"`)
       .replace(/<style(?![^>]*\bnonce=)/g, `<style nonce="${nonce}"`);
     if (c.req.path.startsWith("/admin") && c.req.path !== "/admin/login") {
+      // Update banner (from the KV cache only — no network on page
+      // loads) + version footer. A stale cache refreshes in the
+      // background, at most once a day.
+      try {
+        const updateInfo = await getCachedUpdate(c.env);
+        const banner = updateBannerHtml(updateInfo);
+        if (banner) {
+          html = html.replace(/(<main\b[^>]*>)/, `$1${banner}`);
+        }
+        if (updateCacheStale(updateInfo)) {
+          c.executionCtx.waitUntil(
+            checkForUpdate(c.env).catch(() => undefined),
+          );
+        }
+      } catch {
+        // Banner is best-effort; never break admin pages for it.
+      }
+      if (html.includes("</main>")) {
+        html = html.replace(
+          "</main>",
+          `${adminFooterHtml(appVersion(c.env))}</main>`,
+        );
+      }
       const csrf = await csrfTokenForSession(c.env, c.req.header("cookie"));
       if (csrf) {
         c.set("csrfToken", csrf);
@@ -232,7 +264,7 @@ app.get("/api/health", async (c) => {
     }
   }
   return c.json(
-    { ok, version: c.env.APP_VERSION, setupDone, checks, migrationLevel, configured },
+    { ok, version: appVersion(c.env), setupDone, checks, migrationLevel, configured },
     ok ? 200 : 503,
   );
 });
@@ -387,13 +419,21 @@ app.notFound((c) => c.json({ error: "Not found." }, 404));
 export default {
   fetch: app.fetch,
 
-  // Email outbox consumer: sends via the configured provider with
-  // queue-level retries (exponential-ish backoff), max 5 attempts
-  // enforced in processOutboxMessage.
-  async queue(batch: MessageBatch<{ outboxId: string }>, env: Env): Promise<void> {
+  // Queue consumer (the EMAIL_QUEUE binding carries both message
+  // types; renaming it would break existing deploys): email outbox
+  // sends via the configured provider, and PDF watermark jobs.
+  // Queue-level retries with backoff; per-message attempt caps live
+  // in processOutboxMessage / processWatermarkJob.
+  async queue(
+    batch: MessageBatch<{ outboxId?: string; type?: string; jobId?: string }>,
+    env: Env,
+  ): Promise<void> {
     for (const message of batch.messages) {
       try {
-        const result = await processOutboxMessage(env, message.body.outboxId);
+        const result =
+          message.body.type === "watermark" && message.body.jobId
+            ? await processWatermarkJob(env, message.body.jobId)
+            : await processOutboxMessage(env, message.body.outboxId ?? "");
         if (result === "retry") {
           message.retry({ delaySeconds: Math.min(900, 60 * 2 ** message.attempts) });
         } else {
@@ -442,6 +482,9 @@ export default {
       await runAbandonedRecovery(env, "").catch(() => undefined);
       await runLeadSequences(env, "").catch(() => undefined);
       await runAnalyticsRollup(env).catch(() => undefined);
+      await runWatermarkSweep(env).catch(() => undefined);
+      // Update check: KV-cached, so this hits GitHub at most daily.
+      await checkForUpdate(env).catch(() => undefined);
     } catch {
       // Cron failures must not crash the Worker; next run retries.
     }

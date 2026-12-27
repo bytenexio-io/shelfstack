@@ -531,6 +531,7 @@ export function registerAdminOps(admin: Admin): void {
         str(p.lead_headline, 200),
         str(p.lead_button_text, 80),
         ["any", "related", "never"].includes(str(p.lead_stop_mode)) ? str(p.lead_stop_mode) : "any",
+        p.pdf_watermark_enabled === 1 || p.pdf_watermark_enabled === true ? 1 : 0,
       ];
       const existing = await c.env.DB.prepare("SELECT id FROM products WHERE slug = ?")
         .bind(slug).first<{ id: string }>();
@@ -549,6 +550,7 @@ export function registerAdminOps(admin: Admin): void {
              availability_text=?, license_enabled=?, license_seats=?,
              license_expiry_days=?, license_prefix=?, license_auto_generate=?,
              lead_magnet_enabled=?, lead_headline=?, lead_button_text=?, lead_stop_mode=?,
+             pdf_watermark_enabled=?,
              updated_at=datetime('now') WHERE slug=?`,
         ).bind(...fields, slug).run();
         counts.productsUpdated++;
@@ -564,8 +566,9 @@ export function registerAdminOps(admin: Admin): void {
              show_guarantee, show_testimonials, meta_title, meta_description,
              availability_text, license_enabled, license_seats,
              license_expiry_days, license_prefix, license_auto_generate,
-             lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode)
-           VALUES (${Array(43).fill("?").join(", ")})`,
+             lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode,
+             pdf_watermark_enabled)
+           VALUES (${Array(44).fill("?").join(", ")})`,
         ).bind(crypto.randomUUID(), slug, ...fields).run();
         counts.productsCreated++;
       }

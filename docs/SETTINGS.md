@@ -727,3 +727,67 @@ captures ref/UTM from the host page URL).
   search filters, CSV export and delete. An explicit cookie-consent
   decline strips ref/UTM from the lead record and suppresses
   analytics events for that lead.
+
+## PDF watermark (Settings → PDF watermark, per product)
+
+Turn it on per product in **Admin → Products → edit → PDF watermark**.
+Every paid order then queues a buyer-stamped copy of that product's PDF
+deliverables (bundles: stamped when the bundle or the file's own product
+has it on; non-PDF files are never touched). The stamped copy is cached
+in R2 per order item; the original file is never modified. Downloads
+serve the stamped copy when one exists and the original otherwise —
+while a stamp is still preparing, and if stamping turns out to be
+impossible, the buyer simply gets the original, so nobody is blocked.
+The thank-you page and delivery email say when a personalised copy is
+ready or still preparing. Per-order status (pending / processing /
+ready / unsupported / failed, with the reason) and a **Regenerate**
+button live on the order page; regenerating after changing the settings
+below re-stamps with the new look, and the old stamped copy keeps being
+served until the new one is ready.
+
+Settings: stamp text template (`{{email}}`, `{{order_number}}`,
+`{{order_id}}`, `{{store_name}}`, `{{product_title}}`, `{{date}}`),
+position (diagonal + footer, diagonal only, footer only), diagonal
+opacity % (the footer stays at least 40% so it remains legible),
+diagonal font size (footer size derived; both shrink to fit the page),
+and size/page guards — PDFs over either guard are served unstamped with
+the reason shown on the order.
+
+**Supported PDFs, honestly:** unencrypted PDFs with a classic xref
+table or an xref stream, including page/resource dictionaries
+compressed in FlateDecode object streams — most ebook/report
+generators, Word, modern pdfTeX/LaTeX, qpdf/Adobe optimized output,
+browser print-to-PDF and similar exports, including linearized files.
+**Not supported** (detected, original served, reason in admin):
+encrypted/password-protected PDFs (upload an unencrypted copy),
+object streams with non-Flate filters, corrupt files, and PDFs over
+your guards. Rotated pages are stamped in
+unrotated page space, so a footer can land on a side edge. Stamp text
+is WinAnsi (Helvetica): characters outside WinAnsi become `?`. This is
+a sharing deterrent, not DRM — a determined buyer can remove it.
+
+**CPU limits:** stamping parses the whole PDF in the Worker. The free
+plan allows about 10ms CPU per invocation, which is not enough for big
+PDFs; **Workers Paid is recommended** for watermarking beyond a few MB
+or a few dozen pages. Guidance: under ~10MB / ~200 pages on Paid,
+smaller on free. Jobs run on the existing queue with a cron sweep as
+the safety net, so a CPU-killed job retries instead of failing the
+order.
+
+## Updates (Settings → Updates)
+
+Shelfstack shows its current version in the admin footer, in
+Settings → Updates and at `/api/health`. When update checks are on, it
+asks GitHub for the latest release of the configured repo
+(`owner/repo`; the default `shelfstack/shelfstack` is a placeholder —
+set it to the upstream repo you deployed from), falling back to the
+highest version tag when there are no releases. The result is cached in
+KV, so automatic checks (cron + admin visits) hit GitHub at most once a
+day; **Check for updates now** forces one. A newer version shows a
+banner in admin with the release/changelog link and Sync fork
+instructions; dismissing hides it for that version only. There is no
+auto-update: back up (Admin → Backup), sync your fork on GitHub, and
+redeploy (migrations run as part of the deploy). A private repo, a repo
+with no releases/tags, or GitHub being unreachable shows "could not
+check" in Settings only — no banner. Turn checks off entirely with the
+toggle if you prefer to watch releases yourself.

@@ -31,6 +31,13 @@
 // constraint, bump + funnel geo prices, revenue by country) and
 // license keys (pool generate/import, assignment uniqueness, seats,
 // checksum, revoke/reissue, expiry, pending fill, refund revocation).
+// Increment H: PDF watermark (hand-crafted multi-page PDF fixture,
+// queue processing, stamped download with original prefix intact,
+// non-PDF unaffected, xref-stream/corrupt fallback to original, size
+// guard, template/position regenerate, backup round-trip) and update
+// notice (injected release/tag payloads + semver compare in test mode,
+// banner + dismiss, error state without banner, invalid repo,
+// test-mode guard on injection, version in footer/health/settings).
 // Increment G: lead magnets (landing, honeypot, CORS embed endpoint,
 // double opt-in confirm/expiry/resend/single-use, duplicate signup,
 // signed free download, sequence 0/1/3 scheduling + no double-send,
@@ -239,7 +246,8 @@ check("security headers present (nosniff, frame, referrer, permissions)",
   (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
 const health2 = await (await req("/api/health", { auth: false })).json();
 check("extended health: migration level + configured summary, no secrets",
-  health2.ok === true && String(health2.migrationLevel).includes("0009") &&
+  health2.ok === true && String(health2.migrationLevel).includes("0010") &&
+  health2.version === "0.8.0" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -2877,6 +2885,421 @@ const auditG = await (await req("/admin/security/audit")).text();
 check("audit log records lead actions",
   ["lead_step_created", "lead_sequence_run", "leads_csv_export", "lead_deleted"]
     .every((action) => auditG.includes(action)));
+
+
+// ---------- Increment H: PDF watermark + update notice ----------
+
+// Hand-crafted minimal 3-page PDF (classic xref, inherited resources
+// on page 2, own MediaBox on page 3) — a real PDF the stamper must
+// handle, built byte-exact so hashes/prefix can be asserted.
+function buildPdfFixture() {
+  const objs = [];
+  objs[1] = `<< /Type /Catalog /Pages 2 0 R >>`;
+  objs[2] = `<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> >>`;
+  const content = (t) => {
+    const stream = `BT /F1 24 Tf 72 720 Td (${t}) Tj ET\n`;
+    return `<< /Length ${stream.length} >>\nstream\n${stream}endstream`;
+  };
+  objs[3] = `<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Resources << /Font << /F1 6 0 R >> /ProcSet [/PDF /Text] >> >>`;
+  objs[4] = `<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>`;
+  objs[5] = `<< /Type /Page /Parent 2 0 R /Contents [9 0 R] /MediaBox [0 0 595 842] >>`;
+  objs[6] = `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>`;
+  objs[7] = content("Page one");
+  objs[8] = content("Page two");
+  objs[9] = content("Page three");
+  let out = "%PDF-1.4\n";
+  const offsets = [0];
+  for (let i = 1; i <= 9; i++) {
+    offsets[i] = out.length;
+    out += `${i} 0 obj\n${objs[i]}\nendobj\n`;
+  }
+  const xref = out.length;
+  out += `xref\n0 10\n0000000000 65535 f \n`;
+  for (let i = 1; i <= 9; i++) out += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
+}
+const pdfFixture = buildPdfFixture();
+const pdfFixtureSha = createHash("sha256").update(pdfFixture).digest("hex");
+const xrefStreamFixture = Buffer.from(
+  "%PDF-1.5\n5 0 obj\n<< /Type /XRef /Length 4 /Root 1 0 R >>\nstream\nxxxx\nendstream\nendobj\nstartxref\n9\n%%EOF\n",
+  "latin1",
+);
+const corruptFixture = Buffer.from("%PDF-1.4 this is not really a pdf at all", "latin1");
+
+async function createProductWithFile(fields, content, filename, type) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) form.set(k, v);
+  form.set("deliverable", new Blob([content], { type }), filename);
+  const res = await req("/admin/products", { method: "POST", body: form });
+  const loc = res.headers.get("location") ?? "";
+  return { status: res.status, id: loc.split("/").pop() };
+}
+let wmIpSeq = 20;
+async function buyProduct(slug, email) {
+  const ip = `203.0.113.${wmIpSeq++}`;
+  const create = await (await fetch(`${base}/api/checkout/create`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      slug, email, gateway: "test", termsAccepted: true, consent: "accepted",
+      idempotencyKey: `smoke-${runId}-${Math.random().toString(36).slice(2)}`,
+    }),
+  })).json();
+  const complete = await fetch(`${base}/api/checkout/test-complete`, {
+    method: "POST", redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": ip },
+    body: new URLSearchParams({ orderId: create.orderId }),
+  });
+  return { orderId: create.orderId, thankYouPath: complete.headers.get("location") ?? "" };
+}
+async function watermarksOf(orderId) {
+  const data = await (await req(`/admin/api/orders/${orderId}/watermarks`)).json();
+  return data.watermarks ?? [];
+}
+async function waitWatermark(orderId, statuses, timeoutMs = 25000) {
+  const deadline = Date.now() + timeoutMs;
+  let jobs = [];
+  while (Date.now() < deadline) {
+    jobs = await watermarksOf(orderId);
+    if (jobs.length && jobs.every((j) => statuses.includes(j.status))) return jobs;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return jobs;
+}
+async function downloadBytes(path) {
+  const res = await fetch(`${base}${path}`, {
+    redirect: "manual",
+    headers: { "cf-connecting-ip": `203.0.113.${wmIpSeq++}` },
+  });
+  return {
+    status: res.status,
+    contentType: res.headers.get("content-type") ?? "",
+    bytes: Buffer.from(await res.arrayBuffer()),
+  };
+}
+async function freshDownloadPath(thankYouPath) {
+  const page = await (await req(thankYouPath, { auth: false })).text();
+  return {
+    page,
+    path: page.match(/href="(?:https?:\/\/[^"]+)?(\/download\/[a-f0-9]+)"/)?.[1] ?? "",
+  };
+}
+
+// Settings UI + save watermark settings.
+const settingsPageH = await (await req("/admin/settings")).text();
+check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
+  settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
+  settingsPageH.includes("Shelfstack v0.8.0") &&
+  settingsPageH.includes("shelfstack/shelfstack") &&
+  settingsPageH.includes("Workers Paid is recommended") &&
+  settingsPageH.includes("Check for updates now"));
+await saveSettingsPartial({
+  watermark_text_template: "Licensed to {{email}} - Order {{order_number}}",
+  watermark_position: "both",
+  watermark_opacity_percent: "18",
+  watermark_font_size: "28",
+  watermark_max_size_mb: "25",
+  watermark_max_pages: "500",
+});
+const maskedH = await (await req("/admin/api/settings")).json();
+check("watermark settings saved and readable via settings API",
+  maskedH.watermark_position === "both" && maskedH.watermark_opacity_percent === "18" &&
+  maskedH.watermark_max_pages === "500");
+
+// Watermarked PDF product, bought via TEST gateway.
+const wmProduct = await createProductWithFile({
+  title: `Watermarked Ebook ${runId}`, slug: `wm-ebook-${runId}`,
+  description: "A watermarked ebook.", price: "12.99", currency: "USD",
+  status: "active", _watermark_marker: "1", pdf_watermark_enabled: "1",
+}, pdfFixture, `wm-ebook-${runId}.pdf`, "application/pdf");
+check("watermarked PDF product created", wmProduct.status === 302 && Boolean(wmProduct.id));
+const wmEditPage = await (await req(`/admin/products/${wmProduct.id}`)).text();
+check("product form shows PDF watermark toggle checked",
+  wmEditPage.includes("PDF watermark") &&
+  /id="pdf_watermark_enabled"[^>]*checked/.test(wmEditPage));
+
+const wmBuy = await buyProduct(`wm-ebook-${runId}`, "buyer-wm@example.com");
+const wmThankYou = await freshDownloadPath(wmBuy.thankYouPath);
+check("thank-you notes personalised PDF (ready or preparing) with download link",
+  wmThankYou.page.includes("personalised") && Boolean(wmThankYou.path),
+  wmThankYou.page.slice(0, 200));
+const wmJobs = await waitWatermark(wmBuy.orderId, ["ready", "unsupported", "failed"]);
+const wmJob = wmJobs[0] ?? {};
+check("watermark job processed via queue to ready (3 pages, stamp text, hashes)",
+  wmJobs.length === 1 && wmJob.status === "ready" && wmJob.pageCount === 3 &&
+  wmJob.stampText.includes("buyer-wm@example.com") && /Order \S+/.test(wmJob.stampText) &&
+  wmJob.originalSha256 === pdfFixtureSha &&
+  wmJob.stampedSha256 && wmJob.stampedSha256 !== wmJob.originalSha256,
+  JSON.stringify(wmJob));
+const wmDownload = await downloadBytes(wmThankYou.path);
+const wmText = wmDownload.bytes.toString("latin1");
+check("download serves stamped copy: differs, original prefix intact, stamp on pages, page count preserved",
+  wmDownload.status === 200 && wmDownload.contentType.includes("application/pdf") &&
+  wmDownload.bytes.length > pdfFixture.length &&
+  wmDownload.bytes.subarray(0, pdfFixture.length).equals(pdfFixture) &&
+  wmText.split("buyer-wm@example.com").length - 1 >= 3 &&
+  wmText.includes("/Count 3") && wmText.includes("/Prev "),
+  `status ${wmDownload.status} bytes ${wmDownload.bytes.length} vs ${pdfFixture.length}`);
+const wmOrderPage = await (await req(`/admin/orders/${wmBuy.orderId}`)).text();
+check("admin order page shows watermark status + regenerate",
+  wmOrderPage.includes("PDF watermarks") && wmOrderPage.includes("ready") &&
+  wmOrderPage.includes("Regenerate") && wmOrderPage.includes("buyer-wm@example.com"));
+
+// Non-PDF file on a watermarked product is unaffected (no job).
+const wmTxt = await createProductWithFile({
+  title: `Watermarked Notes ${runId}`, slug: `wm-notes-${runId}`,
+  description: "Plain notes.", price: "4.99", currency: "USD",
+  status: "active", _watermark_marker: "1", pdf_watermark_enabled: "1",
+}, "PLAIN NOTES CONTENT", `wm-notes-${runId}.txt`, "text/plain");
+const txtBuy = await buyProduct(`wm-notes-${runId}`, "buyer-txt@example.com");
+const txtJobs = await watermarksOf(txtBuy.orderId);
+const txtDl = await freshDownloadPath(txtBuy.thankYouPath);
+const txtDownload = await downloadBytes(txtDl.path);
+check("non-PDF file unaffected: no watermark job, original content served",
+  txtJobs.length === 0 && txtDownload.bytes.toString() === "PLAIN NOTES CONTENT");
+
+// Unsupported (xref stream) and corrupt PDFs fall back to original.
+const encryptedFixture = Buffer.from(
+  pdfFixture.toString("latin1").replace("/Root 1 0 R >>", "/Root 1 0 R /Encrypt 6 0 R >>"),
+  "latin1",
+);
+for (const [label, fixture, slug] of [
+  ["xref-stream-no-pages", xrefStreamFixture, `wm-xref-${runId}`],
+  ["corrupt", corruptFixture, `wm-corrupt-${runId}`],
+  ["encrypted", encryptedFixture, `wm-encrypted-${runId}`],
+]) {
+  const product = await createProductWithFile({
+    title: `Unsupported ${label} ${runId}`, slug,
+    description: "Unsupported PDF.", price: "4.99", currency: "USD",
+    status: "active", _watermark_marker: "1", pdf_watermark_enabled: "1",
+  }, fixture, `${slug}.pdf`, "application/pdf");
+  const buy = await buyProduct(slug, `buyer-${label}@example.com`);
+  const jobs = await waitWatermark(buy.orderId, ["unsupported", "failed", "ready"]);
+  const dl = await freshDownloadPath(buy.thankYouPath);
+  const download = await downloadBytes(dl.path);
+  check(`${label} PDF: job unsupported with reason, download falls back to exact original`,
+    product.status === 302 && jobs.length === 1 && jobs[0].status === "unsupported" &&
+    Boolean(jobs[0].reason) && download.status === 200 &&
+    download.bytes.equals(fixture),
+    JSON.stringify(jobs[0] ?? {}));
+}
+
+// Xref-stream + FlateDecode object-stream PDF (modern pdfTeX/qpdf
+// shape): catalog/pages/page dictionaries compressed in an ObjStm,
+// startxref pointing at an xref stream object. Must stamp ready.
+import { deflateSync } from "node:zlib";
+function buildObjStmFixture() {
+  const contained = [
+    [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+    [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+    [3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"],
+  ];
+  let header = "";
+  let body = "";
+  for (const [num, dict] of contained) {
+    header += `${num} ${body.length} `;
+    body += dict;
+  }
+  const objStmData = deflateSync(Buffer.from(header + body, "latin1"));
+  const contentStream = "BT /F1 24 Tf 72 720 Td (Compressed page) Tj ET\n";
+  const parts = [];
+  const offsets = {};
+  let length = 0;
+  const push = (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "latin1");
+    parts.push(buf);
+    length += buf.length;
+  };
+  push("%PDF-1.5\n");
+  offsets[4] = length;
+  push(`4 0 obj\n<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`);
+  offsets[5] = length;
+  push("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+  offsets[10] = length;
+  push(`10 0 obj\n<< /Type /ObjStm /N ${contained.length} /First ${header.length} /Length ${objStmData.length} /Filter /FlateDecode >>\nstream\n`);
+  push(objStmData);
+  push("\nendstream\nendobj\n");
+  const xrefOffset = length;
+  push(`11 0 obj\n<< /Type /XRef /Size 12 /Root 1 0 R /W [1 4 2] /Length 4 >>\nstream\nxxxx\nendstream\nendobj\n`);
+  push(`startxref\n${xrefOffset}\n%%EOF\n`);
+  return Buffer.concat(parts);
+}
+const objStmFixture = buildObjStmFixture();
+const objStmProduct = await createProductWithFile({
+  title: `ObjStm Ebook ${runId}`, slug: `wm-objstm-${runId}`,
+  description: "Compressed dictionaries.", price: "9.99", currency: "USD",
+  status: "active", _watermark_marker: "1", pdf_watermark_enabled: "1",
+}, objStmFixture, `wm-objstm-${runId}.pdf`, "application/pdf");
+const objStmBuy = await buyProduct(`wm-objstm-${runId}`, "buyer-objstm@example.com");
+const objStmJobs = await waitWatermark(objStmBuy.orderId, ["ready", "unsupported", "failed"]);
+const objStmDl = await freshDownloadPath(objStmBuy.thankYouPath);
+const objStmDownload = await downloadBytes(objStmDl.path);
+check("xref-stream + object-stream PDF stamps ready with buyer stamp, prefix intact",
+  objStmProduct.status === 302 && objStmJobs.length === 1 &&
+  objStmJobs[0].status === "ready" && objStmJobs[0].pageCount === 1 &&
+  objStmDownload.bytes.length > objStmFixture.length &&
+  objStmDownload.bytes.subarray(0, objStmFixture.length).equals(objStmFixture) &&
+  objStmDownload.bytes.toString("latin1").includes("buyer-objstm@example.com"),
+  JSON.stringify(objStmJobs[0] ?? {}));
+
+// Size guard: 0MB makes regeneration unsupported; restoring re-readies.
+await saveSettingsPartial({ watermark_max_size_mb: "0" });
+const guardRegen = await (await req(
+  `/admin/api/orders/${wmBuy.orderId}/watermarks/${wmJob.id}/regenerate`,
+  { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+)).json();
+check("size guard blocks stamping with too_large reason",
+  guardRegen.watermark?.status === "unsupported" &&
+  guardRegen.watermark?.reason === "too_large",
+  JSON.stringify(guardRegen.watermark ?? {}));
+await saveSettingsPartial({ watermark_max_size_mb: "25" });
+
+// Template + position change, then regenerate re-stamps.
+await saveSettingsPartial({
+  watermark_text_template: "Copy for {{email}} ({{order_number}})",
+  watermark_position: "footer",
+});
+const regen = await (await req(
+  `/admin/api/orders/${wmBuy.orderId}/watermarks/${wmJob.id}/regenerate`,
+  { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+)).json();
+check("regenerate after template/position change re-stamps ready",
+  regen.watermark?.status === "ready" &&
+  regen.watermark?.stampText.startsWith("Copy for buyer-wm@example.com"),
+  JSON.stringify(regen.watermark ?? {}));
+const regenDl = await freshDownloadPath(wmBuy.thankYouPath);
+const regenDownload = await downloadBytes(regenDl.path);
+check("download after regenerate carries the new stamp text",
+  regenDownload.bytes.toString("latin1").includes("Copy for buyer-wm@example.com"));
+await saveSettingsPartial({
+  watermark_text_template: "Licensed to {{email}} - Order {{order_number}}",
+  watermark_position: "both",
+});
+
+// Backup round-trip keeps the per-product toggle.
+const backupH = JSON.parse(await (await req("/admin/data/export.json")).text());
+check("backup export includes pdf_watermark_enabled",
+  backupH.products.some((p) => p.slug === `wm-ebook-${runId}` && p.pdf_watermark_enabled === 1));
+await doImport(backupH);
+const backupH2 = JSON.parse(await (await req("/admin/data/export.json")).text());
+check("backup re-import preserves pdf_watermark_enabled",
+  backupH2.products.some((p) => p.slug === `wm-ebook-${runId}` && p.pdf_watermark_enabled === 1));
+
+// ---------- Update notice ----------
+const healthH = await (await req("/api/health", { auth: false })).json();
+check("health reports current version 0.8.0", healthH.version === "0.8.0");
+const adminHomeH = await (await req("/admin")).text();
+check("admin footer shows current version",
+  adminHomeH.includes("Shelfstack v0.8.0") && adminHomeH.includes("Check for updates"));
+
+async function updateCheck(body) {
+  const res = await req("/admin/api/updates/check", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, json: await res.json().catch(() => ({})) };
+}
+// Semver compare via injected payloads + test current-version override
+// (evaluated without touching the banner cache).
+const preRel = await updateCheck({
+  testCurrentVersion: "1.0.0",
+  testPayload: { release: { tag_name: "v1.0.0-beta.1", html_url: "https://example.com/r" } },
+});
+const numericRel = await updateCheck({
+  testCurrentVersion: "0.9.9",
+  testPayload: { release: { tag_name: "0.10.0", html_url: "https://example.com/r" } },
+});
+const buildRel = await updateCheck({
+  testCurrentVersion: "0.8.0",
+  testPayload: { release: { tag_name: "v0.8.0+build5", html_url: "https://example.com/r" } },
+});
+const tagsRel = await updateCheck({
+  testCurrentVersion: "0.8.0",
+  testPayload: { tags: [{ name: "v0.8.1" }, { name: "junk" }, { name: "v0.10.0" }, { name: "v0.9.9" }] },
+});
+check("semver compare: prerelease older, numeric segments, build metadata ignored",
+  preRel.json.update?.updateAvailable === false &&
+  numericRel.json.update?.updateAvailable === true &&
+  numericRel.json.update?.latestVersion === "0.10.0" &&
+  buildRel.json.update?.updateAvailable === false,
+  JSON.stringify([preRel.json.update, numericRel.json.update, buildRel.json.update]));
+check("tags fallback picks highest semver tag, ignores junk",
+  tagsRel.json.update?.latestVersion === "0.10.0" &&
+  tagsRel.json.update?.source === "tag" &&
+  tagsRel.json.update?.updateAvailable === true,
+  JSON.stringify(tagsRel.json.update ?? {}));
+
+// Newer release (real current version): cached, banner shows.
+const newerRel = await updateCheck({
+  testPayload: {
+    release: {
+      tag_name: "v0.9.0", name: "Increment I",
+      html_url: "https://example.com/releases/v0.9.0",
+      body: "Changelog notes",
+    },
+  },
+});
+check("injected newer release reports update available",
+  newerRel.json.update?.status === "ok" &&
+  newerRel.json.update?.updateAvailable === true &&
+  newerRel.json.update?.latestVersion === "0.9.0" &&
+  newerRel.json.update?.currentVersion === "0.8.0");
+const bannerPage = await (await req("/admin")).text();
+check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
+  bannerPage.includes("Shelfstack 0.9.0 is available") &&
+  bannerPage.includes("https://example.com/releases/v0.9.0") &&
+  bannerPage.includes("Sync fork") &&
+  bannerPage.includes("/admin/updates/dismiss"));
+await postForm("/admin/updates/dismiss", { version: "0.9.0" });
+const dismissedPage = await (await req("/admin")).text();
+const settingsDismissed = await (await req("/admin/settings")).text();
+check("dismiss hides banner for that version; settings still shows it dismissed",
+  !dismissedPage.includes("Shelfstack 0.9.0 is available") &&
+  settingsDismissed.includes("0.9.0 is available") &&
+  settingsDismissed.includes("dismissed"));
+
+// Check failure: settings-only "could not check", no banner.
+const errorRel = await updateCheck({ testPayload: { error: true } });
+const errorAdmin = await (await req("/admin")).text();
+const errorSettings = await (await req("/admin/settings")).text();
+check("failed check: error status, no banner, could-not-check only in settings",
+  errorRel.json.update?.status === "error" &&
+  !errorAdmin.includes("is available</strong>") &&
+  errorSettings.includes("Could not check for updates"));
+
+// Invalid repo slug fails validation before any network call.
+await saveSettingsPartial({ update_repo: "not a repo" });
+const invalidRepo = await updateCheck({ force: true });
+check("invalid update repo rejected with settings guidance",
+  invalidRepo.json.update?.status === "error" &&
+  String(invalidRepo.json.update?.detail).includes("owner/repo"),
+  JSON.stringify(invalidRepo.json.update ?? {}));
+await saveSettingsPartial({ update_repo: "shelfstack/shelfstack" });
+
+// Injected payloads are test-mode only.
+await saveSettingsPartial({ _checkbox_test_mode: "1" });
+const injectionOff = await updateCheck({
+  testPayload: { release: { tag_name: "v9.9.9" } },
+});
+check("injected update payload rejected outside test mode",
+  injectionOff.status === 403, `status ${injectionOff.status}`);
+await saveSettingsPartial({ test_mode: "1", _checkbox_test_mode: "1" });
+
+// Leave update state clean: latest == current, no dismissal.
+await updateCheck({
+  testPayload: { release: { tag_name: "v0.8.0", html_url: "https://example.com/releases/v0.8.0" } },
+});
+await saveSettingsPartial({ update_dismissed_version: "" });
+const cleanAdmin = await (await req("/admin")).text();
+check("up-to-date state shows no update banner",
+  !cleanAdmin.includes("is available</strong>"));
+
+const auditH = await (await req("/admin/security/audit")).text();
+check("audit log records watermark + update actions",
+  ["watermark_regenerated", "update_check", "update_dismissed"]
+    .every((action) => auditH.includes(action)));
+
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

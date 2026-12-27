@@ -32,6 +32,7 @@ import {
   listOrderLicenseKeys,
 } from "./licenses";
 import { convertLeadsForOrder } from "./leads";
+import { ensureWatermarkJobs } from "./watermark";
 import {
   ensureFunnelSession,
   funnelUrl,
@@ -144,15 +145,31 @@ export async function availableGateways(
 // plus every included product's files (one level only — bundle-in-
 // bundle is prevented in admin, and nested expansion is refused here
 // too so legacy data can never loop).
+export interface DeliverableFile {
+  id: string;
+  filename: string;
+  contentType: string;
+  // Product that owns the file (an included product, for bundles).
+  ownerProductId: string;
+  // PDF watermarking applies when the file's owning product OR the
+  // purchased product (e.g. a bundle) has the toggle on.
+  watermarkEnabled: boolean;
+}
+
 export async function deliverableFilesForItem(
   env: Env,
   productId: string,
-): Promise<Array<{ id: string; filename: string }>> {
+): Promise<DeliverableFile[]> {
   const product = await env.DB.prepare(
-    "SELECT id, product_type, bundle_product_ids FROM products WHERE id = ?",
+    "SELECT id, product_type, bundle_product_ids, pdf_watermark_enabled FROM products WHERE id = ?",
   )
     .bind(productId)
-    .first<{ id: string; product_type: string; bundle_product_ids: string }>();
+    .first<{
+      id: string;
+      product_type: string;
+      bundle_product_ids: string;
+      pdf_watermark_enabled: number;
+    }>();
   const productIds = [productId];
   if (product?.product_type === "bundle") {
     try {
@@ -167,20 +184,75 @@ export async function deliverableFilesForItem(
     }
   }
   const seen = new Set<string>();
-  const files: Array<{ id: string; filename: string }> = [];
+  const files: DeliverableFile[] = [];
   for (const pid of productIds) {
     const rows = await env.DB.prepare(
-      "SELECT id, filename FROM product_files WHERE product_id = ? ORDER BY created_at",
+      `SELECT f.id, f.filename, f.content_type, p.pdf_watermark_enabled
+       FROM product_files f JOIN products p ON p.id = f.product_id
+       WHERE f.product_id = ? ORDER BY f.created_at`,
     )
       .bind(pid)
-      .all<{ id: string; filename: string }>();
+      .all<{
+        id: string;
+        filename: string;
+        content_type: string;
+        pdf_watermark_enabled: number;
+      }>();
     for (const file of rows.results) {
       if (seen.has(file.id)) continue;
       seen.add(file.id);
-      files.push(file);
+      files.push({
+        id: file.id,
+        filename: file.filename,
+        contentType: file.content_type,
+        ownerProductId: pid,
+        watermarkEnabled:
+          file.pdf_watermark_enabled === 1 ||
+          product?.pdf_watermark_enabled === 1,
+      });
     }
   }
   return files;
+}
+
+// Watermark job inputs for a whole order (all items, deduped by
+// order item + file). Used on completion retries; the initial path
+// collects the same list while creating download grants.
+export async function watermarkFilesForOrder(
+  env: Env,
+  orderId: string,
+): Promise<Array<{
+  orderItemId: string;
+  productId: string | null;
+  productFileId: string;
+  filename: string;
+  contentType: string;
+  watermarkEnabled: boolean;
+}>> {
+  const items = await env.DB.prepare(
+    "SELECT id, product_id FROM order_items WHERE order_id = ?",
+  )
+    .bind(orderId)
+    .all<{ id: string; product_id: string }>();
+  const out = [];
+  const seen = new Set<string>();
+  for (const item of items.results) {
+    if (!item.product_id) continue;
+    for (const file of await deliverableFilesForItem(env, item.product_id)) {
+      const key = `${item.id}:${file.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        orderItemId: item.id,
+        productId: file.ownerProductId,
+        productFileId: file.id,
+        filename: file.filename,
+        contentType: file.contentType,
+        watermarkEnabled: file.watermarkEnabled,
+      });
+    }
+  }
+  return out;
 }
 
 export async function createGrantsAndEmail(
@@ -196,6 +268,7 @@ export async function createGrantsAndEmail(
     .all<{ id: string; product_id: string; title_snapshot: string }>();
   const links: Array<{ filename: string; url: string }> = [];
   const grantedFileIds = new Set<string>();
+  const watermarkFiles: Awaited<ReturnType<typeof watermarkFilesForOrder>> = [];
   const expires = new Date(Date.now() + 72 * 3600_000)
     .toISOString()
     .replace("T", " ")
@@ -221,6 +294,14 @@ export async function createGrantsAndEmail(
         )
         .run();
       links.push({ filename: file.filename, url: `${origin}/download/${token}` });
+      watermarkFiles.push({
+        orderItemId: item.id,
+        productId: file.ownerProductId,
+        productFileId: file.id,
+        filename: file.filename,
+        contentType: file.contentType,
+        watermarkEnabled: file.watermarkEnabled,
+      });
     }
   }
 
@@ -297,6 +378,18 @@ export async function createGrantsAndEmail(
   if (licenseText && !(s.email_template_body || "").includes("{{license_keys}}")) {
     appendExtra(`\n\n---\nYour license key(s):\n${licenseText}`);
   }
+  // PDF watermarking: queue buyer-stamped copies now; the same
+  // download links serve the stamped copy once ready and the
+  // original until then, so the buyer is never blocked.
+  const watermarkJobs = await ensureWatermarkJobs(env, order, watermarkFiles)
+    .catch(() => []);
+  if (watermarkJobs.some((j) => j.status === "ready")) {
+    appendExtra("\n\nYour PDF download is personalised with your email and order number.");
+  } else if (
+    watermarkJobs.some((j) => j.status === "pending" || j.status === "processing")
+  ) {
+    appendExtra("\n\nYour personalised PDF copy (stamped with your email and order number) is being prepared. You can download right away; the same link will serve the stamped copy once it is ready.");
+  }
   // Funnel offers also travel by email, so buyers who closed the tab
   // (webhook-completed orders) still see them. Optional, expiring.
   if (!order.parent_order_id && !order.funnel_step) {
@@ -364,6 +457,8 @@ export async function completeOrder(
     // payment and assignment fills any missing slots.
     await ensureLicenseAssignments(env, order).catch(() => undefined);
     await convertLeadsForOrder(env, order).catch(() => undefined);
+    await ensureWatermarkJobs(env, order, await watermarkFilesForOrder(env, order.id))
+      .catch(() => undefined);
     return { alreadyPaid: true, order: (await getOrder(env, orderId)) ?? order };
   }
 
