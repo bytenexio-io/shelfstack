@@ -19,7 +19,7 @@ import {
   slugify,
   timingSafeEqual,
 } from "../lib/core";
-import { adminPage, simplePage } from "../lib/html";
+import { adminPage, passwordField, simplePage } from "../lib/html";
 import {
   DEFAULT_TEMPLATE_BODY,
   DEFAULT_TEMPLATE_SUBJECT,
@@ -122,14 +122,15 @@ async function renderLogin(
   return c.html(
     simplePage(
       "Admin login",
-      `<h1>Admin login</h1>
-       ${error ? `<p style="color:#b91c1c" role="alert">${esc(error)}</p>` : ""}
+      `<span class="badge">Shelfstack Admin</span>
+       <h1 style="margin-top:14px">Admin login</h1>
+       <p class="muted">Log in to manage your store, products and orders.</p>
+       ${error ? `<p class="flash error" role="alert">${esc(error)}</p>` : ""}
        <form method="post" action="/admin/login">
          <input type="hidden" name="_csrf" value="${csrf}">
          <label for="email">Email</label>
          <input id="email" name="email" type="email" required autocomplete="username" value="${esc(email)}">
-         <label for="password">Password</label>
-         <input id="password" name="password" type="password" required autocomplete="current-password">
+         ${passwordField({ id: "password", name: "password", label: "Password", autocomplete: "current-password", required: true })}
          <label for="totp">Two-factor code (only if you enabled 2FA; authenticator code or recovery code)</label>
          <input id="totp" name="totp" autocomplete="one-time-code" inputmode="numeric" placeholder="123456">
          ${turnstileWidgetHtml(turnstile)}
@@ -350,46 +351,296 @@ admin.use("/admin/*", async (c, next) => {
 
 // ---------- dashboard ----------
 
+// Gateway configuration status, shared by the dashboard health
+// panel, the onboarding checklist and the Settings badges. Mirrors
+// the /api/health "configured" logic; mode distinguishes test
+// credentials from live ones so the owner can see at a glance
+// whether real money can move.
+function gatewayStatus(s: Record<string, string>): Array<{
+  key: string;
+  name: string;
+  configured: boolean;
+  mode: "live" | "test" | "off";
+}> {
+  return [
+    {
+      key: "paypal",
+      name: "PayPal",
+      configured: Boolean(
+        s.paypal_enabled === "1" && s.paypal_client_id && s.paypal_client_secret,
+      ),
+      mode: s.paypal_mode === "live" ? "live" : "test",
+    },
+    {
+      key: "razorpay",
+      name: "Razorpay",
+      configured: Boolean(
+        s.razorpay_enabled === "1" && s.razorpay_key_id && s.razorpay_key_secret,
+      ),
+      mode: (s.razorpay_key_id ?? "").startsWith("rzp_test_") ? "test" : "live",
+    },
+    {
+      key: "stripe",
+      name: "Stripe",
+      configured: Boolean(
+        s.stripe_enabled === "1" && s.stripe_publishable_key && s.stripe_secret_key,
+      ),
+      mode: (s.stripe_publishable_key ?? "").startsWith("pk_test_") ? "test" : "live",
+    },
+    {
+      key: "phonepe",
+      name: "PhonePe",
+      configured: Boolean(
+        s.phonepe_enabled === "1" &&
+          ((s.phonepe_client_id && s.phonepe_client_secret) ||
+            (s.phonepe_merchant_id && s.phonepe_salt_key)),
+      ),
+      mode: s.phonepe_env === "production" ? "live" : "test",
+    },
+  ];
+}
+
+function gatewayBadge(g: { configured: boolean; mode: "live" | "test" | "off" }): string {
+  if (!g.configured) return `<span class="badge off">Not configured</span>`;
+  return g.mode === "live"
+    ? `<span class="badge live">Live</span>`
+    : `<span class="badge test">Test mode</span>`;
+}
+
+function emailConfigured(s: Record<string, string>): boolean {
+  return Boolean(s.email_from_address && (s.zeptomail_api_key || s.smtp_host));
+}
+
 admin.get("/admin", async (c) => {
-  const revenue = await c.env.DB.prepare(
-    `SELECT currency, COUNT(*) AS orders, COALESCE(SUM(total_minor),0) AS total
-     FROM orders WHERE status = 'paid' GROUP BY currency`,
-  ).all<{ currency: string; orders: number; total: number }>();
-  const funnel = await c.env.DB.prepare(
-    `SELECT event_type, COUNT(*) AS n FROM events
-     WHERE event_type IN ('view_product','checkout_start','purchase') GROUP BY event_type`,
-  ).all<{ event_type: string; n: number }>();
+  const origin = new URL(c.req.url).origin;
+  const [revenue, funnel, recent, counts, firstActive, revenueByDay, topProducts, s] =
+    await Promise.all([
+      c.env.DB.prepare(
+        `SELECT currency, COUNT(*) AS orders, COALESCE(SUM(total_minor),0) AS total
+         FROM orders WHERE status = 'paid' GROUP BY currency ORDER BY total DESC`,
+      ).all<{ currency: string; orders: number; total: number }>(),
+      c.env.DB.prepare(
+        `SELECT event_type, COUNT(*) AS n FROM events
+         WHERE event_type IN ('view_product','checkout_start','purchase') GROUP BY event_type`,
+      ).all<{ event_type: string; n: number }>(),
+      c.env.DB.prepare(
+        "SELECT * FROM orders ORDER BY created_at DESC, rowid DESC LIMIT 8",
+      ).all<Record<string, string | number>>(),
+      c.env.DB.prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM products) AS products,
+           (SELECT COUNT(*) FROM products WHERE status = 'active') AS active_products,
+           (SELECT COUNT(*) FROM orders WHERE status = 'paid') AS paid_orders,
+           (SELECT COUNT(*) FROM orders WHERE status = 'paid' AND gateway = 'test') AS test_orders`,
+      ).first<{ products: number; active_products: number; paid_orders: number; test_orders: number }>(),
+      c.env.DB.prepare(
+        "SELECT slug, title FROM products WHERE status = 'active' ORDER BY created_at ASC LIMIT 1",
+      ).first<{ slug: string; title: string }>(),
+      c.env.DB.prepare(
+        `SELECT date(created_at) AS day, currency, COUNT(*) AS orders,
+                COALESCE(SUM(total_minor),0) AS revenue
+         FROM orders
+         WHERE status = 'paid' AND created_at >= datetime('now', '-29 days')
+         GROUP BY day, currency ORDER BY day ASC`,
+      ).all<{ day: string; currency: string; orders: number; revenue: number }>(),
+      c.env.DB.prepare(
+        `SELECT oi.title_snapshot AS title, o.currency AS currency,
+                SUM(oi.quantity) AS units,
+                SUM(oi.price_minor * oi.quantity) AS revenue
+         FROM order_items oi JOIN orders o ON o.id = oi.order_id
+         WHERE o.status = 'paid'
+         GROUP BY oi.title_snapshot, o.currency
+         ORDER BY units DESC, revenue DESC LIMIT 5`,
+      ).all<{ title: string; currency: string; units: number; revenue: number }>(),
+      getSettings(c.env, [
+        "store_name", "currency", "site_url", "test_mode",
+        "email_from_address", "zeptomail_api_key", "smtp_host",
+        "paypal_enabled", "paypal_mode", "paypal_client_id", "paypal_client_secret",
+        "razorpay_enabled", "razorpay_key_id", "razorpay_key_secret",
+        "stripe_enabled", "stripe_publishable_key", "stripe_secret_key",
+        "phonepe_enabled", "phonepe_env", "phonepe_client_id",
+        "phonepe_client_secret", "phonepe_merchant_id", "phonepe_salt_key",
+      ]),
+    ]);
   const funnelMap = Object.fromEntries(funnel.results.map((r) => [r.event_type, r.n]));
   const conversion = funnelMap.checkout_start
     ? ((funnelMap.purchase ?? 0) / funnelMap.checkout_start * 100).toFixed(1)
     : "0.0";
-  const recent = await c.env.DB.prepare(
-    "SELECT * FROM orders ORDER BY created_at DESC, rowid DESC LIMIT 10",
-  ).all<Record<string, string | number>>();
+  const gateways = gatewayStatus(s);
+  const anyGateway = gateways.some((g) => g.configured);
+  const liveGateway = gateways.some((g) => g.configured && g.mode === "live");
+  const testMode = s.test_mode === "1";
+  const emailOk = emailConfigured(s);
+  const productCount = counts?.products ?? 0;
+  const activeCount = counts?.active_products ?? 0;
+  const paidOrders = counts?.paid_orders ?? 0;
+  const shareUrl = firstActive ? `${origin}/p/${firstActive.slug}` : `${origin}/`;
+
+  // Onboarding checklist: each step deep-links to where it is done.
+  const steps: Array<{ done: boolean; title: string; desc: string; href: string; cta: string }> = [
+    {
+      done: activeCount > 0,
+      title: "Add a product",
+      desc: activeCount > 0
+        ? `${activeCount} active product${activeCount === 1 ? "" : "s"} live in your store.`
+        : productCount > 0
+          ? "You have a draft product — publish it (status: active) so buyers can see it."
+          : "Create your first digital product with a price and delivery file.",
+      href: activeCount > 0 ? "/admin/products" : "/admin/products/new",
+      cta: activeCount > 0 ? "View products" : "Add product",
+    },
+    {
+      done: anyGateway,
+      title: "Set up payments",
+      desc: liveGateway
+        ? "A live payment gateway is configured — real money can move."
+        : anyGateway
+          ? "A gateway is configured with test credentials. Switch to live keys before selling for real."
+          : testMode
+            ? "TEST MODE is on, so you can try checkout now. Add PayPal, Razorpay, Stripe or PhonePe to take real payments."
+            : "Connect PayPal, Razorpay, Stripe or PhonePe so buyers can pay you.",
+      href: "/admin/settings#payments",
+      cta: "Payment settings",
+    },
+    {
+      done: emailOk,
+      title: "Set up email delivery",
+      desc: emailOk
+        ? `Delivery emails send from ${s.email_from_address}.`
+        : "Buyers get their download links by email — connect ZeptoMail or SMTP and set a From address.",
+      href: "/admin/settings#email",
+      cta: "Email settings",
+    },
+    {
+      done: paidOrders > 0,
+      title: "Place a test order",
+      desc: paidOrders > 0
+        ? `${paidOrders} paid order${paidOrders === 1 ? "" : "s"} so far${counts?.test_orders ? ` (including ${counts.test_orders} test)` : ""}.`
+        : "Buy your own product through checkout (TEST MODE makes this free) to see exactly what buyers see.",
+      href: firstActive ? `/p/${firstActive.slug}` : "/admin/products",
+      cta: firstActive ? "Open product page" : "Add a product first",
+    },
+    {
+      done: Boolean(firstActive && s.site_url),
+      title: "Share your store link",
+      desc: firstActive
+        ? `Share ${shareUrl} — add ?ref=instagram (or any source) to track where buyers come from.`
+        : "Once a product is active, share its link anywhere your buyers are.",
+      href: "/admin/analytics",
+      cta: "See traffic sources",
+    },
+  ];
+  const doneCount = steps.filter((step) => step.done).length;
+  const progressPct = Math.round((doneCount / steps.length) * 100);
+  const checkSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5 9.5 18 20 6.5"/></svg>`;
+  const onboarding = `<div class="card">
+      <div class="settings-section-head"><h2>${doneCount === steps.length ? "Your store is ready to sell" : "Get your store ready to sell"}</h2><span class="badge ${doneCount === steps.length ? "live" : "warn"}">${doneCount} of ${steps.length} done</span></div>
+      <div class="progress" role="progressbar" aria-valuenow="${progressPct}" aria-valuemin="0" aria-valuemax="100" aria-label="Setup progress" style="margin-top:14px"><span style="width:${progressPct}%"></span></div>
+      <ul class="onboarding-list">
+      ${steps.map((step) => `<li class="${step.done ? "done" : ""}"><span class="onboarding-check" aria-hidden="true">${step.done ? checkSvg : ""}</span><div class="onboarding-body"><strong>${esc(step.title)}${step.done ? ' <span class="ss-sr-only">(done)</span>' : ""}</strong><span>${esc(step.desc)}</span></div>${step.done ? "" : `<a class="btn secondary small" href="${esc(step.href)}">${esc(step.cta)}</a>`}</li>`).join("")}
+      </ul>
+      ${firstActive ? `<label for="share-link">Your product link — copy and share it</label><input id="share-link" readonly value="${esc(shareUrl)}" data-share-link>` : ""}
+    </div>`;
+
   const revCards = revenue.results.length
     ? revenue.results
         .map(
-          (r) => `<div class="card"><div class="muted">Revenue (${esc(r.currency)})</div>
-            <div class="stat">${fmtMoney(r.total, r.currency)}</div>
-            <div class="muted">${r.orders} paid orders · AOV ${fmtMoney(r.orders ? Math.round(r.total / r.orders) : 0, r.currency)}</div></div>`,
+          (r) => `<div class="card kpi-card"><div class="kpi-label">Revenue (${esc(r.currency)})</div>
+            <div class="kpi-value">${fmtMoney(r.total, r.currency)}</div>
+            <div class="kpi-sub">${r.orders} paid orders · AOV ${fmtMoney(r.orders ? Math.round(r.total / r.orders) : 0, r.currency)}</div></div>`,
         )
         .join("")
-    : `<div class="card"><div class="muted">Revenue</div><div class="stat">—</div><div class="muted">No paid orders yet</div></div>`;
+    : `<div class="card kpi-card"><div class="kpi-label">Revenue</div><div class="kpi-value">—</div><div class="kpi-sub">No paid orders yet — your first sale will show up here.</div></div>`;
+
+  // Revenue chart (last 30 days) via the analytics chart renderer.
+  const chartCurrency = revenue.results[0]?.currency || s.currency || "USD";
+  const today = new Date();
+  const from = new Date(today.getTime() - 29 * 86400_000);
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const chart = revenueChartSvg({
+    range: { from: iso(from), to: iso(today), label: "Last 30 days" },
+    funnel: [],
+    revenueByDay: revenueByDay.results.map((r) => ({
+      day: r.day, currency: r.currency, orders: r.orders, revenueMinor: r.revenue,
+    })),
+    chartCurrency,
+    sources: [],
+    devices: [],
+    topPages: [],
+    totals: {
+      orders: revenueByDay.results
+        .filter((r) => r.currency === chartCurrency)
+        .reduce((sum, r) => sum + r.orders, 0),
+      revenueMinor: revenueByDay.results
+        .filter((r) => r.currency === chartCurrency)
+        .reduce((sum, r) => sum + r.revenue, 0),
+      currency: chartCurrency,
+    },
+  });
+  const funnelMax = Math.max(1, funnelMap.view_product ?? 0, funnelMap.checkout_start ?? 0, funnelMap.purchase ?? 0);
+  const funnelRow = (label: string, n: number) =>
+    `<div class="funnel-row"><span>${label}</span><span class="bar"><span style="width:${Math.round((n / funnelMax) * 100)}%"></span></span><span class="n">${n}</span></div>`;
 
   return c.html(
     adminPage({
       title: "Dashboard",
       active: "dashboard",
-      body: `<div class="grid cols4">
+      storeName: s.store_name,
+      version: appVersion(c.env),
+      actionHtml: `<a class="btn" href="/admin/products/new">+ New product</a>`,
+      body: `${testMode ? `<div class="flash warn" role="note"><strong>TEST MODE is on.</strong> Checkout uses the simulated TEST gateway — no real money moves. Turn it off in <a href="/admin/settings#store">Settings → Store</a> before selling for real.</div>` : ""}
+        ${onboarding}
+        <div class="grid cols4" style="margin-top:18px">
           ${revCards}
-          <div class="card"><div class="muted">Product views</div><div class="stat">${funnelMap.view_product ?? 0}</div></div>
-          <div class="card"><div class="muted">Checkout starts</div><div class="stat">${funnelMap.checkout_start ?? 0}</div></div>
-          <div class="card"><div class="muted">Checkout → purchase</div><div class="stat">${conversion}%</div></div>
+          <div class="card kpi-card"><div class="kpi-label">Product views</div><div class="kpi-value">${funnelMap.view_product ?? 0}</div><div class="kpi-sub">All time, consenting visitors</div></div>
+          <div class="card kpi-card"><div class="kpi-label">Checkout starts</div><div class="kpi-value">${funnelMap.checkout_start ?? 0}</div><div class="kpi-sub">All time</div></div>
+          <div class="card kpi-card"><div class="kpi-label">Checkout → purchase</div><div class="kpi-value">${conversion}%</div><div class="kpi-sub">${funnelMap.purchase ?? 0} purchases tracked</div></div>
         </div>
-        <div class="card" style="margin-top:22px"><h2 style="margin-top:0">Recent orders</h2>
-        ${recent.results.length ? `<table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Total</th><th scope="col">Gateway</th><th scope="col">Ref</th><th scope="col">Date</th></tr>
-          ${recent.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a></td><td>${esc(String(o.email))}</td><td>${statusBadge(String(o.status))}</td><td>${fmtMoney(Number(o.total_minor), String(o.currency))}</td><td>${esc(String(o.gateway))}</td><td>${esc(String(o.ref || "—"))}</td><td>${esc(String(o.created_at))}</td></tr>`).join("")}
-          </table>` : "<p class='muted'>No orders yet. Share a product link with ?ref=your-source to start tracking.</p>"}
+        <div class="grid cols2" style="margin-top:18px">
+          <div class="card"><h2>Revenue — last 30 days (${esc(chartCurrency)})</h2>
+            ${revenueByDay.results.length ? chart : `<div class="empty-state"><h3>No revenue in the last 30 days</h3><p>Share a product link to get your first sale, or place a test order to check checkout end to end.</p><a class="btn secondary" href="${firstActive ? `/p/${esc(firstActive.slug)}` : "/admin/products/new"}">${firstActive ? "Open product page" : "Add a product"}</a></div>`}
+          </div>
+          <div class="card"><h2>Sales funnel</h2>
+            <div class="funnel-bars">
+              ${funnelRow("Product views", funnelMap.view_product ?? 0)}
+              ${funnelRow("Checkout starts", funnelMap.checkout_start ?? 0)}
+              ${funnelRow("Purchases", funnelMap.purchase ?? 0)}
+            </div>
+            <p class="muted" style="margin-top:14px">Conversion from checkout start to purchase: <strong>${conversion}%</strong>. Full breakdown in <a href="/admin/analytics">Analytics</a>.</p>
+          </div>
+        </div>
+        <div class="grid cols2" style="margin-top:18px">
+          <div class="card"><h2>Recent orders</h2>
+          ${recent.results.length ? `<table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Total</th><th scope="col">Date</th></tr>
+            ${recent.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a></td><td>${esc(String(o.email))}</td><td>${statusBadge(String(o.status))}</td><td>${fmtMoney(Number(o.total_minor), String(o.currency))}</td><td>${esc(String(o.created_at))}</td></tr>`).join("")}
+            </table><p style="margin:14px 0 0"><a href="/admin/orders">View all orders</a></p>` : `<div class="empty-state"><h3>No orders yet</h3><p>Share a product link with ?ref=your-source to start tracking where buyers come from.</p><a class="btn secondary" href="/admin/products">Go to products</a></div>`}
+          </div>
+          <div class="card"><h2>Top products</h2>
+          ${topProducts.results.length ? `<table><tr><th scope="col">Product</th><th scope="col">Units</th><th scope="col">Revenue</th></tr>
+            ${topProducts.results.map((p) => `<tr><td><strong>${esc(p.title)}</strong></td><td>${p.units}</td><td>${fmtMoney(p.revenue, p.currency)}</td></tr>`).join("")}
+            </table>` : `<div class="empty-state"><h3>Nothing sold yet</h3><p>Your best sellers by units will rank here after the first paid orders.</p></div>`}
+          </div>
+        </div>
+        <div class="grid cols2" style="margin-top:18px">
+          <div class="card"><h2>Store health</h2>
+            <ul class="health-list">
+              <li><span>Email delivery</span>${emailOk ? `<span class="badge live">Configured</span>` : `<span class="badge warn">Not set up</span>`}</li>
+              ${gateways.map((g) => `<li><span>${esc(g.name)}</span>${gatewayBadge(g)}</li>`).join("")}
+              <li><span>Test mode</span>${testMode ? `<span class="badge test">On — no real money</span>` : `<span class="badge off">Off</span>`}</li>
+              <li><span>Shelfstack version</span><span class="badge grey">v${esc(appVersion(c.env))}</span></li>
+            </ul>
+          </div>
+          <div class="card"><h2>Quick actions</h2>
+            <div class="quick-actions">
+              <a class="btn" href="/admin/products/new">+ New product</a>
+              <a class="btn secondary" href="/" target="_blank" rel="noopener">View store</a>
+              <a class="btn secondary" href="/admin/coupons">Create a coupon</a>
+              <a class="btn secondary" href="/admin/settings">Settings</a>
+              <a class="btn secondary" href="/admin/analytics">Analytics</a>
+              <a class="btn secondary" href="/admin/data">Backup</a>
+            </div>
+            <p class="muted" style="margin-top:14px">Tip: add <code>?ref=source</code> to any product link (for example <code>?ref=youtube</code>) and Analytics will show which source actually sells.</p>
+          </div>
         </div>`,
     }),
   );
@@ -563,7 +814,7 @@ async function productForm(
           </div>`).join("")}
       </div>`
     : '<p class="muted">No gallery images yet. Upload above — the first image becomes the cover.</p>';
-  return `<form method="post" action="${isNew ? "/admin/products" : `/admin/products/${p!.id}`}" enctype="multipart/form-data">
+  return `<form method="post" data-unsaved-warn action="${isNew ? "/admin/products" : `/admin/products/${p!.id}`}" enctype="multipart/form-data">
     <div class="card">
       <label for="title">Title</label><input id="title" name="title" required value="${esc(p?.title ?? "")}">
       <label for="slug">Slug (URL)</label><input id="slug" name="slug" value="${esc(p?.slug ?? "")}" placeholder="auto from title">
@@ -1761,19 +2012,27 @@ admin.get("/admin/settings", async (c) => {
     <input type="checkbox" id="${key}" name="${key}" value="1" ${(defaultOn ? s[key] !== "0" : s[key] === "1") ? "checked" : ""} style="width:auto">
     <label for="${key}" style="display:inline;font-weight:500;margin:0">${label}</label></div>`;
 
+  const gateways = Object.fromEntries(gatewayStatus(s).map((g) => [g.key, g]));
+  const emailOk = emailConfigured(s);
   return c.html(
     adminPage({
       title: "Settings",
       active: "settings",
-      body: `<form method="post" action="/admin/settings">
-      <div class="card"><h2 style="margin-top:0">Store</h2>
+      storeName: s.store_name,
+      version: appVersion(c.env),
+      body: `<nav class="settings-tabs" aria-label="Settings sections">
+        <a href="#store">Store</a><a href="#email">Email</a><a href="#payments">Payments</a><a href="#tax">Tax</a><a href="#advanced">Advanced</a><a href="/admin/integrations">Integrations</a>
+      </nav>
+      <form method="post" action="/admin/settings" data-unsaved-warn>
+      <div class="card settings-section" id="store"><div class="settings-section-head"><h2>Store</h2>${s.test_mode === "1" ? '<span class="badge test">TEST MODE on</span>' : '<span class="badge live">Live store</span>'}</div>
         ${textField("store_name", "Store name")}
         ${textField("site_url", "Site URL (your public store address, used for cron recovery links)", "https://store.example.com")}
         ${selectField("currency", "Default currency", [["USD", "USD"], ["INR", "INR"], ["EUR", "EUR"], ["GBP", "GBP"]])}
         ${checkField("test_mode", "<strong>TEST MODE</strong> — enables the simulated TEST gateway at checkout. Turn OFF before selling for real.")}
       </div>
 
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Email</h2>
+      <div class="card settings-section" style="margin-top:18px" id="email"><div class="settings-section-head"><h2>Email</h2>${emailOk ? '<span class="badge live">Configured</span>' : '<span class="badge warn">Not set up</span>'}</div>
+        <p class="muted">Delivery emails with download links are sent from here. Set a From address and one provider, save, then use the test buttons below.</p>
         ${selectField("email_provider", "Provider", [
           ["zeptomail_api", "ZeptoMail API (recommended)"],
           ["zeptomail_smtp", "ZeptoMail SMTP"],
@@ -1808,7 +2067,8 @@ admin.get("/admin/settings", async (c) => {
         ${richTextField({ id: "email_template_body", name: "email_template_body", label: "Delivery email body — variables: {{store_name}} {{customer_name}} {{order_number}} {{download_links}} {{business_name}} {{business_tax_id}} {{business_address}} {{tax_label}} {{tax_amount}} {{order_total}} {{reorder_url}}", value: s.email_template_body || DEFAULT_TEMPLATE_BODY, rows: 9, hint: "Rich text is sent as HTML email with a plain-text version alongside; plain text keeps working as before. Keep {{download_links}} in the body so buyers get their files." })}
       </div>
 
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">PayPal</h2>
+      <div class="card settings-section" style="margin-top:18px" id="payments"><div class="settings-section-head"><h2>PayPal</h2>${gatewayBadge(gateways.paypal)}</div>
+        <p class="muted">Payments start here: enable a gateway below, paste its keys, save, then place a test order before switching to live keys.</p>
         ${checkField("paypal_enabled", "Enable PayPal")}
         ${selectField("paypal_mode", "Mode", [["sandbox", "Sandbox (testing)"], ["live", "Live (real money)"]])}
         ${textField("paypal_client_id", "Client ID")}
@@ -1818,7 +2078,7 @@ admin.get("/admin/settings", async (c) => {
         <p class="muted">Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/paypal</code> — subscribe to PAYMENT.CAPTURE.COMPLETED.</p>
       </div>
 
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Razorpay (INR)</h2>
+      <div class="card settings-section" style="margin-top:18px"><div class="settings-section-head"><h2>Razorpay (INR)</h2>${gatewayBadge(gateways.razorpay)}</div>
         ${checkField("razorpay_enabled", "Enable Razorpay")}
         ${textField("razorpay_key_id", "Key ID", "rzp_test_…")}
         ${secretField("razorpay_key_secret", "Key secret")}
@@ -1826,7 +2086,7 @@ admin.get("/admin/settings", async (c) => {
         <p class="muted">Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/razorpay</code> — subscribe to payment.captured.</p>
       </div>
 
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Stripe (cards, hosted checkout)</h2>
+      <div class="card settings-section" style="margin-top:18px"><div class="settings-section-head"><h2>Stripe (cards, hosted checkout)</h2>${gatewayBadge(gateways.stripe)}</div>
         ${checkField("stripe_enabled", "Enable Stripe")}
         ${textField("stripe_publishable_key", "Publishable key", "pk_test_… / pk_live_…")}
         ${secretField("stripe_secret_key", "Secret key")}
@@ -1835,7 +2095,7 @@ admin.get("/admin/settings", async (c) => {
         <p class="muted">Use test keys first (pk_test_/sk_test_). Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/stripe</code> — subscribe to checkout.session.completed, payment_intent.succeeded and charge.refunded, then paste the signing secret (whsec_…) above. Refunds are issued from the order page.</p>
       </div>
 
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">PhonePe (INR, UPI/cards)</h2>
+      <div class="card settings-section" style="margin-top:18px"><div class="settings-section-head"><h2>PhonePe (INR, UPI/cards)</h2>${gatewayBadge(gateways.phonepe)}</div>
         ${checkField("phonepe_enabled", "Enable PhonePe (INR products only)")}
         ${selectField("phonepe_env", "Environment", [["sandbox", "Sandbox (UAT testing)"], ["production", "Production (real money)"]])}
         ${textField("phonepe_merchant_id", "Merchant ID")}
@@ -1880,7 +2140,7 @@ admin.get("/admin/settings", async (c) => {
         <p class="muted">Browser Pixel + server Conversions API purchase events, deduplicated by order ID. GA4, GTM, TikTok/Pinterest/Snapchat/X, Search Console/Bing verification, custom code and custom pixels live in <a href="/admin/integrations">Admin → Integrations</a>.</p>
       </div>
 
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Tax &amp; business details</h2>
+      <div class="card settings-section" style="margin-top:18px" id="tax"><h2 style="margin-top:0">Tax &amp; business details</h2>
         <p class="muted"><strong>You own tax compliance.</strong> Self-hosting means you are the merchant of record: registering for, collecting and remitting GST/VAT/sales tax in your buyers' jurisdictions is your responsibility. Shelfstack only applies the single rate below to checkout math — it does not determine rates by location or file anything.</p>
         ${checkField("tax_prices_include_tax", "Prices include tax (tax is carved out of the listed price; otherwise tax is added on top at checkout)")}
         <div class="grid cols2">
@@ -1894,7 +2154,7 @@ admin.get("/admin/settings", async (c) => {
         <textarea id="business_address" name="business_address" rows="3">${esc(s.business_address ?? "")}</textarea>
       </div>
 
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Privacy &amp; consent</h2>
+      <div class="card settings-section" style="margin-top:18px" id="advanced"><h2 style="margin-top:0">Privacy &amp; consent</h2>
         ${checkField("consent_banner_enabled", "<strong>Cookie consent banner</strong> — analytics events and the Meta Pixel (browser and server-side purchase) only run after the visitor accepts. Recommended on.", true)}
         <label for="analytics_retention_days">Analytics retention (days; older events purged by cron; 0 = keep forever)</label>
         <input id="analytics_retention_days" name="analytics_retention_days" type="number" min="0" step="1" value="${esc(s.analytics_retention_days || "365")}" style="max-width:220px">
@@ -1910,7 +2170,7 @@ admin.get("/admin/settings", async (c) => {
         <input id="reconciliation_stale_hours" name="reconciliation_stale_hours" type="number" min="0" step="1" value="${esc(s.reconciliation_stale_hours || "24")}" style="max-width:220px">
       </div>
 
-      <div class="card" style="margin-top:18px" id="watermark"><h2 style="margin-top:0">PDF watermark</h2>
+      <div class="card settings-section" style="margin-top:18px" id="watermark"><h2 style="margin-top:0">PDF watermark</h2>
         <p class="muted">Applies to products with PDF watermarking on (Admin → Products → edit). Each buyer gets a copy stamped with the text below; the original file is never modified, and buyers always get a download — the stamped copy once it is ready, the original until then or if stamping is not possible. Supported: unencrypted PDFs with a classic xref table or an xref stream, including dictionaries compressed in FlateDecode object streams (modern pdfTeX/qpdf/Adobe output). Encrypted PDFs cannot be stamped and fall back to the original; the order page shows the reason. <strong>CPU limits:</strong> stamping parses the whole PDF in the Worker. The free plan allows about 10ms CPU per invocation — enough only for small PDFs; <strong>Workers Paid is recommended</strong> for watermarking beyond a few MB or a few dozen pages. Guidance: keep stamped PDFs under ~10MB / ~200 pages on Paid, smaller on free; the guards below bound each job.</p>
         ${textField("watermark_text_template", "Stamp text — variables: {{email}} {{order_number}} {{order_id}} {{store_name}} {{product_title}} {{date}}", "", DEFAULT_WATERMARK_TEMPLATE)}
         <div class="grid cols2">
@@ -1926,7 +2186,7 @@ admin.get("/admin/settings", async (c) => {
         </div>
       </div>
 
-      <div class="card" style="margin-top:18px" id="updates"><h2 style="margin-top:0">Updates</h2>
+      <div class="card settings-section" style="margin-top:18px" id="updates"><h2 style="margin-top:0">Updates</h2>
         <p class="muted">Current version: <strong>Shelfstack v${esc(appVersion(c.env))}</strong>. Shelfstack checks the GitHub repo below for a newer release (releases first, then version tags) at most once a day and shows a banner in admin when one exists. It never updates itself. The default repo is a placeholder — set it to the repo you deployed from (your fork's upstream) once that exists. A private repo or one with no releases simply shows "could not check" here, with no banner.</p>
         ${updateStatusHtml}
         ${textField("update_repo", "Update source repo (owner/repo)", DEFAULT_UPDATE_REPO, DEFAULT_UPDATE_REPO)}
@@ -1938,7 +2198,7 @@ admin.get("/admin/settings", async (c) => {
         <div id="updateCheckResult" style="margin-top:14px"></div>
       </div>
 
-      <p style="margin-top:22px"><button class="btn" type="submit">Save settings</button></p>
+      <div class="sticky-save-bar"><p class="muted">One save button for every section above. Secret fields left blank keep their saved value.</p><button class="btn" type="submit">Save settings</button></div>
       </form>
       <script>
         async function call(path, btn) {
@@ -2057,7 +2317,7 @@ admin.post("/admin/settings", async (c) => {
     changedKeys.join(","),
   );
   await bumpCacheVersion(c.env);
-  return c.redirect("/admin/settings");
+  return c.redirect("/admin/settings?saved=1");
 });
 
 admin.post("/admin/api/email/test-connection", async (c) => {

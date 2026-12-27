@@ -23,7 +23,7 @@ are automatic.
 ## Updates
 
 Your deployed repo is your fork. The admin panel checks the repo
-configured in **Settings → Updates** (default `shelfstack/shelfstack`,
+configured in **Settings → Updates** (default `shinchan1907/shelfstack`,
 a placeholder — point it at the upstream repo you deployed from) for a
 newer GitHub release at most once a day, and shows a dismissible banner
 with the changelog link when one exists. It never updates itself.

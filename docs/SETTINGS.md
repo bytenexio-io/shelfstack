@@ -779,7 +779,7 @@ order.
 Shelfstack shows its current version in the admin footer, in
 Settings → Updates and at `/api/health`. When update checks are on, it
 asks GitHub for the latest release of the configured repo
-(`owner/repo`; the default `shelfstack/shelfstack` is a placeholder —
+(`owner/repo`; the default `shinchan1907/shelfstack` is the upstream repo —
 set it to the upstream repo you deployed from), falling back to the
 highest version tag when there are no releases. The result is cached in
 KV, so automatic checks (cron + admin visits) hit GitHub at most once a

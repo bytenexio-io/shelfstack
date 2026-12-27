@@ -5,10 +5,10 @@ proper analytics — a Payhip/Gumroad alternative you own, deployed free on
 your own Cloudflare account. 0% platform fee. Your products, your payment
 gateways, your customer data.
 
-> **Status: private development.** The full product is being built privately
-> first and will launch publicly when it is ready. The deploy button below
-> activates at public launch; until then it will not work for anyone without
-> access to this repository.
+> **Status: early public development.** The repository is public and the
+> deploy button works, but the name is a working title and features are
+> still being hardened. Test with gateway sandbox/test keys before taking
+> real payments.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/shinchan1907/shelfstack)
 
@@ -40,7 +40,7 @@ speed & conversion + Milestone E editor, images, integrations &
 analytics + Increment F geo/PPP pricing & license keys +
 Increment G lead magnet funnel + Increment H PDF watermark &
 update notice + Increment I docs site, demo store, REST API &
-outbound webhooks (v0.9.0, private testing):
+outbound webhooks (v0.10.0):
 
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
@@ -199,7 +199,7 @@ outbound webhooks (v0.9.0, private testing):
   plan's ~10ms CPU budget only suits small PDFs — Workers Paid is
   recommended beyond a few MB or a few dozen pages
 - Update notice: admin checks the configured GitHub repo (Settings →
-  Updates; default is a placeholder to point at your upstream) for a
+  Updates; default `shinchan1907/shelfstack`) for a
   newer release at most once a day (KV-cached, force-check button),
   shows a dismissible banner with the changelog link and Sync fork
   instructions, and displays the current version in the admin footer,
@@ -209,8 +209,7 @@ outbound webhooks (v0.9.0, private testing):
   setup, products/funnels, gateways, email, integrations, policies,
   license keys, PDF watermark, API/webhooks, updates, FAQ and
   troubleshooting, with CSS mockups instead of screenshots and the
-  repository name clearly marked as a placeholder (`OWNER/REPO`)
-  until public launch. Publish with GitHub Pages (folder `/site`) or
+  repository links pointing at `shinchan1907/shelfstack`. Publish with GitHub Pages (folder `/site`) or
   Cloudflare Pages (no build command, output directory `site`);
   `npm run check-docs` verifies every internal link and anchor
 - Demo store (Admin → Demo store): one-click sample data — main

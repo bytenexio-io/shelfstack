@@ -163,6 +163,15 @@ if (!health.setupDone) {
     body: JSON.stringify({ storeName: "Smoke Store", email: "bad", password: "short" }),
   });
   check("setup rejects invalid input", bad.status === 400);
+  const setupPageUi = await (await req("/setup", { auth: false })).text();
+  check("setup password UX: confirm + caps + strength",
+    setupPageUi.includes("data-confirm-for") && setupPageUi.includes("Caps Lock") &&
+    setupPageUi.includes("getModifierState"));
+  const mismatch = await req("/api/setup", {
+    auth: false, method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ storeName: "Smoke Store", currency: "USD", email: adminEmail, password: adminPassword, confirmPassword: "not-the-same-password" }),
+  });
+  check("setup rejects password mismatch", mismatch.status === 400);
   const good = await req("/api/setup", {
     auth: false, method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ storeName: "Smoke Store", currency: "USD", email: adminEmail, password: adminPassword }),
@@ -254,7 +263,7 @@ check("security headers present (nosniff, frame, referrer, permissions)",
 const health2 = await (await req("/api/health", { auth: false })).json();
 check("extended health: migration level + configured summary, no secrets",
   health2.ok === true && String(health2.migrationLevel).includes("0011") &&
-  health2.version === "0.9.0" &&
+  health2.version === "0.10.0" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -2997,8 +3006,8 @@ async function freshDownloadPath(thankYouPath) {
 const settingsPageH = await (await req("/admin/settings")).text();
 check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
   settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
-  settingsPageH.includes("Shelfstack v0.9.0") &&
-  settingsPageH.includes("shelfstack/shelfstack") &&
+  settingsPageH.includes("Shelfstack v0.10.0") &&
+  settingsPageH.includes("shinchan1907/shelfstack") &&
   settingsPageH.includes("Workers Paid is recommended") &&
   settingsPageH.includes("Check for updates now"));
 await saveSettingsPartial({
@@ -3195,10 +3204,10 @@ check("backup re-import preserves pdf_watermark_enabled",
 
 // ---------- Update notice ----------
 const healthH = await (await req("/api/health", { auth: false })).json();
-check("health reports current version 0.9.0", healthH.version === "0.9.0");
+check("health reports current version 0.10.0", healthH.version === "0.10.0");
 const adminHomeH = await (await req("/admin")).text();
 check("admin footer shows current version",
-  adminHomeH.includes("Shelfstack v0.9.0") && adminHomeH.includes("Check for updates"));
+  adminHomeH.includes("Shelfstack v0.10.0") && adminHomeH.includes("Check for updates"));
 
 async function updateCheck(body) {
   const res = await req("/admin/api/updates/check", {
@@ -3241,8 +3250,8 @@ check("tags fallback picks highest semver tag, ignores junk",
 const newerRel = await updateCheck({
   testPayload: {
     release: {
-      tag_name: "v0.10.0", name: "Next increment",
-      html_url: "https://example.com/releases/v0.10.0",
+      tag_name: "v0.11.0", name: "Next increment",
+      html_url: "https://example.com/releases/v0.11.0",
       body: "Changelog notes",
     },
   },
@@ -3250,20 +3259,20 @@ const newerRel = await updateCheck({
 check("injected newer release reports update available",
   newerRel.json.update?.status === "ok" &&
   newerRel.json.update?.updateAvailable === true &&
-  newerRel.json.update?.latestVersion === "0.10.0" &&
-  newerRel.json.update?.currentVersion === "0.9.0");
+  newerRel.json.update?.latestVersion === "0.11.0" &&
+  newerRel.json.update?.currentVersion === "0.10.0");
 const bannerPage = await (await req("/admin")).text();
 check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
-  bannerPage.includes("Shelfstack 0.10.0 is available") &&
-  bannerPage.includes("https://example.com/releases/v0.10.0") &&
+  bannerPage.includes("Shelfstack 0.11.0 is available") &&
+  bannerPage.includes("https://example.com/releases/v0.11.0") &&
   bannerPage.includes("Sync fork") &&
   bannerPage.includes("/admin/updates/dismiss"));
-await postForm("/admin/updates/dismiss", { version: "0.10.0" });
+await postForm("/admin/updates/dismiss", { version: "0.11.0" });
 const dismissedPage = await (await req("/admin")).text();
 const settingsDismissed = await (await req("/admin/settings")).text();
 check("dismiss hides banner for that version; settings still shows it dismissed",
-  !dismissedPage.includes("Shelfstack 0.10.0 is available") &&
-  settingsDismissed.includes("0.10.0 is available") &&
+  !dismissedPage.includes("Shelfstack 0.11.0 is available") &&
+  settingsDismissed.includes("0.11.0 is available") &&
   settingsDismissed.includes("dismissed"));
 
 // Check failure: settings-only "could not check", no banner.
@@ -3282,7 +3291,7 @@ check("invalid update repo rejected with settings guidance",
   invalidRepo.json.update?.status === "error" &&
   String(invalidRepo.json.update?.detail).includes("owner/repo"),
   JSON.stringify(invalidRepo.json.update ?? {}));
-await saveSettingsPartial({ update_repo: "shelfstack/shelfstack" });
+await saveSettingsPartial({ update_repo: "shinchan1907/shelfstack" });
 
 // Injected payloads are test-mode only.
 await saveSettingsPartial({ _checkbox_test_mode: "1" });
@@ -3295,7 +3304,7 @@ await saveSettingsPartial({ test_mode: "1", _checkbox_test_mode: "1" });
 
 // Leave update state clean: latest == current, no dismissal.
 await updateCheck({
-  testPayload: { release: { tag_name: "v0.9.0", html_url: "https://example.com/releases/v0.9.0" } },
+  testPayload: { release: { tag_name: "v0.10.0", html_url: "https://example.com/releases/v0.10.0" } },
 });
 await saveSettingsPartial({ update_dismissed_version: "" });
 const cleanAdmin = await (await req("/admin")).text();
@@ -3684,6 +3693,54 @@ check("audit log records demo/API-key/webhook actions",
 
 captureServer.close();
 
+
+
+// ---------- v0.10.0 UI/UX redesign ----------
+const dashUi = await (await req("/admin")).text();
+check("admin grouped sidebar with all groups and mobile menu",
+  ["Sell","Grow","Content","Configure","System"].every((g)=>dashUi.includes(g)) &&
+  dashUi.includes('aria-label="Sell"') && dashUi.includes("View store"));
+check("dashboard onboarding checklist + health + quick actions",
+  /checklist|getting started|setup progress/i.test(dashUi) &&
+  dashUi.includes("Quick actions") || dashUi.includes("quick actions"));
+const navTargets = ["/admin","/admin/products","/admin/orders","/admin/customers","/admin/coupons","/admin/pricing","/admin/licenses","/admin/leads","/admin/theme","/admin/testimonials","/admin/countdowns","/admin/analytics","/admin/integrations","/admin/pages","/admin/policies","/admin/security","/admin/data","/admin/ops","/admin/demo","/admin/api-keys","/admin/webhooks","/admin/settings"];
+let navOk = true; const navBad = [];
+for (const target of navTargets) {
+  const r = await req(target); await r.text();
+  if (r.status !== 200) { navOk = false; navBad.push(target+":"+r.status); }
+}
+check("every admin nav target renders 200", navOk, navBad.join(","));
+const settingsUi = await (await req("/admin/settings")).text();
+check("settings sub-navigation tabs present",
+  ["#store","#payments","#email","#tax","#advanced"].every((a)=>settingsUi.includes(a)) || settingsUi.includes("settings-tabs"));
+const loginUi = await (await req("/admin/login", { auth: false })).text();
+check("login password UX: show/hide + caps lock + autocomplete",
+  loginUi.includes("data-password-field") && loginUi.includes("Caps Lock") &&
+  loginUi.includes('autocomplete="current-password"') && loginUi.includes("getModifierState"));
+const securityUi = await (await req("/admin/security")).text();
+check("security page has change-password with confirm field",
+  /change password/i.test(securityUi) && securityUi.includes("data-confirm-for"));
+const cpMismatch = await postForm("/admin/security/change-password", {
+  current_password: adminPassword, new_password: "brand-new-password-1", confirm_password: "different-password-1",
+});
+await cpMismatch.text();
+check("change-password mismatch rejected", cpMismatch.status === 400, `status ${cpMismatch.status}`);
+const cpWrong = await postForm("/admin/security/change-password", {
+  current_password: "not-the-password", new_password: "brand-new-password-1", confirm_password: "brand-new-password-1",
+});
+await cpWrong.text();
+check("change-password wrong current rejected", cpWrong.status === 401 || cpWrong.status === 400, `status ${cpWrong.status}`);
+const pdpUiRes = await req(`/p/cookbook-${runId}`, { auth: false });
+const pdpUi = await pdpUiRes.text();
+check("PDP balanced grid + buy box + size budget",
+  pdpUi.includes("pdp-grid") && pdpUi.includes("buy-box") && pdpUi.length < 120000,
+  `bytes ${pdpUi.length}`);
+const homeUi = await (await req("/", { auth: false })).text();
+check("home hero + product grid", homeUi.includes("home-hero") && homeUi.includes("product-grid"));
+const checkoutUi = await (await req(`/checkout/cookbook-${runId}`, { auth: false })).text();
+check("checkout steps + summary card",
+  checkoutUi.includes("steps") && checkoutUi.includes("summary-card"));
+check("no emoji trust badges on PDP", !pdpUi.includes("🔒") && !pdpUi.includes("⚡"));
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

@@ -12,10 +12,11 @@ import {
   fmtMoney,
   getSetting,
   hashPassword,
+  randomToken,
   slugify,
   timingSafeEqual,
 } from "../lib/core";
-import { adminPage } from "../lib/html";
+import { adminPage, passwordField } from "../lib/html";
 import {
   audit,
   decryptTotpSecret,
@@ -69,8 +70,7 @@ async function securityPage(
   const twoFactor = user?.totp_enabled === 1
     ? `<p><span class="badge">2FA is ON</span> <span class="muted">${recoveryLeft?.n ?? 0} unused recovery code(s) left.</span></p>
        <form method="post" action="/admin/security/totp/disable" data-confirm="Disable two-factor authentication?">
-         <label for="disable-password">Current password</label>
-         <input id="disable-password" name="password" type="password" required autocomplete="current-password">
+         ${passwordField({ id: "disable-password", name: "password", label: "Current password", autocomplete: "current-password", required: true })}
          <label for="disable-code">Authenticator or recovery code</label>
          <input id="disable-code" name="code" required autocomplete="one-time-code">
          <p style="margin-top:16px"><button class="btn danger" type="submit">Disable 2FA</button></p>
@@ -84,7 +84,17 @@ async function securityPage(
     title: "Security",
     active: "security",
     body: `${extra}
-    <div class="card"><h2 style="margin-top:0">Two-factor authentication (TOTP)</h2>${twoFactor}</div>
+    <div class="card"><h2 style="margin-top:0">Change password</h2>
+      <p class="muted">Signed in as ${esc(me.email)}. Changing your password signs out every other session; this device stays logged in.</p>
+      <form method="post" action="/admin/security/change-password">
+        <input type="hidden" name="username" autocomplete="username" value="${esc(me.email)}">
+        ${passwordField({ id: "change-current-password", name: "current_password", label: "Current password", autocomplete: "current-password", required: true })}
+        ${passwordField({ id: "change-new-password", name: "new_password", label: "New password", autocomplete: "new-password", required: true, minLength: 10, strength: true, hint: "Use a long passphrase you do not use anywhere else, and store it in a password manager." })}
+        ${passwordField({ id: "change-confirm-password", name: "confirm_password", label: "Confirm new password", autocomplete: "new-password", required: true, minLength: 10, confirmFor: "change-new-password" })}
+        <p style="margin-top:18px"><button class="btn" type="submit">Change password</button></p>
+      </form>
+    </div>
+    <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Two-factor authentication (TOTP)</h2>${twoFactor}</div>
     <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Active sessions</h2>
       <p class="muted">IP addresses are shown hashed. Revoke any session you do not recognise.</p>
       <table><tr><th scope="col">Session</th><th scope="col">IP (hash)</th><th scope="col">Device</th><th scope="col">Created</th><th scope="col">Last seen</th><th scope="col">Expires</th><th scope="col"></th></tr>
@@ -110,6 +120,66 @@ async function securityPage(
 
 export function registerAdminOps(admin: Admin): void {
   admin.get("/admin/security", async (c) => c.html(await securityPage(c)));
+
+  // Change password. Auth + CSRF are enforced by the guard in
+  // admin.ts. Verifies the current password, enforces the same
+  // 10-character minimum as setup, re-salts, revokes every other
+  // session and audit-logs the change (never the password itself).
+  admin.post("/admin/security/change-password", async (c) => {
+    const me = c.get("admin")!;
+    const form = await c.req.formData();
+    const current = String(form.get("current_password") ?? "");
+    const next = String(form.get("new_password") ?? "");
+    const confirm = String(form.get("confirm_password") ?? "");
+    const fail = async (message: string, status: 400 | 401) =>
+      c.html(
+        await securityPage(c, `<div class="flash error" role="alert">${esc(message)}</div>`),
+        status,
+      );
+    if (next.length < 10) {
+      return fail("New password must be at least 10 characters.", 400);
+    }
+    if (next !== confirm) {
+      return fail("New passwords do not match. Check both fields and try again.", 400);
+    }
+    if (next === current) {
+      return fail("New password must be different from your current password.", 400);
+    }
+    const user = await c.env.DB.prepare(
+      "SELECT password_hash, password_salt FROM admin_users WHERE id = ?",
+    )
+      .bind(me.id)
+      .first<{ password_hash: string; password_salt: string }>();
+    if (!user) return c.redirect("/admin/security");
+    const currentOk = timingSafeEqual(
+      await hashPassword(current, user.password_salt),
+      user.password_hash,
+    );
+    if (!currentOk) {
+      await audit(c.env, me.email, "password_change_failed", "");
+      return fail("Current password did not match. Your password was not changed.", 401);
+    }
+    const saltHex = randomToken(16);
+    const passwordHash = await hashPassword(next, saltHex);
+    const [, revoked] = await c.env.DB.batch([
+      c.env.DB.prepare(
+        "UPDATE admin_users SET password_hash = ?, password_salt = ? WHERE id = ?",
+      ).bind(passwordHash, saltHex, me.id),
+      c.env.DB.prepare(
+        "DELETE FROM sessions WHERE admin_user_id = ? AND id != ?",
+      ).bind(me.id, me.sessionId ?? ""),
+    ]);
+    await audit(
+      c.env,
+      me.email,
+      "password_changed",
+      `revoked ${revoked.meta.changes ?? 0} other session(s)`,
+    );
+    return c.redirect(
+      "/admin/security?msg=" +
+        encodeURIComponent("Password changed. Other sessions were signed out."),
+    );
+  });
 
   admin.post("/admin/security/totp/setup", async (c) => {
     const me = c.get("admin")!;

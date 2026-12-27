@@ -18,7 +18,7 @@ import {
   securityHeaders,
   turnstileConfig,
 } from "./lib/security";
-import { simplePage } from "./lib/html";
+import { passwordField, simplePage } from "./lib/html";
 import { processOutboxMessage } from "./lib/email";
 import { processWatermarkJob, runWatermarkSweep } from "./lib/watermark";
 import {
@@ -321,17 +321,30 @@ app.get("/setup", async (c) => {
          </select>
          <label for="email">Admin email</label>
          <input id="email" type="email" required autocomplete="username">
-         <label for="password">Admin password (10+ characters)</label>
-         <input id="password" type="password" required minlength="10" autocomplete="new-password">
-         <div class="err" id="err"></div>
-         <button class="btn" style="width:100%;margin-top:24px" type="submit">Create store</button>
+         ${passwordField({ id: "password", label: "Admin password", autocomplete: "new-password", required: true, minLength: 10, strength: true, hint: "This is the password you will use to log in to your admin panel. Store it in a password manager." })}
+         ${passwordField({ id: "confirmPassword", label: "Confirm admin password", autocomplete: "new-password", required: true, minLength: 10, confirmFor: "password", hint: "Type the same password again so a typo cannot lock you out." })}
+         <div class="err" id="err" role="alert"></div>
+         <button class="btn" id="setupSubmit" style="width:100%;margin-top:24px" type="submit">Create store</button>
        </form>
        <script>
          document.getElementById('f').addEventListener('submit', async (e) => {
            e.preventDefault();
            const err = document.getElementById('err');
+           const btn = document.getElementById('setupSubmit');
            err.style.display = 'none';
-           const res = await fetch('/api/setup', {
+           if (document.getElementById('password').value !== document.getElementById('confirmPassword').value) {
+             err.textContent = 'Passwords do not match. Check both fields and try again.';
+             err.style.display = 'block';
+             document.getElementById('confirmPassword').focus();
+             return;
+           }
+           btn.disabled = true;
+           btn.classList.add('is-loading');
+           btn.textContent = 'Creating your store…';
+           document.getElementById('f').setAttribute('aria-busy', 'true');
+           let res;
+           try {
+             res = await fetch('/api/setup', {
              method: 'POST',
              headers: {'content-type': 'application/json'},
              body: JSON.stringify({
@@ -339,12 +352,26 @@ app.get("/setup", async (c) => {
                currency: document.getElementById('currency').value,
                email: document.getElementById('email').value,
                password: document.getElementById('password').value,
+               confirmPassword: document.getElementById('confirmPassword').value,
              }),
-           });
+             });
+           } catch (networkError) {
+             err.textContent = 'Could not reach the server. Check your connection and try again.';
+             err.style.display = 'block';
+             btn.disabled = false;
+             btn.classList.remove('is-loading');
+             btn.textContent = 'Create store';
+             document.getElementById('f').removeAttribute('aria-busy');
+             return;
+           }
            if (res.ok) { location.href = '/admin/login'; return; }
            const data = await res.json().catch(() => ({}));
            err.textContent = data.error || 'Setup failed. Please try again.';
            err.style.display = 'block';
+           btn.disabled = false;
+           btn.classList.remove('is-loading');
+           btn.textContent = 'Create store';
+           document.getElementById('f').removeAttribute('aria-busy');
          });
        </script>`,
     ),
@@ -374,6 +401,7 @@ app.post("/api/setup", async (c) => {
     currency?: string;
     email?: string;
     password?: string;
+    confirmPassword?: string;
   };
   try {
     body = await c.req.json();
@@ -392,6 +420,18 @@ app.post("/api/setup", async (c) => {
   }
   if (password.length < 10) {
     return c.json({ error: "Password must be at least 10 characters." }, 400);
+  }
+  // The setup form always sends confirmPassword; API callers that
+  // omit it keep working, but a mismatched confirmation is rejected
+  // so a typo can never lock the owner out of a fresh store.
+  if (
+    body.confirmPassword !== undefined &&
+    body.confirmPassword !== password
+  ) {
+    return c.json(
+      { error: "Passwords do not match. Check both fields and try again." },
+      400,
+    );
   }
   if (!/^[A-Z]{3}$/.test(currency)) {
     return c.json({ error: "Invalid currency." }, 400);

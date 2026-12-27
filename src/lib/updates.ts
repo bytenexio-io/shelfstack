@@ -15,10 +15,10 @@ export const UPDATE_SETTING_KEYS = [
   "update_dismissed_version",
 ];
 
-export const DEFAULT_UPDATE_REPO = "shelfstack/shelfstack";
+export const DEFAULT_UPDATE_REPO = "shinchan1907/shelfstack";
 // Keep in sync with package.json / wrangler.jsonc APP_VERSION; only
 // used when the APP_VERSION var is missing from the environment.
-export const FALLBACK_APP_VERSION = "0.9.0";
+export const FALLBACK_APP_VERSION = "0.10.0";
 
 export function appVersion(env: Env): string {
   return env.APP_VERSION || FALLBACK_APP_VERSION;

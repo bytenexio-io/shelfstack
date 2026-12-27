@@ -1,7 +1,28 @@
 # Changelog
 
 All notable changes to Shelfstack are documented here. The project is in
-private development; versions are pre-1.0 and may change without notice.
+early public development; versions are pre-1.0 and may change without notice.
+
+## 0.10.0 — UI/UX redesign: grouped admin, password UX, storefront polish
+
+- Deep UI/UX audit in `docs/UI-AUDIT.md` (findings ranked by impact).
+- Password UX everywhere: confirm-password on setup and change
+  password (client + server mismatch validation), show/hide toggle,
+  Caps Lock warning, strength meter + requirements checklist, correct
+  autocomplete. New change-password flow in Admin → Security (revokes
+  other sessions, audit-logged).
+- Admin: grouped sidebar (Sell / Grow / Content / Configure / System)
+  with SVG icons and collapsible mobile nav, breadcrumbs, purpose
+  lines, design tokens, dark-mode-ready admin, toasts, unsaved-changes
+  warning, submit loading states.
+- Dashboard: onboarding checklist with progress, revenue chart, funnel,
+  top products, store-health panel, quick actions.
+- Settings: sub-navigation tabs and per-gateway status badges.
+- Storefront: balanced PDP grid with sticky buy box (all templates),
+  home hero + product cards, checkout steps + summary card, clearer
+  thank-you/downloads, branded 404s, SVG trust icons (no emoji).
+- Update-notice default repo is now `shinchan1907/shelfstack` (the
+  repository is public; name/licence are still placeholders to finalise).
 
 ## 0.9.0 — Increment I: docs site + demo store + REST API + outbound webhooks
 
