@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF watermark · Shelfstack docs</title>
+<meta name="description" content="Per-buyer stamped PDF copies with email + order number, generated in the background; buyers are never blocked.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>PDF watermark</h1>
+<p class="lede">Per-buyer stamped PDF copies with email + order number, generated in the background; buyers are never blocked.</p>
+
+<h2 id="how">How it works</h2>
+<p>Enable watermarking per product (product form toggle; bundles stamp when the bundle or the
+file's own product has it on). On a paid order, one job per order item + PDF file is queued and
+the buyer-stamped copy is cached in R2. Downloads serve the stamped copy when it exists and the
+untouched original otherwise — pending, unsupported and failed jobs never block the buyer. The
+thank-you page and delivery email say when a personalised copy is ready or still preparing.
+Original and stamped SHA-256 hashes, page count, stamp text and failure reason are recorded per
+job; the order page shows status with a regenerate button.</p>
+
+<h2 id="settings">Settings</h2>
+<p>Settings → PDF watermark: stamp text template (<code>{{email}}</code>, <code>{{order_number}}</code>,
+<code>{{order_id}}</code>, <code>{{store_name}}</code>, <code>{{product_title}}</code>,
+<code>{{date}}</code>), position (diagonal/footer/both), opacity, font size, and size/page guards.</p>
+
+<h2 id="limits">Honest limits</h2>
+<ul>
+  <li>The built-in stamper (no extra dependency) appends an incremental PDF update; the original
+      file is a byte-for-byte prefix of the stamped copy and is never modified.</li>
+  <li>Supports unencrypted PDFs with classic xref tables or xref streams, including dictionaries
+      in FlateDecode object streams (modern pdfTeX/qpdf/Adobe output). Encrypted PDFs, corrupt
+      files and over-guard files fall back to the original with an admin-visible reason.</li>
+  <li>Rotated pages stamp in unrotated page space; stamp text is WinAnsi.</li>
+  <li>It is a deterrent, not DRM: a determined buyer can still extract content.</li>
+</ul>
+
+<h2 id="cpu">CPU limits</h2>
+<p>Stamping parses the whole PDF in the Worker. The free plan's ~10&nbsp;ms CPU budget per
+invocation only suits small PDFs; beyond a few MB or a few dozen pages use
+<strong>Workers Paid</strong>. The size/page guards bound each job either way.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Troubleshooting · Shelfstack docs</title>
+<meta name="description" content="Deploy failures, missing emails, webhook problems, download issues and the health endpoint.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Troubleshooting</h1>
+<p class="lede">Deploy failures, missing emails, webhook problems, download issues and the health endpoint.</p>
+
+<h2 id="health">Start with /api/health</h2>
+<pre><code>curl https://YOUR-DOMAIN/api/health</code></pre>
+<p>It reports database/KV/R2/queue/encryption-key checks, setup state, version, migration level
+and a secret-free configuration summary (email configured? which gateways? test mode?). If
+<code>ok</code> is false, the failing check names the broken binding.</p>
+
+<h2 id="deploy">Deploy fails</h2>
+<ul>
+  <li><strong>R2 not enabled</strong> — the most common cause. Dashboard → R2 → Enable R2, then redeploy.</li>
+  <li><strong>Missing secret</strong> — set <code>MASTER_ENCRYPTION_KEY</code> (32+ random characters)
+      during deploy or with <code>wrangler secret put</code>.</li>
+  <li><strong>Database not ready / redirect loop to /setup</strong> — migrations have not run.
+      Redeploy (the deploy script migrates) or run <code>npm run deploy</code> manually.</li>
+</ul>
+
+<h2 id="email">Emails are not arriving</h2>
+<ul>
+  <li>Settings → email: run <em>Test connection</em> and <em>Send test email to me</em>.</li>
+  <li>Check SPF/DKIM/DMARC with the built-in checker; From address must be on the verified domain.</li>
+  <li>Admin → Ops shows the outbox/error log; stuck sends are re-queued by cron.</li>
+  <li>Marketing mail to a suppressed address is skipped by design; delivery mail is not suppressed.</li>
+</ul>
+
+<h2 id="gateway">Checkout shows no payment methods</h2>
+<ul>
+  <li>A gateway only appears when enabled <em>and</em> fully credentialed in Settings.</li>
+  <li>Razorpay/PhonePe only appear for INR orders — check product/geo currency resolution.</li>
+  <li>Turn on test mode to verify the funnel with the TEST gateway while you fix credentials.</li>
+</ul>
+
+<h2 id="orders">Order paid at the gateway but not in Shelfstack</h2>
+<p>Check Admin → Ops: the incoming webhook log shows gateway deliveries with replay, and
+reconciliation flags stale pending orders and payment mismatches. Verify the webhook URL and
+secret in the gateway dashboard (see <a href="gateways.html">gateways</a>); replay the delivery
+from Ops once fixed. Order completion is idempotent, so replaying is safe.</p>
+
+<h2 id="webhooks">Outbound webhooks not arriving</h2>
+<ul>
+  <li>Admin → Webhooks delivery log: status, HTTP code, attempts and error per delivery.</li>
+  <li>Endpoint must be https (localhost only in test mode) and respond 2xx.</li>
+  <li>Signature failures usually mean verifying re-serialised JSON instead of the raw body, or a
+      rotated secret not updated in the receiver. See
+      <a href="api-webhooks.html#webhook-signing">verifying signatures</a>.</li>
+  <li>Use Test ping, fix the endpoint, then Replay failed deliveries.</li>
+</ul>
+
+<h2 id="api">API returns 401/403</h2>
+<ul>
+  <li>401: missing/invalid/revoked/expired key — check the <code>Authorization: Bearer ss_live_…</code> header.</li>
+  <li>403: the key is read-only but you are POSTing. Create a read + write key.</li>
+  <li>429: over 120 requests/minute for that key; honour <code>Retry-After</code>.</li>
+</ul>
+
+<h2 id="downloads">Download link does not work</h2>
+<p>Links expire after 72 hours and allow 5 downloads; a full refund revokes them. Buyers can use
+the recover page, or resend the delivery email from Admin → Orders. Watermarked PDFs fall back to
+the original file while stamping — a preparing stamp never blocks a download.</p>
+
+<h2 id="demo">Demo banner will not go away</h2>
+<p>Admin → Demo store → type <code>REMOVE DEMO</code> → Remove demo data. If a demo product had
+test orders it is archived (invisible on the storefront) rather than deleted; the banner and test
+mode still restore. If you edited demo products into real ones, copy them to new products first —
+removal deletes seeded rows even if edited.</p>
+
+<h2 id="locked-out">Locked out of admin</h2>
+<p>Custom CSS/JS and themes never apply to admin, so they cannot lock you out. For a lost password
+or 2FA device, use a recovery code; otherwise reset the admin row directly in D1 (Cloudflare
+dashboard → D1 → console) — see the repository docs for the exact procedure, and rotate
+credentials afterwards.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

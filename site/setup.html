@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>First setup · Shelfstack docs</title>
+<meta name="description" content="Create the admin account, try the demo store, and make a test purchase before configuring real gateways.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>First setup</h1>
+<p class="lede">Create the admin account, try the demo store, and make a test purchase before configuring real gateways.</p>
+
+<h2 id="wizard">Setup wizard</h2>
+<p>On first visit everything funnels to <code>/setup</code>: store name, default currency,
+admin email and a password (10+ characters). After that, log in at <code>/admin/login</code>.
+Email and payment gateways are configured inside the admin panel — no environment variables,
+no redeploys.</p>
+
+<h2 id="demo">Demo store (recommended first step)</h2>
+<div class="mock" aria-label="Illustration of the demo banner">
+  <div class="mock-banner">DEMO STORE — sample data is active and test mode is on. No real money moves.</div>
+  <div class="mock-body">
+    <p style="margin:0"><strong>DEMO — The Focus Planner (sample)</strong></p>
+    <p style="margin:6px 0"><span class="mock-price">$15</span><span class="mock-strike">$19</span>
+    <span class="mock-pill">DEMO10 = 10% off</span></p>
+    <p style="margin:0;color:var(--muted)">Sample product with bump, upsell, countdown and geo rule.</p>
+  </div>
+</div>
+<p>Admin → <strong>Demo store</strong> → <em>Seed demo store</em> creates a complete sample store:</p>
+<ul>
+  <li>a main product with an order bump and a post-purchase upsell,</li>
+  <li>a lead magnet (free checklist) with a follow-up sequence step,</li>
+  <li>a license-key product (2 device seats),</li>
+  <li>a geo pricing rule (India group), a countdown, and the <code>DEMO10</code> coupon,</li>
+  <li>testimonials clearly labelled as sample text — never fake reviews,</li>
+  <li>generated cover artwork and downloadable sample files.</li>
+</ul>
+<p>Seeding turns <strong>test mode on</strong> and shows a DEMO banner on the storefront and in
+admin. Buy the sample product with the TEST gateway to see checkout, delivery email and
+downloads end to end. Seeding twice creates nothing twice.</p>
+<h3 id="demo-remove">Removing demo data</h3>
+<p>Admin → Demo store → type <code>REMOVE DEMO</code> → <em>Remove demo data</em>. Removal deletes
+exactly the seeded rows and files (they are tracked in a registry); your own products, orders
+and settings are never touched. Test mode returns to whatever it was before seeding. If a demo
+product was bought in a test checkout, it is archived instead of deleted so order history stays
+intact, and the result message says so.</p>
+
+<h2 id="test-mode">Test mode</h2>
+<p>Settings → Test mode enables a simulated TEST gateway at checkout (red warning shown) so you
+can verify the full funnel — bump, coupon, delivery email, download limits, analytics — without
+real money. It is <strong>off by default</strong>. Turn it off before selling for real. While test
+mode is on, webhook subscriptions may also point at <code>http://localhost</code> endpoints for
+local development (see <a href="api-webhooks.html#webhook-urls">webhook URL rules</a>).</p>
+
+<h2 id="checklist">Go-live checklist</h2>
+<ol>
+  <li>Remove demo data (above) and confirm the DEMO banner is gone.</li>
+  <li>Configure <a href="email.html">email</a> and send yourself a test email.</li>
+  <li>Configure at least one <a href="gateways.html">gateway</a> in sandbox/test mode, buy your
+      own product, then switch to live keys.</li>
+  <li>Review every <a href="policies-compliance.html">policy page</a> — starter templates must be
+      replaced with your real terms.</li>
+  <li>Turn <strong>test mode off</strong>.</li>
+  <li>Enable two-factor authentication (Admin → Security) and download a backup
+      (Admin → Backup).</li>
+</ol>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

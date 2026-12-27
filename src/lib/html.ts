@@ -313,6 +313,9 @@ export function adminPage(opts: {
     ["security", "/admin/security", "Security"],
     ["data", "/admin/data", "Backup"],
     ["ops", "/admin/ops", "Ops"],
+    ["demo", "/admin/demo", "Demo store"],
+    ["api-keys", "/admin/api-keys", "API keys"],
+    ["webhooks", "/admin/webhooks", "Webhooks"],
     ["settings", "/admin/settings", "Settings"],
   ];
   const nav = links

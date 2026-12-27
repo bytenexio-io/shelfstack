@@ -29,6 +29,7 @@ import {
   timingSafeEqual,
 } from "./core";
 import { computeTax, getComplianceSettings } from "./compliance";
+import { emitOrderEvent } from "./outbound";
 import { paypalChargeVault, paypalCreateOrder } from "./paypal";
 import { razorpayCreateOrder } from "./razorpay";
 import {
@@ -528,6 +529,8 @@ export async function createChildOrder(
     if (raced) return raced;
     throw new Error("Could not create funnel order.");
   }
+  // Outbound webhook (Increment I): funnel child orders are orders too.
+  await emitOrderEvent(env, "order.created", orderId).catch(() => undefined);
   return (await getChildOrder(env, parent.id, offer.step))!;
 }
 

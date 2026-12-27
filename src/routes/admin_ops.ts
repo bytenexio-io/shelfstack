@@ -282,7 +282,7 @@ export function registerAdminOps(admin: Admin): void {
         active: "data",
         body: `${imported ? `<p class="badge">Import done: ${esc(imported)}</p>` : ""}
         <div class="card"><h2 style="margin-top:0">Export</h2>
-          <p class="muted">The JSON backup contains products, orders, customers, coupons, policies, testimonials, countdowns, custom pages, custom pixels, product image metadata, geo pricing rules, exchange rates and settings (including theme/custom code and integration IDs). Image files themselves live in R2 and are not in the backup. <strong>Secrets and license keys are never included</strong> — gateway/email/Turnstile credentials and 2FA secrets stay out, so the file is safe to store and to use for products/coupons import.</p>
+          <p class="muted">The JSON backup contains products, orders, customers, coupons, policies, testimonials, countdowns, custom pages, custom pixels, product image metadata, geo pricing rules, exchange rates and settings (including theme/custom code and integration IDs). Image files themselves live in R2 and are not in the backup. <strong>Secrets and license keys are never included</strong> — gateway/email/Turnstile credentials, 2FA secrets, API keys and webhook signing secrets stay out (recreate them after a restore), so the file is safe to store and to use for products/coupons import.</p>
           <p style="display:flex;gap:10px;flex-wrap:wrap">
             <a class="btn" href="/admin/data/export.json">Download JSON backup</a>
             <a class="btn secondary" href="/admin/data/orders.csv">Orders CSV</a>
@@ -398,7 +398,7 @@ export function registerAdminOps(admin: Admin): void {
         product_slug: slugById.get(String(s.product_id)) ?? null,
       })),
       settings,
-      note: "Secrets (gateway/email/Turnstile credentials, GA4 API secret, Meta CAPI token, 2FA) and license keys (encrypted at rest, credential-like) are intentionally excluded. Import restores products, coupons, testimonials, countdowns, custom pages, custom pixels, geo pricing rules, exchange rates and lead sequence steps. Product image files live in R2 and are not imported.",
+      note: "Secrets (gateway/email/Turnstile credentials, GA4 API secret, Meta CAPI token, 2FA, API keys, webhook signing secrets) and license keys (encrypted at rest, credential-like) are intentionally excluded. Import restores products, coupons, testimonials, countdowns, custom pages, custom pixels, geo pricing rules, exchange rates and lead sequence steps. Product image files live in R2 and are not imported.",
     };
     await audit(c.env, actor(c), "backup_export", `${products.results.length} products, ${orders.results.length} orders`);
     c.header(

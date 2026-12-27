@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Email providers · Shelfstack docs</title>
+<meta name="description" content="Transactional delivery email and marketing sequences through ZeptoMail or SMTP, with an outbox, retries and suppression.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Email providers</h1>
+<p class="lede">Transactional delivery email and marketing sequences through ZeptoMail or SMTP, with an outbox, retries and suppression.</p>
+
+<h2 id="providers">Providers</h2>
+<table>
+<tr><th>Provider</th><th>Notes</th></tr>
+<tr><td>ZeptoMail API</td><td>Recommended. Mail Agent per store domain, Send Mail Token, region selection.</td></tr>
+<tr><td>ZeptoMail SMTP</td><td>Same account via SMTP preset.</td></tr>
+<tr><td>Custom SMTP</td><td>Any SMTP host; ports 587 (STARTTLS) or 465 (SSL). Port 25 is blocked on Cloudflare Workers.</td></tr>
+<tr><td>Google Workspace SMTP</td><td>Workspace account with an app password.</td></tr>
+</table>
+
+<h2 id="zeptomail">ZeptoMail setup</h2>
+<ol>
+  <li>Create a <strong>Mail Agent</strong> for your store domain — dedicated, so reputation and
+      suppression lists stay separate from other projects.</li>
+  <li>Verify the domain: add the SPF, DKIM and bounce records ZeptoMail shows. Settings has a
+      <em>Check SPF / DKIM / DMARC</em> button.</li>
+  <li>Copy the agent's <strong>Send Mail Token</strong>. In Settings choose ZeptoMail API, pick your
+      region, set From name/address (must be on the verified domain), paste the token.</li>
+  <li>Click <em>Test connection</em>, then <em>Send test email to me</em>.</li>
+  <li>Optional: point bounce/complaint/open/click webhooks to
+      <code>https://YOUR-DOMAIN/webhooks/zeptomail</code>. With a webhook secret set in Settings
+      (sent as the <code>x-zeptomail-secret</code> header), bounces and complaints auto-suppress
+      the address.</li>
+</ol>
+
+<h2 id="outbox">Outbox, retries, suppression</h2>
+<p>Every email is written to an outbox and sent through the queue with retries; cron re-queues
+stuck sends. Delivery email uses an editable template (subject/body variables for order number,
+download links, license keys, reorder link, business details). Marketing mail (lead sequences,
+abandoned recovery) always carries a signed unsubscribe link, and unsubscribed/bounced/complained
+addresses are suppressed automatically. Transactional delivery mail is never suppressed.</p>
+
+<h2 id="deliverability">Deliverability basics</h2>
+<ul>
+  <li>Send from a domain you control, with SPF, DKIM and DMARC aligned.</li>
+  <li>Use a dedicated subdomain/agent for store mail so other projects cannot hurt its reputation.</li>
+  <li>Keep marketing consent honest: double opt-in for lead magnets, unsubscribe always honoured.</li>
+</ul>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

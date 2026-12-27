@@ -791,3 +791,54 @@ redeploy (migrations run as part of the deploy). A private repo, a repo
 with no releases/tags, or GitHub being unreachable shows "could not
 check" in Settings only — no banner. Turn checks off entirely with the
 toggle if you prefer to watch releases yourself.
+
+## Demo store (Admin → Demo store)
+
+One-click sample data for exploring a fresh store: a main product with
+order bump + post-purchase upsell, a lead magnet with a sequence step,
+a license product, a geo pricing rule, testimonials clearly labelled
+as sample text, a countdown, the `DEMO10` coupon, generated SVG covers
+and sample download files. Seeding turns test mode on (remembering the
+previous value) and shows a DEMO banner on the storefront and in admin
+while demo data is active. Seeding is idempotent. Removal requires
+typing `REMOVE DEMO` and deletes exactly the registry-tracked seeded
+rows/files — owner data is never touched; a demo product with order
+history is archived instead of deleted so order records stay intact,
+and test mode is restored. If you edited a demo product into a real
+one, copy it to a new product before removing demo data.
+
+## REST API keys (Admin → API keys)
+
+Create Bearer keys (`ss_live_…`) for `/api/v1/*`: products, orders and
+customers reads, coupons read, and product/coupon creation. Scopes are
+`read` (GET) and `read + write` (also POST); keys can expire, show
+last use, and be revoked with immediate effect. The plaintext key is
+shown once and stored only as a SHA-256 hash plus a display prefix.
+Lists use `?limit` (1–100, default 50) + `?offset` and return
+`{data, pagination:{limit, offset, total}}`; errors are
+`{error:{code, message}}` (400/401/403/404/409/429). Rate limit is 120
+requests/minute per key. Responses never contain secrets, and API keys
+are excluded from backups — recreate them after a restore. Full
+reference with curl examples: `site/api-webhooks.html`.
+
+## Outbound webhooks (Admin → Webhooks)
+
+Subscriptions POST signed JSON to your endpoints on `order.created`,
+`order.paid`, `order.refunded`, `lead.created`, `lead.confirmed`,
+`license.activated` and `checkout.abandoned`. URLs must be https
+(`http://localhost` is allowed only while test mode is on, and stops
+receiving when test mode goes off); URLs with credentials and cloud
+metadata hosts are rejected. The signing secret (`whsec_…`) is shown
+once, stored encrypted, and can be rotated (old secret stops working
+immediately). Deliveries carry `X-Shelfstack-Event`,
+`X-Shelfstack-Delivery`, `X-Shelfstack-Timestamp` and
+`X-Shelfstack-Signature: sha256=<hex>` (HMAC-SHA256 of
+`<timestamp>.<raw body>`); verify against the raw body and reject
+timestamps older than 5 minutes. Events are deduplicated per event +
+entity (per refund / per activation where repeats are legitimate) and
+only delivered to subscriptions that exist and are enabled at emit
+time. Delivery runs on the existing queue with exponential backoff,
+max 5 attempts; the delivery log shows status, HTTP code, attempts and
+error, with replay (same event id, fresh attempt budget) and a test
+ping that works while a subscription is disabled. Payloads never
+contain secrets, gateway payment IDs, download tokens or license keys.

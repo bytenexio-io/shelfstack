@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API &amp; webhooks · Shelfstack docs</title>
+<meta name="description" content="REST API v1 with scoped API keys, and signed outbound webhooks with retries, a delivery log and replay.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>API &amp; webhooks</h1>
+<p class="lede">REST API v1 with scoped API keys, and signed outbound webhooks with retries, a delivery log and replay.</p>
+
+<div class="toc"><strong>On this page</strong>
+<ul>
+<li><a href="#api-keys">API keys</a></li>
+<li><a href="#api-endpoints">Endpoints</a></li>
+<li><a href="#api-pagination">Pagination &amp; errors</a></li>
+<li><a href="#webhooks">Outbound webhooks</a></li>
+<li><a href="#webhook-events">Events &amp; payloads</a></li>
+<li><a href="#webhook-signing">Verifying signatures</a></li>
+<li><a href="#webhook-retries">Retries, log &amp; replay</a></li>
+</ul></div>
+
+<h2 id="api-keys">API keys</h2>
+<p>Admin → API keys → create a key with a name, scopes (<strong>read</strong> for GET,
+<strong>read + write</strong> to also create products/coupons) and an optional expiry. The key
+(<code>ss_live_…</code>) is shown <strong>once</strong> and stored only as a SHA-256 hash — if you
+lose it, revoke it and create a new one. Revocation takes effect immediately; last use is shown
+in the key list. Limit: <strong>120 requests/minute per key</strong> (429 with
+<code>Retry-After</code>).</p>
+<pre><code>curl https://YOUR-DOMAIN/api/v1/products?limit=5 \
+  -H "Authorization: Bearer ss_live_YOUR_KEY"</code></pre>
+
+<h2 id="api-endpoints">Endpoints</h2>
+<table>
+<tr><th>Method &amp; path</th><th>Scope</th><th>Notes</th></tr>
+<tr><td><code>GET /api/v1</code></td><td>read</td><td>Endpoint index</td></tr>
+<tr><td><code>GET /api/v1/products</code></td><td>read</td><td><code>?status=draft|active|archived</code></td></tr>
+<tr><td><code>GET /api/v1/products/:id</code></td><td>read</td><td>ID or slug</td></tr>
+<tr><td><code>POST /api/v1/products</code></td><td>write</td><td>Create product (201)</td></tr>
+<tr><td><code>GET /api/v1/orders</code></td><td>read</td><td><code>?status=</code>, <code>?email=</code></td></tr>
+<tr><td><code>GET /api/v1/orders/:id</code></td><td>read</td><td>ID or order number; includes items</td></tr>
+<tr><td><code>GET /api/v1/customers</code></td><td>read</td><td><code>?email=</code></td></tr>
+<tr><td><code>GET /api/v1/coupons</code></td><td>read</td><td></td></tr>
+<tr><td><code>POST /api/v1/coupons</code></td><td>write</td><td>Create coupon (201)</td></tr>
+</table>
+<p>Money fields are integer minor units (<code>price_minor</code>, <code>total_minor</code>, …).
+Responses never contain secrets: no key hashes, gateway payment IDs, saved-instrument IDs or
+file storage keys.</p>
+
+<h3 id="api-create-product">Create a product</h3>
+<pre><code>curl -X POST https://YOUR-DOMAIN/api/v1/products \
+  -H "Authorization: Bearer ss_live_YOUR_KEY" \
+  -H "content-type: application/json" \
+  -d '{"title":"My Ebook","price_minor":1900,"currency":"USD","status":"draft"}'</code></pre>
+<p><code>slug</code> is derived from the title when omitted; <code>price</code> (major units,
+e.g. <code>19.99</code>) is accepted instead of <code>price_minor</code>. Duplicate slug → 409.</p>
+
+<h3 id="api-coupons">Create a coupon</h3>
+<pre><code>curl -X POST https://YOUR-DOMAIN/api/v1/coupons \
+  -H "Authorization: Bearer ss_live_YOUR_KEY" \
+  -H "content-type: application/json" \
+  -d '{"code":"LAUNCH10","kind":"percent","value":10,"max_redemptions":100}'</code></pre>
+<p><code>kind</code> is <code>percent</code> (value 1–100) or <code>fixed</code> (value in minor
+units). Optional <code>currency</code>, <code>active</code>, <code>expires_at</code> (ISO date/time).</p>
+
+<h2 id="api-pagination">Pagination &amp; errors</h2>
+<p>Lists accept <code>?limit</code> (1–100, default 50) and <code>?offset</code> (default 0) and return:</p>
+<pre><code>{"data": [ ... ], "pagination": {"limit": 50, "offset": 0, "total": 123}}</code></pre>
+<p>Single resources and creates return <code>{"data": {...}}</code>. Errors always look like:</p>
+<pre><code>{"error": {"code": "insufficient_scope",
+           "message": "This API key does not have the 'write' scope."}}</code></pre>
+<table>
+<tr><th>Status</th><th>Meaning</th></tr>
+<tr><td>400</td><td>Validation, invalid JSON, invalid pagination/filter</td></tr>
+<tr><td>401</td><td>Missing, invalid, revoked or expired API key</td></tr>
+<tr><td>403</td><td>Key lacks the required scope</td></tr>
+<tr><td>404</td><td>Resource or endpoint not found</td></tr>
+<tr><td>409</td><td>Slug/code conflict</td></tr>
+<tr><td>429</td><td>Rate limited; honour <code>Retry-After</code></td></tr>
+</table>
+
+<h2 id="webhooks">Outbound webhooks</h2>
+<p>Admin → Webhooks → New subscription: name, endpoint URL, events, enabled. The signing secret
+(<code>whsec_…</code>) is shown <strong>once</strong> and stored encrypted; rotate it any time from
+the edit screen (the old secret stops working immediately). Use <strong>Test ping</strong> to send
+a <code>ping</code> event to that endpoint — it works even while the subscription is disabled.</p>
+<h3 id="webhook-urls">URL rules</h3>
+<ul>
+  <li>https only. Exception: <code>http://localhost</code> / <code>127.0.0.1</code> / <code>[::1]</code>
+      while <a href="setup.html#test-mode">test mode</a> is on, for local development. A localhost
+      endpoint stops receiving when test mode goes off.</li>
+  <li>No username/password in the URL; cloud metadata hosts are rejected.</li>
+  <li>Respond 2xx quickly; do slow work asynchronously in your receiver.</li>
+</ul>
+
+<h2 id="webhook-events">Events &amp; payloads</h2>
+<table>
+<tr><th>Event</th><th>Fires when</th></tr>
+<tr><td><code>order.created</code></td><td>A pending order is created at checkout (including funnel child orders)</td></tr>
+<tr><td><code>order.paid</code></td><td>An order transitions to paid (gateway, coupon-free or TEST)</td></tr>
+<tr><td><code>order.refunded</code></td><td>A refund is applied (each partial refund fires once)</td></tr>
+<tr><td><code>lead.created</code></td><td>A new lead magnet signup is created (double opt-in pending)</td></tr>
+<tr><td><code>lead.confirmed</code></td><td>A lead completes double opt-in confirmation</td></tr>
+<tr><td><code>license.activated</code></td><td>A license key is activated on a new device</td></tr>
+<tr><td><code>checkout.abandoned</code></td><td>A checkout session is marked abandoned / recovery starts</td></tr>
+<tr><td><code>ping</code></td><td>Admin test ping for one subscription</td></tr>
+</table>
+<p>Events are deduplicated per event + entity (per refund for refunds, per activation for
+licenses), so internal retries never double-deliver. Subscriptions only receive events that
+happen while they exist and are enabled. Payload shape:</p>
+<pre><code>{
+  "id": "evt_…(uuid)",
+  "type": "order.paid",
+  "created_at": "2026-12-27T15:04:05.000Z",
+  "data": {
+    "order": {
+      "id": "…", "order_number": "SS-…", "email": "buyer@example.com",
+      "status": "paid", "currency": "USD",
+      "subtotal_minor": 1900, "discount_minor": 0, "tax_minor": 0,
+      "total_minor": 1900, "refunded_minor": 0,
+      "coupon_code": null, "gateway": "stripe",
+      "paid_at": "2026-12-27 15:04:05", "created_at": "2026-12-27 15:03:40",
+      "items": [{"product_id": "…", "title": "My Ebook",
+                 "price_minor": 1900, "is_bump": false}]
+    }
+  }
+}</code></pre>
+<p><code>order.refunded</code> adds <code>data.refund</code> (<code>amount_minor</code>,
+<code>full</code>, <code>gateway_refund_id</code>). Lead events carry <code>data.lead</code>;
+license events carry <code>data.license</code> + <code>data.activation</code> (never the key or
+device fingerprint); abandoned checkouts carry <code>data.checkout_session</code>. Payloads never
+contain secrets, gateway payment IDs or download tokens.</p>
+
+<h2 id="webhook-signing">Verifying signatures</h2>
+<p>Every delivery is a POST with JSON body and headers:</p>
+<pre><code>X-Shelfstack-Event: order.paid
+X-Shelfstack-Delivery: &lt;delivery uuid&gt;
+X-Shelfstack-Timestamp: 1798000000
+X-Shelfstack-Signature: sha256=&lt;hex hmac&gt;</code></pre>
+<p>The signature is HMAC-SHA256, keyed with your subscription secret, over
+<code>&lt;timestamp&gt;.&lt;raw request body&gt;</code>. Verify against the <em>raw</em> body
+(not re-serialised JSON), compare in constant time, and reject timestamps older than 5 minutes.
+Dedupe on the payload <code>id</code> — retries and replays reuse it.</p>
+<pre><code>// Node.js receiver sketch
+import { createHmac, timingSafeEqual } from "node:crypto";
+function verify(rawBody, headers, secret) {
+  const ts = headers["x-shelfstack-timestamp"];
+  if (Math.abs(Date.now() / 1000 - Number(ts)) &gt; 300) return false;
+  const expected = "sha256=" + createHmac("sha256", secret)
+    .update(`${ts}.${rawBody}`).digest("hex");
+  const given = headers["x-shelfstack-signature"] ?? "";
+  return given.length === expected.length &amp;&amp;
+    timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+}</code></pre>
+
+<h2 id="webhook-retries">Retries, log &amp; replay</h2>
+<p>Deliveries run on the queue, one row per subscription per event. Non-2xx responses and
+network errors retry with exponential backoff (about 1, 2, 4, 8 minutes), up to
+<strong>5 attempts</strong>, then the delivery lands in <code>failed</code>. Admin → Webhooks shows
+the recent delivery log (status, HTTP code, attempts, error) with a <strong>Replay</strong> button
+that re-queues the same event payload with a fresh attempt budget. Disabling a subscription
+cancels its pending deliveries; deleting it removes its log.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

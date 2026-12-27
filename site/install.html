@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install &amp; deploy · Shelfstack docs</title>
+<meta name="description" content="Deploy your own Shelfstack store to your Cloudflare account in a few minutes.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Install &amp; deploy</h1>
+<p class="lede">Deploy your own Shelfstack store to your Cloudflare account in a few minutes.</p>
+
+<div class="callout"><strong>Placeholder repository:</strong> links below use
+<code>OWNER/REPO</code>. Replace it with the real public repository at launch.
+Until then the deploy button only works for people with access to the repository.</div>
+
+<h2 id="before">Before you deploy</h2>
+<ol>
+  <li>Create a free <a href="https://dash.cloudflare.com/sign-up">Cloudflare account</a> and a
+      <a href="https://github.com/signup">GitHub account</a>.</li>
+  <li><strong>Enable R2</strong> in the Cloudflare dashboard (R2 → Enable R2). The free tier
+      includes 10&nbsp;GB, but the subscription must be enabled first or deployment fails.
+      This is the most common deploy failure.</li>
+  <li>Generate a master encryption key: <code>openssl rand -base64 32</code>. You will paste it
+      during deploy. <strong>Never change it after setup</strong> — it encrypts the gateway and
+      email credentials you save in admin settings, and changing it makes them undecryptable.</li>
+</ol>
+
+<h2 id="deploy-button">One-click deploy</h2>
+<p><a class="btn" href="https://deploy.workers.cloudflare.com/?url=https://github.com/OWNER/REPO">Deploy to Cloudflare</a></p>
+<ol>
+  <li>Click the button, name the project, and set <code>MASTER_ENCRYPTION_KEY</code> to the
+      random secret you generated.</li>
+  <li>Cloudflare clones the repository into your GitHub account and provisions the D1 database,
+      R2 bucket, KV namespace and queue from <code>wrangler.jsonc</code>.</li>
+  <li>The deploy script runs database migrations, then deploys the Worker.</li>
+  <li>Open your new <code>*.workers.dev</code> URL and finish the
+      <a href="setup.html">setup wizard</a>.</li>
+</ol>
+
+<h2 id="domain">Custom domain</h2>
+<p>Cloudflare dashboard → Workers &amp; Pages → your Worker → Settings → Domains &amp; Routes → Add.
+If the domain's DNS is on the same Cloudflare account, records and TLS are automatic.
+After attaching a domain, set your Site URL in admin settings so cron emails and recovery
+links use it.</p>
+
+<h2 id="manual">Manual deploy (developers)</h2>
+<pre><code>git clone https://github.com/OWNER/REPO.git   # placeholder repo
+cd shelfstack
+npm install
+cp .dev.vars.example .dev.vars   # set MASTER_ENCRYPTION_KEY
+npm run db:migrate:local
+npm run dev                      # http://localhost:8787
+npm run smoke                    # full local smoke suite, second terminal</code></pre>
+<p>For a manual production deploy, create the D1 database, R2 bucket, KV namespace and queues
+yourself, put the real IDs in <code>wrangler.jsonc</code>, set the secret with
+<code>wrangler secret put MASTER_ENCRYPTION_KEY</code>, then run <code>npm run deploy</code>
+(migrations + deploy).</p>
+
+<h2 id="resources">What gets provisioned</h2>
+<table>
+<tr><th>Binding</th><th>Service</th><th>Used for</th></tr>
+<tr><td><code>DB</code></td><td>D1</td><td>Products, orders, customers, settings, analytics, API keys, webhook log</td></tr>
+<tr><td><code>FILES</code></td><td>R2</td><td>Product files, images, watermarked PDF copies</td></tr>
+<tr><td><code>CACHE</code></td><td>KV</td><td>Catalog/update cache</td></tr>
+<tr><td><code>EMAIL_QUEUE</code></td><td>Queues</td><td>Email outbox, PDF watermark jobs, outbound webhook deliveries</td></tr>
+<tr><td><code>MASTER_ENCRYPTION_KEY</code></td><td>Secret</td><td>Encrypts saved credentials and webhook signing secrets</td></tr>
+</table>
+<p>Cron runs every 15 minutes: stuck-email requeue, abandoned-checkout marking and recovery,
+lead sequences, analytics rollup, watermark and webhook sweeps, daily update check.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

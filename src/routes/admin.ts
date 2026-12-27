@@ -65,6 +65,8 @@ import { registerAdminContent } from "./admin_content";
 import { registerAdminPricingLicenses } from "./admin_pricing_licenses";
 import { registerAdminLeads } from "./admin_leads";
 import { registerAdminWatermarkUpdates } from "./admin_watermark";
+import { registerAdminDeveloper } from "./admin_developer";
+import { emitOrderRefunded } from "../lib/outbound";
 import {
   DEFAULT_WATERMARK_TEMPLATE,
   WATERMARK_SETTING_KEYS,
@@ -1233,6 +1235,14 @@ admin.post("/admin/orders/:id/refund/mark-only", async (c) => {
   ]);
   await revokeOrderLicenses(c.env, order.id, "order refunded (mark only)").catch(() => undefined);
   await audit(c.env, c.get("admin")?.email ?? "admin", "order_refunded_mark_only", order.order_number);
+  if (order.status === "paid") {
+    await emitOrderRefunded(c.env, order.id, {
+      refundId: `mark-only:${order.id}`,
+      amountMinor: order.total_minor - (order.refunded_minor ?? 0),
+      full: true,
+      gatewayRefundId: "",
+    }).catch(() => undefined);
+  }
   return c.redirect(`/admin/orders/${order.id}`);
 });
 
@@ -2132,3 +2142,4 @@ registerAdminContent(admin);
 registerAdminPricingLicenses(admin);
 registerAdminLeads(admin);
 registerAdminWatermarkUpdates(admin);
+registerAdminDeveloper(admin);

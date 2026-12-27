@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shelfstack documentation · Shelfstack docs</title>
+<meta name="description" content="Your own digital product store on your own Cloudflare account: products, funnels, gateways, delivery, analytics — 0% platform fee.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Shelfstack documentation</h1>
+<p class="lede">Your own digital product store on your own Cloudflare account: products, funnels, gateways, delivery, analytics — 0% platform fee.</p>
+
+<div class="mock" aria-label="Illustration of a Shelfstack product page">
+  <div class="mock-bar"><i></i><i></i><i></i> your-store.example/p/my-ebook</div>
+  <div class="mock-body">
+    <div class="grid">
+      <div class="mock-cover">Your product cover</div>
+      <div>
+        <h2 style="margin-top:0">My Ebook</h2>
+        <p>Benefits, FAQ and guarantee sections you control. Order bump at checkout, one-click upsell after payment.</p>
+        <p><span class="mock-price">$19</span><span class="mock-strike">$29</span></p>
+        <p><span class="btn">Buy now</span></p>
+        <p><span class="mock-pill">Secure checkout</span><span class="mock-pill">Instant delivery</span></p>
+      </div>
+    </div>
+  </div>
+</div>
+<p class="muted" style="color:var(--muted)">Illustration built with CSS, not a screenshot.</p>
+
+<h2 id="start">Start here</h2>
+<div class="grid">
+  <div class="card"><h3><a href="install.html">Install &amp; deploy</a></h3><p>One-click Deploy to Cloudflare, or manual deploy for developers.</p></div>
+  <div class="card"><h3><a href="setup.html">First setup</a></h3><p>Setup wizard, demo store, test mode, and your first test purchase.</p></div>
+  <div class="card"><h3><a href="products-funnels.html">Products &amp; funnels</a></h3><p>Bumps, upsells, geo pricing, lead magnets, coupons, bundles.</p></div>
+  <div class="card"><h3><a href="gateways.html">Payment gateways</a></h3><p>PayPal, Stripe, Razorpay and PhonePe with your own accounts.</p></div>
+  <div class="card"><a href="api-webhooks.html"><h3>API &amp; webhooks</h3></a><p>REST API keys and signed outbound webhooks for your integrations.</p></div>
+  <div class="card"><h3><a href="troubleshooting.html">Troubleshooting</a></h3><p>Deploy failures, email, webhooks, downloads and health checks.</p></div>
+</div>
+
+<h2 id="what">What Shelfstack is</h2>
+<p>Shelfstack is a single Cloudflare Worker per store: server-rendered storefront and admin,
+a D1 database, R2 file storage, a KV cache, and Queues + Cron for email, watermarking and
+webhook delivery. It is designed to run inside Cloudflare's free tier; Workers Paid is the
+escape hatch if you outgrow it (see <a href="pdf-watermark.html#cpu">PDF watermark CPU notes</a>).</p>
+<ul>
+  <li>Digital products with signed, expiring download delivery (72 hours, 5 downloads).</li>
+  <li>Order bump, post-purchase upsell/downsell/second upsell/cross-sell funnel, bundles, coupons.</li>
+  <li>Your own gateways: PayPal, Stripe, Razorpay, PhonePe — money goes straight to you.</li>
+  <li>Geo/PPP pricing, lead magnets with double opt-in, license keys, PDF watermarking.</li>
+  <li>First-party analytics with per-source revenue attribution, consent-gated.</li>
+  <li>REST API and outbound webhooks for your own tools.</li>
+</ul>
+
+<h2 id="merchant">You are the merchant of record</h2>
+<p>Self-hosting means tax compliance (GST/VAT/sales tax), refunds and buyer support are yours,
+unlike marketplace platforms that collect tax for you. Shelfstack applies the single tax rate
+you configure; it does not determine rates by buyer location or file returns. See
+<a href="policies-compliance.html#tax">Policies &amp; compliance</a>.</p>
+
+<h2 id="status">Project status</h2>
+<p>Shelfstack is a working name. The repository name in these docs is a placeholder
+(<code>OWNER/REPO</code>) until public launch — replace it wherever it appears.
+Nothing in the demo store or these docs is a real review, customer or sales claim.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

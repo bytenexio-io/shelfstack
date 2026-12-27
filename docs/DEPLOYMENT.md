@@ -60,3 +60,21 @@ For a manual production deploy, create the D1 database, R2 bucket, KV
 namespace and queues yourself, put the real IDs in `wrangler.jsonc`,
 set the secret with `wrangler secret put MASTER_ENCRYPTION_KEY`, then
 `npm run deploy`.
+
+## Docs site (site/)
+
+The documentation in `site/` is plain static HTML/CSS/JS with no build
+step. Publish it either way:
+
+- **GitHub Pages:** repository Settings → Pages → Build and deployment →
+  Deploy from a branch → branch `main`, folder `/site` (if your Pages
+  setup only offers `/` or `/docs`, copy `site/` contents to the Pages
+  root in a docs branch).
+- **Cloudflare Pages:** create a Pages project from the repository with
+  build command empty/none and build output directory `site`.
+
+Run `npm run check-docs` before publishing: it verifies every internal
+link, anchor and asset reference in `site/` resolves (external links
+are listed, not fetched). The repository name in the docs is the
+placeholder `OWNER/REPO` until public launch — replace it, including
+in the Deploy to Cloudflare button URL on the install page.

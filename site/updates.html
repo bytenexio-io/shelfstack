@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Updates · Shelfstack docs</title>
+<meta name="description" content="Shelfstack never updates itself. You sync your fork and redeploy; migrations run with the deploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Updates</h1>
+<p class="lede">Shelfstack never updates itself. You sync your fork and redeploy; migrations run with the deploy.</p>
+
+<h2 id="notice">Update notice</h2>
+<p>Settings → Updates configures the GitHub repo to watch (default <code>shelfstack/shelfstack</code>
+is a placeholder — point it at the upstream you deployed from). Admin checks releases, then tags,
+at most once a day (KV-cached; force-check button available) and shows a dismissible banner with
+the changelog link when a newer version exists. The current version shows in the admin footer,
+Settings and <code>/api/health</code>. A private repo, no releases, or a network failure shows
+“could not check” in Settings only — never a banner, never an auto-update.</p>
+
+<h2 id="how">How to update</h2>
+<ol>
+  <li>Download a backup first (Admin → Backup). Backups never contain secrets, API keys or
+      webhook signing secrets — recreate those after a restore if needed.</li>
+  <li>On GitHub, click <strong>Sync fork</strong> (or <code>git fetch upstream &amp;&amp; git merge upstream/main</code>).</li>
+  <li>Redeploy. Workers Builds redeploys automatically; migrations run as part of the deploy script.</li>
+  <li>Check <code>/api/health</code> for the new version and migration level, then spot-check
+      checkout in test mode.</li>
+</ol>
+<p>All customisation lives in admin settings, not code, so syncs stay conflict-free. Do not edit
+code in your fork unless you are ready to resolve merge conflicts on update. Never change
+<code>MASTER_ENCRYPTION_KEY</code> during an update.</p>
+
+<h2 id="docs-site">Updating these docs</h2>
+<p>The docs are static files in <code>site/</code> with no build step. Publish them with GitHub
+Pages (Settings → Pages → deploy from branch, folder <code>/site</code> — or move the folder to
+the Pages root) or Cloudflare Pages (build command: none; output directory: <code>site</code>).
+Run <code>npm run check-docs</code> to verify every internal link and anchor resolves.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

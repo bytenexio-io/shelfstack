@@ -21,6 +21,7 @@ import {
 } from "./core";
 import { getComplianceSettings } from "./compliance";
 import { enqueueEmail, renderTemplate } from "./email";
+import { emitWebhookEvent } from "./outbound";
 
 export const ABANDONED_SETTING_KEYS = [
   "site_url",
@@ -219,6 +220,18 @@ export async function runAbandonedRecovery(
         },
       });
     }
+    // Outbound webhook (Increment I): deduped per checkout session,
+    // shared with the cron abandonment marking in index.ts.
+    await emitWebhookEvent(env, "checkout.abandoned", candidate.id, {
+      checkout_session: {
+        id: candidate.id,
+        email: candidate.email,
+        product_id: candidate.product_id,
+        product_title: candidate.product_title,
+        product_slug: candidate.product_slug,
+        pending_order_id: candidate.pending_order_id,
+      },
+    }).catch(() => undefined);
     sessionIds.push(candidate.id);
     links.push({ sessionId: candidate.id, url });
   }

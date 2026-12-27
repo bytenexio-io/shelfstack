@@ -39,7 +39,8 @@ reliability + Milestone C funnel & gateways + Milestone D customization,
 speed & conversion + Milestone E editor, images, integrations &
 analytics + Increment F geo/PPP pricing & license keys +
 Increment G lead magnet funnel + Increment H PDF watermark &
-update notice (v0.8.0, private testing):
+update notice + Increment I docs site, demo store, REST API &
+outbound webhooks (v0.9.0, private testing):
 
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
@@ -204,6 +205,41 @@ update notice (v0.8.0, private testing):
   instructions, and displays the current version in the admin footer,
   Settings and `/api/health`. No auto-update, ever; a private repo or
   one with no releases shows "could not check" in Settings only
+- Docs site (`site/`): plain HTML/CSS/JS, no build step — install,
+  setup, products/funnels, gateways, email, integrations, policies,
+  license keys, PDF watermark, API/webhooks, updates, FAQ and
+  troubleshooting, with CSS mockups instead of screenshots and the
+  repository name clearly marked as a placeholder (`OWNER/REPO`)
+  until public launch. Publish with GitHub Pages (folder `/site`) or
+  Cloudflare Pages (no build command, output directory `site`);
+  `npm run check-docs` verifies every internal link and anchor
+- Demo store (Admin → Demo store): one-click sample data — main
+  product with order bump + post-purchase upsell, lead magnet with
+  sequence step, license product, geo rule, testimonials clearly
+  labelled as sample text, countdown, `DEMO10` coupon, generated SVG
+  covers and sample files — with test mode turned on and a DEMO
+  banner on storefront + admin. Seeding is idempotent; removal
+  deletes exactly the registry-tracked seeded rows/files (typed
+  confirmation), restores the previous test-mode setting, and
+  archives instead of deleting any demo product with order history.
+  Your own data is never touched
+- REST API v1 (Admin → API keys): Bearer keys (`ss_live_…`, shown
+  once, SHA-256 hashed at rest, prefix + scopes read/write, optional
+  expiry, last-used, revoke) for products/orders/customers/coupons
+  reads and product/coupon creation, with limit/offset pagination +
+  total, a JSON error shape and 120 requests/minute per key. No
+  secrets in responses; keys are excluded from backups
+- Outbound webhooks (Admin → Webhooks): subscriptions with
+  https-only URLs (localhost http allowed in test mode), per-event
+  selection, signing secret shown once and encrypted at rest,
+  enable/disable and rotation. Events `order.created`, `order.paid`,
+  `order.refunded`, `lead.created`, `lead.confirmed`,
+  `license.activated`, `checkout.abandoned` are emitted from the real
+  event points, deduplicated per event + entity, delivered via the
+  queue with HMAC-SHA256 signature headers (timestamp + signature),
+  exponential-backoff retries (max 5 attempts), a delivery log with
+  status/HTTP code/attempts, replay and test ping. Payloads never
+  contain secrets, gateway payment IDs or license keys
 
 Roadmap: Gmail API OAuth, affiliates.
 

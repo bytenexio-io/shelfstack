@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FAQ · Shelfstack docs</title>
+<meta name="description" content="Short answers to the questions new owners ask first.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>FAQ</h1>
+<p class="lede">Short answers to the questions new owners ask first.</p>
+
+<h2 id="fees">What does Shelfstack cost?</h2>
+<p>The software is open source (AGPL-3.0) with 0% platform fee. You pay Cloudflare (free tier is
+enough for many stores; Workers Paid if you outgrow it), your payment gateway's fees, and your
+email provider. R2 must be enabled even on the free tier.</p>
+
+<h2 id="hosted">Is there a hosted version?</h2>
+<p>No. Shelfstack is self-hosted by design: your Cloudflare account, your gateways, your customer
+data. The AGPL licence means anyone offering a modified hosted version must publish their changes.</p>
+
+<h2 id="physical">Can I sell physical products?</h2>
+<p>Shelfstack is built for digital delivery (files, license keys, lead magnets). There is no
+shipping, inventory or fulfilment system.</p>
+
+<h2 id="currencies">Which currencies work?</h2>
+<p>Products carry their own currency; geo rules and exchange rates can price regionally. PayPal
+and Stripe are multi-currency; Razorpay and PhonePe settle INR only and only appear for INR
+orders. Zero-decimal currencies (JPY, KRW, …) are handled at the gateway boundary.</p>
+
+<h2 id="tax">Do you handle tax?</h2>
+<p>No — you are the merchant of record. Shelfstack applies the single tax rate you configure and
+shows your business details on receipts. See <a href="policies-compliance.html#tax">tax notes</a>.</p>
+
+<h2 id="demo-safe">Is the demo store safe to seed on a live store?</h2>
+<p>It is designed to be: seeded rows are registry-tracked and removal deletes only those, and
+seeding turns test mode on. Still, seed it before you start selling if you can — while demo data
+is active the storefront shows a DEMO banner and checkout uses the TEST gateway.</p>
+
+<h2 id="api-scope">Can the API refund orders or delete products?</h2>
+<p>Not in v1. The API reads products/orders/customers/coupons and creates products/coupons.
+Refunds and destructive actions stay in the admin panel, behind your login and 2FA.</p>
+
+<h2 id="webhook-missed">What if my webhook endpoint was down?</h2>
+<p>Deliveries retry 5 times with backoff, then wait in the delivery log (Admin → Webhooks) where
+you can replay them. Receivers should dedupe on the payload <code>id</code>.</p>
+
+<h2 id="key-lost">I lost my API key / webhook secret.</h2>
+<p>They cannot be shown again (keys are hashed; secrets are shown once). Revoke the API key and
+create a new one; rotate the webhook secret and update your receiver.</p>
+
+<h2 id="backup">What is in a backup?</h2>
+<p>Products, orders, customers, coupons, policies, testimonials, countdowns, pages, pixels, geo
+rules, exchange rates, lead sequence steps and settings — never secrets, API keys, webhook
+signing secrets or license keys. Image/product files live in R2 and are not in the JSON backup.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

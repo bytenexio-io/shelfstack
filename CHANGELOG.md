@@ -3,6 +3,75 @@
 All notable changes to Shelfstack are documented here. The project is in
 private development; versions are pre-1.0 and may change without notice.
 
+## 0.9.0 — Increment I: docs site + demo store + REST API + outbound webhooks
+
+- Docs site (`site/`): 14 static pages (overview, install/deploy
+  button, setup, products/funnels incl. bump/upsell/geo/lead magnet,
+  gateways PayPal/Stripe/Razorpay/PhonePe, email providers,
+  integrations/pixels, policies/compliance, license keys, PDF
+  watermark, API/webhooks with curl + payload examples, updates, FAQ,
+  troubleshooting) in plain HTML/CSS/JS with shared CSS/nav, CSS
+  mockups instead of screenshots, and the repository name clearly
+  marked as the `OWNER/REPO` placeholder until public launch.
+  `scripts/check-docs.mjs` (`npm run check-docs`, also run inside the
+  smoke suite) verifies every internal link/anchor/asset resolves;
+  README + `docs/DEPLOYMENT.md` document GitHub Pages and Cloudflare
+  Pages publishing for `site/`.
+- Demo store (Admin → Demo store): one-click seed of a sample store —
+  main product with order bump + post-purchase upsell, lead magnet
+  with sequence step, license product, geo rule (IN group),
+  testimonials clearly labelled as sample text, fixed countdown with
+  sale price, `DEMO10` coupon, generated SVG covers and sample files
+  in R2 — turning test mode on (previous value remembered) and
+  showing a DEMO banner on storefront + admin while active.
+  Idempotent seed; one-click removal behind a typed `REMOVE DEMO`
+  confirmation deletes exactly the registry-tracked (`demo_items`)
+  seeded rows/files, restores test mode, and archives instead of
+  deleting any demo product with order/license history so records
+  stay intact. Owner data is never in the registry and never touched;
+  slug/coupon collisions with owner data are reported and skipped.
+- REST API v1 (`/api/v1/*`, Admin → API keys): Bearer keys
+  (`ss_live_…`) shown once, SHA-256 hashed at rest with display
+  prefix, read/write scopes, optional expiry, last-used tracking and
+  immediate revocation. Endpoints: list/get/create products,
+  list/get orders, list customers, list/create coupons, plus an
+  endpoint index. Limit/offset pagination with total, JSON error
+  shape (`{error:{code,message}}`, 400/401/403/404/409/429), 120
+  requests/minute per key, secret-free response subsets (no gateway
+  payment IDs, saved-instrument IDs or file keys). API keys are
+  excluded from backups.
+- Outbound webhooks (Admin → Webhooks): subscriptions CRUD with
+  https-only URLs (http://localhost allowed only in test mode, and
+  re-validated at delivery time), event multi-select, signing secret
+  shown once and AES-GCM encrypted at rest, enable/disable, rotation
+  and delete. Events `order.created`, `order.paid`, `order.refunded`,
+  `lead.created`, `lead.confirmed`, `license.activated` and
+  `checkout.abandoned` emit from the real event points (checkout +
+  funnel child orders, order completion, refund bookkeeping incl.
+  mark-only, lead signup/confirm, license activation, cron
+  abandonment marking + recovery), deduplicated per event + entity
+  (per refund / per activation where repeats are legitimate).
+  Delivery via the existing queue with `X-Shelfstack-Event/Delivery/
+  Timestamp/Signature` headers (HMAC-SHA256 of
+  `<timestamp>.<raw body>`), exponential-backoff retries up to 5
+  attempts, cron sweep for lost/stuck deliveries, delivery log
+  (status, HTTP code, attempts, error) with replay (same event id)
+  and test ping. Payloads never contain secrets, gateway payment
+  IDs, download tokens or license keys.
+- Migration `0011_increment_i.sql` (`demo_items`, `api_keys`,
+  `webhook_subscriptions`, `webhook_events`, `webhook_deliveries`,
+  demo settings). Nothing is seeded by the migration. Backup note
+  updated: API keys and webhook signing secrets are excluded.
+- Smoke suite extended from 420 to 479 checks (docs link check; API
+  401/403/pagination/create product+coupon/conflicts/revoke;
+  webhook subscription URL rules, test ping to a local capture
+  server with signature recomputed and verified, order.created/paid
+  delivery, dedupe on repeat completion, replay reusing the event
+  id, retrying row on a failing endpoint; demo seed idempotent,
+  banner + products + magnet + cover + coupon quote, typed-confirm
+  removal leaving a pre-existing real product untouched, test-mode
+  restore; backup excludes keys/secrets).
+
 ## 0.8.0 — Increment H: PDF watermark + update notice
 
 - PDF watermarking, per-product opt-in (product form toggle; bundles

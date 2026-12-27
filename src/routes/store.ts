@@ -14,6 +14,7 @@ import {
   timingSafeEqual,
 } from "../lib/core";
 import { simplePage, storePage } from "../lib/html";
+import { emitOrderEvent, emitWebhookEvent } from "../lib/outbound";
 import {
   computeTax,
   getComplianceSettings,
@@ -1649,6 +1650,8 @@ store.post("/api/checkout/create", async (c) => {
 
   const origin = new URL(c.req.url).origin;
   const order = (await getOrder(c.env, orderId))!;
+  // Outbound webhook (Increment I): pending order exists (with items).
+  await emitOrderEvent(c.env, "order.created", orderId).catch(() => undefined);
 
   if (q.total === 0) {
     const { order: paid } = await completeOrder(c.env, orderId, "coupon", "free", origin);
@@ -2279,13 +2282,14 @@ store.post("/api/licenses/activate", async (c) => {
       409,
     );
   }
+  const activationId = crypto.randomUUID();
   try {
     await c.env.DB.prepare(
       `INSERT INTO license_activations
          (id, license_key_id, device_fingerprint_hash, device_label)
        VALUES (?, ?, ?, ?)`,
     )
-      .bind(crypto.randomUUID(), found.id, fingerprintHash, deviceLabel)
+      .bind(activationId, found.id, fingerprintHash, deviceLabel)
       .run();
   } catch {
     // Concurrent activation of the same device won the unique index.
@@ -2298,6 +2302,22 @@ store.post("/api/licenses/activate", async (c) => {
       seatsUsed: await activeActivationCount(c.env, found.id),
     });
   }
+  // Outbound webhook (Increment I): new device activations only
+  // (already-active devices returned earlier). The key itself and the
+  // device fingerprint never leave the store.
+  await emitWebhookEvent(c.env, "license.activated", activationId, {
+    license: {
+      id: found.id,
+      product_id: found.product_id,
+      product_slug: found.product_slug,
+      product_title: found.product_title,
+      seats: found.license_seats,
+      seats_used: seatsUsed + 1,
+      expires_at: found.expires_at,
+      key_last4: found.key_last4,
+    },
+    activation: { id: activationId, device_label: deviceLabel },
+  }).catch(() => undefined);
   return licenseJson(c, {
     activated: true,
     product: found.product_slug,

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Integrations &amp; pixels · Shelfstack docs</title>
+<meta name="description" content="GA4, GTM, Meta Pixel + Conversions API, preset pixels and custom code — consent-gated and CSP-aware.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Integrations &amp; pixels</h1>
+<p class="lede">GA4, GTM, Meta Pixel + Conversions API, preset pixels and custom code — consent-gated and CSP-aware.</p>
+
+<p>Admin → Integrations. Everything analytics/ads-related respects the cookie-consent banner:
+nothing runs until the visitor accepts (unless you deliberately disable the banner in settings).
+The Content-Security-Policy allow-lists only the domains you actually configured; owner custom
+code is the documented <code>https:</code> exception while enabled, behind a warning toggle and
+audit log. Admin pages are never themed or injected, so a broken snippet cannot lock you out.</p>
+
+<h2 id="ga4">GA4 &amp; GTM</h2>
+<p>GA4 with Consent Mode v2 and ecommerce events; optional Measurement Protocol server-side
+purchases. Search Console / Bing verification meta tags. GTM with a dataLayer ecommerce feed.</p>
+
+<h2 id="meta">Meta Pixel + Conversions API</h2>
+<p>Paste a Pixel ID for browser events (PageView, ViewContent, Purchase). Add a Conversions API
+access token for server-side Purchase events; browser and server events share the order ID as
+<code>event_id</code> so Meta deduplicates them. Optional test event code and advanced matching
+(hashed email, consent-gated).</p>
+
+<h2 id="pixels">Preset &amp; custom pixels</h2>
+<p>Preset TikTok / Pinterest / Snapchat / X pixels, custom pixels (image or script, per-event,
+consent category) and custom code blocks (head/body/footer with consent categories). A health
+panel shows the last server purchase event per destination.</p>
+
+<h2 id="attribution">Attribution links</h2>
+<p>Add <code>?ref=anything</code> (and/or <code>utm_source</code>, <code>utm_medium</code>,
+<code>utm_campaign</code>) to product links — one ref per page or video, e.g.
+<code>/p/my-book?ref=maria-reel-12</code>. Revenue by ref/UTM shows in Admin → Analytics, from
+consented visitors only.</p>
+
+<h2 id="analytics">Analytics</h2>
+<p>First-party analytics: date-range picker, conversion funnel with drop-off, revenue-by-day
+chart, traffic source/UTM table, device split, top pages, CSV export and a daily cron rollup.
+Revenue and order counts come from real paid orders; event counts from consented visitors.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

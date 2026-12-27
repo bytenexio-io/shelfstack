@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payment gateways · Shelfstack docs</title>
+<meta name="description" content="Connect your own PayPal, Stripe, Razorpay or PhonePe account. Money goes straight to you; Shelfstack never touches it.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Payment gateways</h1>
+<p class="lede">Connect your own PayPal, Stripe, Razorpay or PhonePe account. Money goes straight to you; Shelfstack never touches it.</p>
+
+<p>All credentials are entered in Admin → Settings, encrypted at rest (AES-GCM with your
+<code>MASTER_ENCRYPTION_KEY</code>) and only ever shown masked. Leave a secret field blank to keep
+the saved value. Test every gateway in its sandbox/test mode before switching to live keys.
+Gateway webhooks are signature-verified and order completion is idempotent, so return URLs,
+webhooks and retries can race safely.</p>
+
+<h2 id="paypal">PayPal</h2>
+<ol>
+  <li>developer.paypal.com → Apps &amp; Credentials → create a <strong>Sandbox</strong> app; copy
+      Client ID and Secret.</li>
+  <li>Settings: enable PayPal, mode Sandbox, paste Client ID + Secret.</li>
+  <li>Webhooks: in the same app add <code>https://YOUR-DOMAIN/webhooks/paypal</code>, subscribe to
+      <strong>PAYMENT.CAPTURE.COMPLETED</strong>, paste the Webhook ID into Settings. Without it,
+      return-URL capture still completes orders but webhooks cannot be verified.</li>
+  <li>Test with a sandbox buyer, then create a Live app and switch mode + credentials.</li>
+</ol>
+<p>Guest card checkout depends on your PayPal account settings. One-click upsells via PayPal
+Vault are opt-in and require Vault/reference-transaction eligibility on your account; without
+it, funnel offers use a normal prefilled PayPal approval.</p>
+
+<h2 id="stripe">Stripe</h2>
+<ol>
+  <li>Stripe Dashboard → Developers → API keys: publishable key (<code>pk_test_…</code>) and secret
+      key (<code>sk_test_…</code>).</li>
+  <li>Settings: enable Stripe, paste both keys.</li>
+  <li>Webhooks: add endpoint <code>https://YOUR-DOMAIN/webhooks/stripe</code>, subscribe to
+      <strong>checkout.session.completed</strong>, <strong>payment_intent.succeeded</strong> and
+      <strong>charge.refunded</strong>, paste the signing secret (<code>whsec_…</code>). Shelfstack
+      verifies the <code>Stripe-Signature</code> HMAC with a 5-minute timestamp tolerance.</li>
+  <li>Save-card for one-click upsells is on by default when Stripe is enabled; SCA buyers may be
+      asked to authenticate an upsell, with a hosted Checkout fallback.</li>
+</ol>
+<p>Zero-decimal currencies (JPY, KRW, …) are converted at the Stripe boundary. Refunds issued in
+the Stripe Dashboard are reflected on the order via <code>charge.refunded</code>.</p>
+
+<h2 id="razorpay">Razorpay (INR)</h2>
+<ol>
+  <li>Razorpay Dashboard → Settings → API Keys → generate <strong>Test</strong> keys.</li>
+  <li>Settings: enable Razorpay, paste Key ID (<code>rzp_test_…</code>) + Key Secret. Razorpay only
+      appears at checkout for INR orders.</li>
+  <li>Webhooks: add <code>https://YOUR-DOMAIN/webhooks/razorpay</code>, subscribe to
+      <strong>payment.captured</strong>, set a webhook secret and paste the same secret into Settings.</li>
+</ol>
+
+<h2 id="phonepe">PhonePe (INR)</h2>
+<p>Current integration is Standard Checkout v2 (OAuth): Client ID + Client Secret + Client
+Version from the PhonePe Business dashboard, sandbox first. Set the webhook URL to
+<code>https://YOUR-DOMAIN/webhooks/phonepe</code> with a username/password pair mirrored in
+Settings, subscribing to <code>checkout.order.completed</code> and
+<code>checkout.order.failed</code>. Because PhonePe's webhook header does not sign the body,
+Shelfstack always confirms payment through the Status API before completing an order — a redirect
+alone never marks an order paid. A legacy PG v1 salt-key flow exists for older merchants; if both
+credential sets are filled in, v2 wins. Confirm which credential type your account has and run a
+full sandbox payment + refund before going live.</p>
+
+<h2 id="refunds">Refunds</h2>
+<p>Admin → Orders → open the order → Refund via gateway (full or partial). Partial refunds keep
+downloads and license keys active and track the cumulative refunded amount; a full refund stops
+download links and revokes license keys. “Mark refunded only” records a refund you already made
+in the gateway dashboard. Every refund lands in the refunds ledger and audit log, and fires the
+<a href="api-webhooks.html#webhook-events"><code>order.refunded</code> webhook</a>.</p>
+
+<h2 id="test-gateway">TEST gateway</h2>
+<p>With <a href="setup.html#test-mode">test mode</a> on, checkout offers a clearly labelled TEST
+gateway that simulates payment. Never sell with test mode on.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

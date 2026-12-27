@@ -33,6 +33,7 @@ import {
 } from "./licenses";
 import { convertLeadsForOrder } from "./leads";
 import { ensureWatermarkJobs } from "./watermark";
+import { emitOrderEvent } from "./outbound";
 import {
   ensureFunnelSession,
   funnelUrl,
@@ -582,6 +583,9 @@ export async function completeOrder(
   // consent-gated, deduped, health-logged (lib/integrations.ts).
   await convertLeadsForOrder(env, paidOrder).catch(() => undefined);
   await dispatchServerPurchase(env, paidOrder).catch(() => undefined);
+  // Outbound webhook (Increment I): fresh transition only; the emit
+  // itself is deduped per order, so caller retries cannot double-send.
+  await emitOrderEvent(env, "order.paid", order.id).catch(() => undefined);
   return { alreadyPaid: false, order: paidOrder };
 }
 

@@ -15,6 +15,7 @@ import { stripeRefundPaymentIntent } from "./stripe";
 import { phonepeRefund } from "./phonepe";
 import { audit } from "./security";
 import { revokeOrderLicenses } from "./licenses";
+import { emitOrderRefunded } from "./outbound";
 
 export interface RefundResult {
   refundId: string;
@@ -217,4 +218,12 @@ export async function applyRefund(
       variant: order.variant,
     });
   }
+  // Outbound webhook (Increment I), deduped per refund row so partial
+  // refunds each emit once.
+  await emitOrderRefunded(env, order.id, {
+    refundId: refund.refundRowId,
+    amountMinor: refund.amountMinor,
+    full,
+    gatewayRefundId: refund.gatewayRefundId,
+  }).catch(() => undefined);
 }

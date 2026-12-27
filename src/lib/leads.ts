@@ -26,6 +26,7 @@ import {
 } from "./core";
 import { getComplianceSettings } from "./compliance";
 import { enqueueEmail, renderTemplate } from "./email";
+import { emitLeadEvent } from "./outbound";
 
 export const LEAD_CONFIRM_HOURS = 48;
 export const LEAD_DOWNLOAD_HOURS = 72;
@@ -266,6 +267,8 @@ export async function signupLead(
       .bind(id)
       .first<LeadRow>())!;
     await leadEvent(env, lead, "lead_optin", { source: lead.source });
+    // Outbound webhook (Increment I): brand-new leads only, deduped.
+    await emitLeadEvent(env, "lead.created", lead.id).catch(() => undefined);
   }
   const confirmUrl = await sendConfirmEmail(
     env, magnet, lead, origin, input.testExpiresInSeconds,
@@ -404,6 +407,7 @@ export async function confirmLead(
     env, magnet, fresh, origin, `confirm:${fresh.confirmed_at}`,
   );
   await leadEvent(env, fresh, "lead_confirmed");
+  await emitLeadEvent(env, "lead.confirmed", fresh.id).catch(() => undefined);
   return { ok: true, magnet, lead: fresh, links };
 }
 

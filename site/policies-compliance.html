@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Policies &amp; compliance · Shelfstack docs</title>
+<meta name="description" content="Editable policy pages, cookie consent, tax settings, customer data rights and honest-marketing rules.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Policies &amp; compliance</h1>
+<p class="lede">Editable policy pages, cookie consent, tax settings, customer data rights and honest-marketing rules.</p>
+
+<h2 id="policies">Policy pages</h2>
+<p>Five editable pages — privacy, terms, refunds, digital delivery, cookies — at
+<code>/policies/&lt;slug&gt;</code>, linked in the footer and at checkout. They ship with starter
+templates containing placeholders like <code>[support email]</code>: <strong>review and replace
+them with your real terms before selling</strong>. Checkout records terms acceptance on each
+order with the policy version and content hash.</p>
+
+<h2 id="consent">Cookie consent &amp; privacy</h2>
+<p>The consent banner is on by default: first-party analytics, the Meta Pixel and other
+integrations only run after the visitor accepts, and attribution is not persisted before consent.
+Declining drops queued pixel events. You can disable the banner in settings if your jurisdiction
+and setup allow it — that is your legal call.</p>
+
+<h2 id="tax">Tax &amp; business details</h2>
+<p>Settings → Tax: prices include or exclude tax, a single rate + label (GST/VAT/sales tax)
+applied in checkout math, and business name/tax ID/address shown on the order confirmation and
+delivery email. You remain merchant of record: Shelfstack does not determine rates by buyer
+location, collect tax IDs or file returns. Get professional advice for your situation.</p>
+
+<h2 id="data-rights">Customer data rights</h2>
+<ul>
+  <li>Per-customer JSON data export (Admin → Customers).</li>
+  <li>Customer anonymisation: personal data scrubbed, orders retained for accounting.</li>
+  <li>Signed marketing unsubscribe with a suppression list.</li>
+  <li>Analytics retention setting with automatic purge (0 days = keep forever).</li>
+</ul>
+
+<h2 id="honest">Honest marketing</h2>
+<ul>
+  <li>Testimonials: genuine reviews only, with permission. Nothing is seeded as a real review;
+      demo testimonials are labelled sample text.</li>
+  <li>Countdowns should reflect a real offer end; sale prices revert server-side.</li>
+  <li>Social proof counts real paid orders behind a threshold you set.</li>
+  <li>Availability lines only show text you wrote.</li>
+</ul>
+
+<h2 id="security">Security basics</h2>
+<p>CSRF tokens on all admin actions, nonce-based CSP + security headers, rate limiting, optional
+Cloudflare Turnstile on checkout/login, TOTP two-factor authentication with recovery codes,
+session list/revoke, and a full audit log. Secrets are encrypted at rest and shown masked;
+backups never contain secrets, API keys, webhook signing secrets or license keys.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

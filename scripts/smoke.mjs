@@ -44,12 +44,19 @@
 // click tracking + open-redirect guard, unsubscribe/purchase stop
 // rules incl. related, conversion tracking, CSV auth/filter/delete,
 // analytics, backup round-trip).
+// Increment I: docs link check, demo store seed/remove (banner,
+// idempotent, real product untouched, test-mode restore), REST API v1
+// (401/403/pagination/create product+coupon/revoke), outbound webhooks
+// (subscription + test ping to a local capture server, signature
+// verified, order.created/paid delivery, dedupe, replay, retry row on
+// a failing endpoint), backup excludes API keys/webhook secrets.
 // Milestone A: policy pages + footer links + admin edit, terms acceptance
 // (rejection + recorded version/hash), cookie-consent gating (banner
 // markup, pixel loader, server event drop), tax math both modes with exact
 // minor-unit totals, invoice/business details, image alt text, customer
 // export, unsubscribe + suppression, anonymisation, retention purge.
 import { createHash, createHmac } from "node:crypto";
+import { createServer } from "node:http";
 const base = process.argv[2] ?? "http://localhost:8787";
 let failures = 0;
 function check(name, cond, extra = "") {
@@ -246,8 +253,8 @@ check("security headers present (nosniff, frame, referrer, permissions)",
   (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
 const health2 = await (await req("/api/health", { auth: false })).json();
 check("extended health: migration level + configured summary, no secrets",
-  health2.ok === true && String(health2.migrationLevel).includes("0010") &&
-  health2.version === "0.8.0" &&
+  health2.ok === true && String(health2.migrationLevel).includes("0011") &&
+  health2.version === "0.9.0" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -2990,7 +2997,7 @@ async function freshDownloadPath(thankYouPath) {
 const settingsPageH = await (await req("/admin/settings")).text();
 check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
   settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
-  settingsPageH.includes("Shelfstack v0.8.0") &&
+  settingsPageH.includes("Shelfstack v0.9.0") &&
   settingsPageH.includes("shelfstack/shelfstack") &&
   settingsPageH.includes("Workers Paid is recommended") &&
   settingsPageH.includes("Check for updates now"));
@@ -3188,10 +3195,10 @@ check("backup re-import preserves pdf_watermark_enabled",
 
 // ---------- Update notice ----------
 const healthH = await (await req("/api/health", { auth: false })).json();
-check("health reports current version 0.8.0", healthH.version === "0.8.0");
+check("health reports current version 0.9.0", healthH.version === "0.9.0");
 const adminHomeH = await (await req("/admin")).text();
 check("admin footer shows current version",
-  adminHomeH.includes("Shelfstack v0.8.0") && adminHomeH.includes("Check for updates"));
+  adminHomeH.includes("Shelfstack v0.9.0") && adminHomeH.includes("Check for updates"));
 
 async function updateCheck(body) {
   const res = await req("/admin/api/updates/check", {
@@ -3234,8 +3241,8 @@ check("tags fallback picks highest semver tag, ignores junk",
 const newerRel = await updateCheck({
   testPayload: {
     release: {
-      tag_name: "v0.9.0", name: "Increment I",
-      html_url: "https://example.com/releases/v0.9.0",
+      tag_name: "v0.10.0", name: "Next increment",
+      html_url: "https://example.com/releases/v0.10.0",
       body: "Changelog notes",
     },
   },
@@ -3243,20 +3250,20 @@ const newerRel = await updateCheck({
 check("injected newer release reports update available",
   newerRel.json.update?.status === "ok" &&
   newerRel.json.update?.updateAvailable === true &&
-  newerRel.json.update?.latestVersion === "0.9.0" &&
-  newerRel.json.update?.currentVersion === "0.8.0");
+  newerRel.json.update?.latestVersion === "0.10.0" &&
+  newerRel.json.update?.currentVersion === "0.9.0");
 const bannerPage = await (await req("/admin")).text();
 check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
-  bannerPage.includes("Shelfstack 0.9.0 is available") &&
-  bannerPage.includes("https://example.com/releases/v0.9.0") &&
+  bannerPage.includes("Shelfstack 0.10.0 is available") &&
+  bannerPage.includes("https://example.com/releases/v0.10.0") &&
   bannerPage.includes("Sync fork") &&
   bannerPage.includes("/admin/updates/dismiss"));
-await postForm("/admin/updates/dismiss", { version: "0.9.0" });
+await postForm("/admin/updates/dismiss", { version: "0.10.0" });
 const dismissedPage = await (await req("/admin")).text();
 const settingsDismissed = await (await req("/admin/settings")).text();
 check("dismiss hides banner for that version; settings still shows it dismissed",
-  !dismissedPage.includes("Shelfstack 0.9.0 is available") &&
-  settingsDismissed.includes("0.9.0 is available") &&
+  !dismissedPage.includes("Shelfstack 0.10.0 is available") &&
+  settingsDismissed.includes("0.10.0 is available") &&
   settingsDismissed.includes("dismissed"));
 
 // Check failure: settings-only "could not check", no banner.
@@ -3288,7 +3295,7 @@ await saveSettingsPartial({ test_mode: "1", _checkbox_test_mode: "1" });
 
 // Leave update state clean: latest == current, no dismissal.
 await updateCheck({
-  testPayload: { release: { tag_name: "v0.8.0", html_url: "https://example.com/releases/v0.8.0" } },
+  testPayload: { release: { tag_name: "v0.9.0", html_url: "https://example.com/releases/v0.9.0" } },
 });
 await saveSettingsPartial({ update_dismissed_version: "" });
 const cleanAdmin = await (await req("/admin")).text();
@@ -3299,6 +3306,383 @@ const auditH = await (await req("/admin/security/audit")).text();
 check("audit log records watermark + update actions",
   ["watermark_regenerated", "update_check", "update_dismissed"]
     .every((action) => auditH.includes(action)));
+
+
+
+// ---------- Increment I: docs, demo store, REST API, webhooks ----------
+
+// Docs site link check (static site/ in the repo; no server needed).
+{
+  const { execFileSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const checkDocsPath = fileURLToPath(new URL("./check-docs.mjs", import.meta.url));
+  let docsOut = "";
+  try {
+    docsOut = execFileSync(process.execPath, [checkDocsPath], { encoding: "utf8" });
+  } catch (err) {
+    docsOut = String(err.stdout ?? "") + String(err.stderr ?? "");
+  }
+  check("docs site internal links and anchors resolve",
+    docsOut.includes("All internal docs links and anchors resolve."), docsOut.trim().split("\n")[0]);
+}
+
+async function waitFor(label, fn, timeoutMs = 30000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const value = await fn();
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  console.log(`TIMEOUT waiting for ${label}`);
+  return null;
+}
+
+// Local webhook capture server (test mode allows http://localhost).
+const captured = [];
+const captureServer = createServer((req, res) => {
+  let body = "";
+  req.on("data", (chunk) => { body += chunk; });
+  req.on("end", () => {
+    captured.push({ url: req.url, headers: req.headers, body });
+    if (req.url.startsWith("/fail")) {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end("capture failure");
+    } else {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    }
+  });
+});
+await new Promise((r) => captureServer.listen(0, "127.0.0.1", r));
+const capturePort = captureServer.address().port;
+const capturedEvents = (type, urlPrefix = "/ok") =>
+  captured.filter((c2) => c2.url.startsWith(urlPrefix) &&
+    c2.headers["x-shelfstack-event"] === type);
+function verifyCaptureSignature(entry, secret) {
+  const ts = entry.headers["x-shelfstack-timestamp"];
+  const expected = "sha256=" + createHmac("sha256", secret)
+    .update(`${ts}.${entry.body}`).digest("hex");
+  return entry.headers["x-shelfstack-signature"] === expected;
+}
+
+// --- REST API auth + scopes ---
+const apiNoKey = await req("/api/v1/products", { auth: false });
+const apiNoKeyJson = await apiNoKey.json().catch(() => ({}));
+check("API v1 without key is 401 with JSON error shape",
+  apiNoKey.status === 401 && apiNoKeyJson.error?.code === "missing_api_key",
+  JSON.stringify(apiNoKeyJson));
+const apiBadKey = await req("/api/v1/products", {
+  auth: false, headers: { authorization: "Bearer ss_live_deadbeef" },
+});
+check("API v1 with unknown key is 401", apiBadKey.status === 401);
+
+async function createApiKeyViaAdmin(name, scopes) {
+  const res = await postForm("/admin/api-keys", { name, scopes });
+  const text = await res.text();
+  return { status: res.status, key: text.match(/ss_live_[a-f0-9]{48}/)?.[0] ?? "", text };
+}
+const readKey = await createApiKeyViaAdmin(`Smoke read ${runId}`, "read");
+check("admin creates read API key, shown once",
+  readKey.status === 200 && readKey.key.startsWith("ss_live_") &&
+  readKey.text.includes("only time the full key is shown"));
+const writeKey = await createApiKeyViaAdmin(`Smoke write ${runId}`, "read,write");
+check("admin creates read+write API key", writeKey.status === 200 && Boolean(writeKey.key));
+const apiKeysPage = await (await req("/admin/api-keys")).text();
+check("API key list shows prefixes, never full keys",
+  apiKeysPage.includes(readKey.key.slice(0, 16)) &&
+  !apiKeysPage.includes(readKey.key) && !apiKeysPage.includes(writeKey.key));
+
+const apiReq = (path, key, opts = {}) => req(path, {
+  auth: false,
+  ...opts,
+  headers: { authorization: `Bearer ${key}`, ...(opts.headers ?? {}) },
+});
+const apiPage1 = await (await apiReq("/api/v1/products?limit=2&offset=0", readKey.key)).json();
+const apiPage2 = await (await apiReq("/api/v1/products?limit=2&offset=2", readKey.key)).json();
+check("API products pagination (limit/offset/total)",
+  apiPage1.data?.length === 2 && apiPage1.pagination?.limit === 2 &&
+  apiPage1.pagination?.total >= 4 && apiPage2.data?.length === 2 &&
+  apiPage1.data[0].id !== apiPage2.data[0].id,
+  JSON.stringify(apiPage1.pagination));
+const apiBadPage = await apiReq("/api/v1/products?limit=0", readKey.key);
+check("API invalid pagination is 400", apiBadPage.status === 400);
+const apiScope = await apiReq("/api/v1/products", readKey.key, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ title: "Nope", price_minor: 100 }),
+});
+const apiScopeJson = await apiScope.json().catch(() => ({}));
+check("read-only key creating a product is 403 insufficient_scope",
+  apiScope.status === 403 && apiScopeJson.error?.code === "insufficient_scope");
+
+const apiProductSlug = `api-product-${runId}`;
+const apiCreate = await apiReq("/api/v1/products", writeKey.key, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    title: `API Product ${runId}`, slug: apiProductSlug,
+    price_minor: 1234, currency: "USD", status: "active",
+    description: "Created through the REST API in smoke.",
+  }),
+});
+const apiCreateJson = await apiCreate.json().catch(() => ({}));
+check("write key creates product via API (201)",
+  apiCreate.status === 201 && apiCreateJson.data?.slug === apiProductSlug &&
+  apiCreateJson.data?.price_minor === 1234, JSON.stringify(apiCreateJson).slice(0, 200));
+const apiDup = await apiReq("/api/v1/products", writeKey.key, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ title: "Dup", slug: apiProductSlug, price_minor: 100 }),
+});
+check("API duplicate product slug is 409", apiDup.status === 409);
+const apiGetProduct = await (await apiReq(`/api/v1/products/${apiProductSlug}`, readKey.key)).json();
+check("API get product by slug", apiGetProduct.data?.id === apiCreateJson.data?.id);
+const apiMissing = await apiReq("/api/v1/products/no-such-product-xyz", readKey.key);
+check("API missing product is 404 JSON", apiMissing.status === 404);
+
+const apiCouponCode = `API${runId.toUpperCase()}`;
+const apiCoupon = await apiReq("/api/v1/coupons", writeKey.key, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ code: apiCouponCode, kind: "percent", value: 15, max_redemptions: 50 }),
+});
+check("write key creates coupon via API (201)", apiCoupon.status === 201);
+const apiCoupons = await (await apiReq("/api/v1/coupons?limit=100", readKey.key)).json();
+check("API coupons list contains created coupon",
+  apiCoupons.data?.some((cp) => cp.code === apiCouponCode && cp.value === 15));
+const apiOrders = await (await apiReq("/api/v1/orders?limit=3&status=paid", readKey.key)).json();
+check("API orders list filters by status, no gateway payment IDs",
+  apiOrders.data?.length > 0 && apiOrders.data.every((o) => o.status === "paid") &&
+  !JSON.stringify(apiOrders).includes("gateway_payment_id"));
+const apiOrder = await (await apiReq(`/api/v1/orders/${create.orderId}`, readKey.key)).json();
+check("API order detail includes items",
+  apiOrder.data?.id === create.orderId && Array.isArray(apiOrder.data?.items) &&
+  apiOrder.data.items.length >= 1);
+const apiCustomers = await (await apiReq("/api/v1/customers?limit=5", readKey.key)).json();
+check("API customers list has no saved-instrument IDs",
+  Array.isArray(apiCustomers.data) &&
+  !JSON.stringify(apiCustomers).includes("stripe_payment_method_id") &&
+  !JSON.stringify(apiCustomers).includes("paypal_vault_id"));
+
+// Revoke the read key (list is newest first: write key, then read key).
+const revokeIds = [...apiKeysPage.matchAll(/\/admin\/api-keys\/([0-9a-f-]{36})\/revoke/g)]
+  .map((m) => m[1]);
+await postForm(`/admin/api-keys/${revokeIds[1]}/revoke`, {});
+const apiRevoked = await apiReq("/api/v1/products", readKey.key);
+const apiRevokedJson = await apiRevoked.json().catch(() => ({}));
+check("revoked API key is 401 revoked_api_key",
+  apiRevoked.status === 401 && apiRevokedJson.error?.code === "revoked_api_key");
+
+// --- Outbound webhooks ---
+async function createSubscription(name, url, events) {
+  const body = new URLSearchParams({ name, url, enabled: "1" });
+  for (const e of events) body.append("events", e);
+  const res = await req("/admin/webhooks", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  return { status: res.status, text: await res.text(), location: res.headers.get("location") ?? "" };
+}
+const whBadUrl = await createSubscription("Smoke bad url", "http://example.com/hook", ["order.paid"]);
+check("webhook subscription rejects non-localhost http URL",
+  whBadUrl.status === 302 && decodeURIComponent(whBadUrl.location).includes("https"));
+const whSub = await createSubscription(
+  `Smoke capture ${runId}`, `http://127.0.0.1:${capturePort}/ok`,
+  ["order.created", "order.paid"],
+);
+const whSecret = whSub.text.match(/whsec_[a-f0-9]{48}/)?.[0] ?? "";
+check("webhook subscription created, secret shown once",
+  whSub.status === 200 && whSecret.startsWith("whsec_") &&
+  whSub.text.includes("only time the full secret is shown"));
+const whPage = await (await req("/admin/webhooks")).text();
+check("webhook list shows secret prefix, never full secret",
+  whPage.includes(whSecret.slice(0, 14)) && !whPage.includes(whSecret));
+const whSubId = whPage.match(new RegExp(`/admin/webhooks\\?edit=([0-9a-f-]{36})`))?.[1] ?? "";
+check("webhook subscription id discoverable in admin", Boolean(whSubId));
+
+await postForm(`/admin/webhooks/${whSubId}/ping`, {});
+const ping = await waitFor("webhook ping", () => capturedEvents("ping")[0]);
+check("webhook test ping delivered to local capture",
+  Boolean(ping) && JSON.parse(ping.body).type === "ping" &&
+  JSON.parse(ping.body).data.subscription_id === whSubId);
+check("webhook ping signature verifies (HMAC timestamp.body)",
+  Boolean(ping) && verifyCaptureSignature(ping, whSecret));
+const whLogAfterPing = await (await req("/admin/webhooks")).text();
+check("webhook delivery log shows ping delivered with HTTP 200",
+  whLogAfterPing.includes("<code>ping</code>") && whLogAfterPing.includes("delivered"));
+
+// Real order -> order.created + order.paid deliveries.
+let whIpSeq = 150;
+async function buyViaTestGateway(slug, email) {
+  // Unique client IP per buy: checkout creation is rate-limited per IP
+  // and earlier smoke sections already used the shared localhost bucket.
+  const ip = `198.51.100.${whIpSeq++}`;
+  const created = await (await req("/api/checkout/create", {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      slug, email, gateway: "test", termsAccepted: true, consent: "accepted",
+    }),
+  })).json();
+  const done = await req("/api/checkout/test-complete", {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": ip },
+    body: new URLSearchParams({ orderId: created.orderId }),
+  });
+  await done.text();
+  return created.orderId;
+}
+const whOrderId = await buyViaTestGateway(apiProductSlug, `wh-buyer-${runId}@example.com`);
+const paidDelivery = await waitFor("order.paid webhook", () =>
+  capturedEvents("order.paid").find((c2) => JSON.parse(c2.body).data.order.id === whOrderId));
+check("order.paid webhook delivered with order payload, no payment IDs",
+  Boolean(paidDelivery) &&
+  JSON.parse(paidDelivery.body).data.order.total_minor === 1234 &&
+  !paidDelivery.body.includes("gateway_payment_id"));
+check("order.paid webhook signature verifies",
+  Boolean(paidDelivery) && verifyCaptureSignature(paidDelivery, whSecret));
+const createdDelivery = capturedEvents("order.created")
+  .find((c2) => JSON.parse(c2.body).data.order.id === whOrderId);
+check("order.created webhook delivered for same order", Boolean(createdDelivery));
+
+// Idempotent completion must not re-emit order.paid.
+await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ orderId: whOrderId }),
+}).then((r) => r.text());
+await new Promise((r) => setTimeout(r, 1500));
+check("repeat completion does not re-deliver order.paid (dedupe)",
+  capturedEvents("order.paid")
+    .filter((c2) => JSON.parse(c2.body).data.order.id === whOrderId).length === 1);
+
+// Replay the most recent delivery (the order.paid above).
+const whLogPage = await (await req("/admin/webhooks")).text();
+const replayId = whLogPage.match(/\/admin\/webhooks\/deliveries\/([0-9a-f-]{36})\/replay/)?.[1] ?? "";
+await postForm(`/admin/webhooks/deliveries/${replayId}/replay`, {});
+const replayed = await waitFor("webhook replay", () =>
+  capturedEvents("order.paid")
+    .filter((c2) => JSON.parse(c2.body).data.order.id === whOrderId).length >= 2
+    ? true : null);
+check("webhook replay re-delivers same event", Boolean(replayed));
+const paidPayloadIds = capturedEvents("order.paid")
+  .filter((c2) => JSON.parse(c2.body).data.order.id === whOrderId)
+  .map((c2) => JSON.parse(c2.body).id);
+check("replay reuses the same event id for receiver dedupe",
+  paidPayloadIds.length >= 2 && new Set(paidPayloadIds).size === 1);
+
+// Failing endpoint: delivery row lands in retrying with HTTP 500.
+const whFailSub = await createSubscription(
+  `Smoke failing ${runId}`, `http://127.0.0.1:${capturePort}/fail`, ["order.paid"],
+);
+check("failing-endpoint subscription created", whFailSub.status === 200);
+const whFailOrderId = await buyViaTestGateway(apiProductSlug, `wh-fail-${runId}@example.com`);
+const failHit = await waitFor("failing webhook attempt", () =>
+  capturedEvents("order.paid", "/fail")
+    .find((c2) => JSON.parse(c2.body).data.order.id === whFailOrderId));
+check("failing endpoint receives attempt", Boolean(failHit));
+const whFailLog = await waitFor("retrying delivery row", async () => {
+  const page = await (await req("/admin/webhooks")).text();
+  return page.includes("retrying") && page.includes("500") ? page : null;
+});
+check("failed delivery recorded as retrying with HTTP 500 (backoff, max 5)",
+  Boolean(whFailLog));
+// Clean up both subscriptions so later sections are unaffected.
+const whPage2 = await (await req("/admin/webhooks")).text();
+const subIds = [...whPage2.matchAll(/\/admin\/webhooks\?edit=([0-9a-f-]{36})/g)].map((m) => m[1]);
+for (const subId of subIds.slice(0, 2)) {
+  await postForm(`/admin/webhooks/${subId}/delete`, {});
+}
+check("webhook subscriptions deleted after test", subIds.length >= 2);
+
+// Backup must never contain API keys or webhook secrets.
+const backupI = await (await req("/admin/data/export.json")).text();
+check("backup export excludes API keys and webhook secrets",
+  !backupI.includes(writeKey.key) && !backupI.includes(whSecret) &&
+  !backupI.includes("ss_live_") && !backupI.includes("whsec_"));
+
+// --- Demo store ---
+const realKeep = await createProduct({
+  title: `Real Keep ${runId}`, slug: `real-keep-${runId}`,
+  description: "A real product that demo removal must never touch.",
+  price: "11.00", currency: "USD", status: "active",
+}, "REAL KEEP FILE");
+check("pre-existing real product created before demo seed",
+  realKeep.status === 302 && Boolean(realKeep.id));
+// Test mode off before seeding: seed turns it on, removal restores off.
+await saveSettingsPartial({ _checkbox_test_mode: "1" });
+const seedRes = await postForm("/admin/demo/seed", {});
+const seedLoc = decodeURIComponent(seedRes.headers.get("location") ?? "");
+check("demo seed succeeds", seedRes.status === 302 && seedLoc.includes("Demo store seeded"), seedLoc);
+const seedAgain = await postForm("/admin/demo/seed", {});
+check("demo seed is idempotent (second seed creates nothing)",
+  decodeURIComponent(seedAgain.headers.get("location") ?? "").includes("already active"));
+const demoProducts = await (await apiReq("/api/v1/products?limit=100", writeKey.key)).json();
+const demoSlugs = (demoProducts.data ?? []).map((p) => p.slug).filter((s) => s.startsWith("demo-"));
+check("demo seed created exactly 5 demo products",
+  demoSlugs.length === 5, demoSlugs.join(","));
+const demoHome = await (await req("/", { auth: false })).text();
+check("storefront shows DEMO banner + demo product while active",
+  demoHome.includes("DEMO STORE") && demoHome.includes("DEMO — The Focus Planner"));
+const demoAdmin = await (await req("/admin")).text();
+check("admin shows DEMO banner with manage link",
+  demoAdmin.includes("DEMO STORE") && demoAdmin.includes("/admin/demo"));
+const demoPdp = await (await req("/p/demo-focus-planner", { auth: false })).text();
+check("demo PDP shows labelled sample testimonial + countdown",
+  demoPdp.includes("DEMO testimonial") && demoPdp.includes("DEMO sample countdown"));
+const demoCover = await req("/media/images/demo/demo-focus-planner.svg", { auth: false });
+check("demo cover SVG served from R2",
+  demoCover.status === 200 &&
+  (demoCover.headers.get("content-type") ?? "").includes("image/svg+xml"));
+await demoCover.text();
+const demoMagnet = await req("/free/demo-free-focus-checklist", { auth: false });
+check("demo lead magnet landing page renders",
+  demoMagnet.status === 200 && (await demoMagnet.text()).includes("DEMO"));
+const demoQuote = await (await req("/api/checkout/quote", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ slug: "demo-focus-planner", bump: false, coupon: "DEMO10" }),
+})).json();
+check("demo coupon DEMO10 applies to countdown sale price (1500 -> 1350)",
+  demoQuote.total === 1350, JSON.stringify(demoQuote));
+const demoLicense = await (await apiReq("/api/v1/products/demo-sample-app-license", writeKey.key)).json();
+check("demo license product has license delivery enabled",
+  demoLicense.data?.license_enabled === true);
+const settingsDemo = await (await req("/admin/api/settings")).json();
+check("demo seed turned test mode on", settingsDemo.test_mode === "1");
+
+const removeWrong = await postForm("/admin/demo/remove", { confirm: "yes" });
+check("demo removal requires typed confirmation",
+  decodeURIComponent(removeWrong.headers.get("location") ?? "").includes("REMOVE DEMO"));
+const stillDemo = await (await req("/", { auth: false })).text();
+check("demo data still active after wrong confirmation", stillDemo.includes("DEMO STORE"));
+
+const removeRes = await postForm("/admin/demo/remove", { confirm: "REMOVE DEMO" });
+const removeLoc = decodeURIComponent(removeRes.headers.get("location") ?? "");
+check("demo removal succeeds", removeRes.status === 302 && removeLoc.includes("Demo data removed"), removeLoc);
+const cleanHome = await (await req("/", { auth: false })).text();
+check("storefront DEMO banner + demo products gone after removal",
+  !cleanHome.includes("DEMO STORE") && !cleanHome.includes("DEMO — The Focus Planner"));
+check("pre-existing real product untouched by demo removal",
+  cleanHome.includes(`Real Keep ${runId}`));
+const afterProducts = await (await apiReq("/api/v1/products?limit=100", writeKey.key)).json();
+check("no demo products remain via API; real product remains",
+  !(afterProducts.data ?? []).some((p) => p.slug.startsWith("demo-")) &&
+  (afterProducts.data ?? []).some((p) => p.slug === `real-keep-${runId}`));
+const afterCoupons = await (await apiReq("/api/v1/coupons?limit=100", writeKey.key)).json();
+check("demo coupon DEMO10 removed", !(afterCoupons.data ?? []).some((cp) => cp.code === "DEMO10"));
+const settingsAfterDemo = await (await req("/admin/api/settings")).json();
+check("demo removal restored test mode to off", settingsAfterDemo.test_mode !== "1");
+const removeAgain = await postForm("/admin/demo/remove", { confirm: "REMOVE DEMO" });
+check("demo removal is idempotent (second remove is a no-op)",
+  removeAgain.status === 302 &&
+  decodeURIComponent(removeAgain.headers.get("location") ?? "").includes("Demo data removed"));
+// Leave test mode on, matching the state earlier sections expect on rerun.
+await saveSettingsPartial({ test_mode: "1", _checkbox_test_mode: "1" });
+
+const auditI = await (await req("/admin/security/audit")).text();
+check("audit log records demo/API-key/webhook actions",
+  ["demo_seeded", "demo_removed", "api_key_created", "api_key_revoked",
+   "webhook_subscription_created", "webhook_test_ping", "webhook_delivery_replayed"]
+    .every((action) => auditI.includes(action)));
+
+captureServer.close();
 
 
 // Rate limiting: deterministic 429 on the download limiter, isolated

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>License keys · Shelfstack docs</title>
+<meta name="description" content="Sell software with per-product license delivery, device seats, and a public activation API.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>License keys</h1>
+<p class="lede">Sell software with per-product license delivery, device seats, and a public activation API.</p>
+
+<h2 id="setup">Per-product setup</h2>
+<p>On the product edit page: enable license delivery, set device seats (0 = unlimited), optional
+expiry days, a key prefix, and auto-generate on/off. Keys are formatted and checksummed; you can
+also import an existing key list into the pool (Admin → Licenses). One key per unit is assigned
+idempotently on paid orders — bundles license their included products too — and delivered in the
+email and on the thank-you page. If the pool is empty and auto-generate is off, the slot shows as
+pending in admin and fills when you add keys; buyers are told honestly, never given a fake key.</p>
+<p>Full keys are stored encrypted with a SHA-256 hash for lookup; admin lists show last 4 only,
+and revealing a key is audit-logged. A full refund revokes the order's keys and their device
+activations; a partial refund leaves them live.</p>
+
+<h2 id="api">Activation API</h2>
+<p>Your app calls these public endpoints (rate-limited; device fingerprints are stored hashed,
+never raw):</p>
+<pre><code>POST /api/licenses/validate
+{"key": "DEMO-XXXX-XXXX-XXXX", "deviceFingerprint": "stable-device-id"}
+
+POST /api/licenses/activate
+{"key": "DEMO-XXXX-XXXX-XXXX", "deviceFingerprint": "stable-device-id",
+ "deviceLabel": "My laptop"}
+
+POST /api/licenses/deactivate
+{"key": "DEMO-XXXX-XXXX-XXXX", "deviceFingerprint": "stable-device-id"}</code></pre>
+<p>Responses report validity/state (<code>active</code>, <code>invalid</code>,
+<code>not_assigned</code>, <code>revoked</code>, <code>expired</code>), product, expiry, seats and
+seats used. Activating the same device twice is idempotent; exceeding the seat limit returns
+<code>seat_limit</code>. Deactivating frees a seat. Successful new activations fire the
+<a href="api-webhooks.html#webhook-events"><code>license.activated</code> webhook</a> (the key
+itself is never sent).</p>
+
+<h2 id="admin">Admin</h2>
+<p>Admin → Licenses: pool counts per product, generate/import keys, search by last 4, revoke,
+reissue (old key revoked, new key assigned to the same order slot), reveal (audit-logged) and
+fill pending assignments.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

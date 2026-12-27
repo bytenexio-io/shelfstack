@@ -36,6 +36,12 @@ import { getIntegrations, integrationCspExtras } from "./lib/integrations";
 import { runAnalyticsRollup } from "./lib/analytics";
 import { store } from "./routes/store";
 import { admin } from "./routes/admin";
+import { apiV1 } from "./routes/api_v1";
+import {
+  emitWebhookEvent,
+  processWebhookDelivery,
+  runWebhookSweep,
+} from "./lib/outbound";
 
 const app = new Hono<AppEnv>();
 
@@ -103,6 +109,22 @@ app.use("*", async (c, next) => {
       .replace(/nonce="[^"]*"/g, `nonce="${nonce}"`)
       .replace(/<script(?![^>]*\bnonce=)/g, `<script nonce="${nonce}"`)
       .replace(/<style(?![^>]*\bnonce=)/g, `<style nonce="${nonce}"`);
+    // Demo banner (Increment I): while demo data is active, every
+    // storefront and admin page says so. Injected per request (not
+    // baked into cached HTML), so seeding/removing toggles it cleanly;
+    // seed/remove also bump the cache version.
+    if (c.req.path !== "/setup") {
+      try {
+        const demoSettings = await getSettings(c.env, ["demo_active"]);
+        if (demoSettings.demo_active === "1") {
+          const isAdmin = c.req.path.startsWith("/admin");
+          const banner = `<div role="note" style="background:#b45309;color:#fff;text-align:center;padding:10px 16px;font-weight:700;font-size:14px">DEMO STORE — sample data is active and test mode is on. No real money moves.${isAdmin ? ' <a href="/admin/demo" style="color:#fff;text-decoration:underline">Manage / remove demo data</a>' : ""}</div>`;
+          html = html.replace(/(<body\b[^>]*>)/, `$1${banner}`);
+        }
+      } catch {
+        // Banner is best-effort; never break pages for it.
+      }
+    }
     if (c.req.path.startsWith("/admin") && c.req.path !== "/admin/login") {
       // Update banner (from the KV cache only — no network on page
       // loads) + version footer. A stale cache refreshes in the
@@ -411,6 +433,7 @@ app.onError(async (err, c) => {
   );
 });
 
+app.route("/", apiV1);
 app.route("/", store);
 app.route("/", admin);
 
@@ -419,17 +442,34 @@ app.notFound((c) => c.json({ error: "Not found." }, 404));
 export default {
   fetch: app.fetch,
 
-  // Queue consumer (the EMAIL_QUEUE binding carries both message
-  // types; renaming it would break existing deploys): email outbox
-  // sends via the configured provider, and PDF watermark jobs.
-  // Queue-level retries with backoff; per-message attempt caps live
-  // in processOutboxMessage / processWatermarkJob.
+  // Queue consumer (the EMAIL_QUEUE binding carries every message
+  // type; renaming it would break existing deploys): email outbox
+  // sends via the configured provider, PDF watermark jobs, and
+  // outbound webhook deliveries. Queue-level retries with backoff;
+  // per-message attempt caps live in the processors.
   async queue(
-    batch: MessageBatch<{ outboxId?: string; type?: string; jobId?: string }>,
+    batch: MessageBatch<{
+      outboxId?: string;
+      type?: string;
+      jobId?: string;
+      deliveryId?: string;
+    }>,
     env: Env,
   ): Promise<void> {
     for (const message of batch.messages) {
       try {
+        if (message.body.type === "webhook" && message.body.deliveryId) {
+          const result = await processWebhookDelivery(
+            env,
+            message.body.deliveryId,
+          );
+          if (result.outcome === "retry") {
+            message.retry({ delaySeconds: result.delaySeconds });
+          } else {
+            message.ack();
+          }
+          continue;
+        }
         const result =
           message.body.type === "watermark" && message.body.jobId
             ? await processWatermarkJob(env, message.body.jobId)
@@ -459,6 +499,26 @@ export default {
       for (const row of stuck.results) {
         await env.EMAIL_QUEUE.send({ outboxId: row.id });
       }
+      // Sessions about to flip to abandoned: captured first so the
+      // checkout.abandoned outbound webhook can fire per session
+      // (deduped in lib/outbound.ts, shared with recovery emails).
+      const abandoning = await env.DB.prepare(
+        `SELECT cs.id, cs.email, cs.product_id, p.title AS product_title,
+                p.slug AS product_slug
+         FROM checkout_sessions cs
+         LEFT JOIN products p ON p.id = cs.product_id
+         WHERE cs.status = 'open'
+           AND cs.created_at < datetime('now', '-24 hours')
+         LIMIT 50`,
+      )
+        .all<{
+          id: string;
+          email: string;
+          product_id: string;
+          product_title: string | null;
+          product_slug: string | null;
+        }>()
+        .catch(() => ({ results: [] as never[] }));
       await env.DB.batch([
         env.DB.prepare(
           `UPDATE checkout_sessions SET status = 'abandoned', updated_at = datetime('now')
@@ -479,7 +539,19 @@ export default {
       if (compliance.analyticsRetentionDays > 0) {
         await purgeOldEvents(env, compliance.analyticsRetentionDays);
       }
+      for (const session of abandoning.results) {
+        await emitWebhookEvent(env, "checkout.abandoned", session.id, {
+          checkout_session: {
+            id: session.id,
+            email: session.email,
+            product_id: session.product_id,
+            product_title: session.product_title,
+            product_slug: session.product_slug,
+          },
+        }).catch(() => undefined);
+      }
       await runAbandonedRecovery(env, "").catch(() => undefined);
+      await runWebhookSweep(env).catch(() => undefined);
       await runLeadSequences(env, "").catch(() => undefined);
       await runAnalyticsRollup(env).catch(() => undefined);
       await runWatermarkSweep(env).catch(() => undefined);

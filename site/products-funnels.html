@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Products &amp; funnels · Shelfstack docs</title>
+<meta name="description" content="Product pages, order bumps, post-purchase funnels, geo pricing, lead magnets, coupons and bundles.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site"><div class="bar">
+<a class="logo" href="index.html">Shelf<span>stack</span> docs</a>
+<span class="badge">v0.9.0</span>
+<button id="nav-toggle" type="button" aria-expanded="false" aria-controls="side-nav">Menu</button>
+</div></header>
+<div class="layout">
+<nav class="side" id="side-nav" aria-label="Documentation">
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install & deploy</a></li>
+<li><a href="setup.html">First setup</a></li>
+<li><a href="products-funnels.html">Products & funnels</a></li>
+<li><a href="gateways.html">Payment gateways</a></li>
+<li><a href="email.html">Email providers</a></li>
+<li><a href="integrations.html">Integrations & pixels</a></li>
+<li><a href="policies-compliance.html">Policies & compliance</a></li>
+<li><a href="license-keys.html">License keys</a></li>
+<li><a href="pdf-watermark.html">PDF watermark</a></li>
+<li><a href="api-webhooks.html">API & webhooks</a></li>
+<li><a href="updates.html">Updates</a></li>
+<li><a href="faq.html">FAQ</a></li>
+<li><a href="troubleshooting.html">Troubleshooting</a></li>
+</ul>
+</nav>
+<main id="main" tabindex="-1">
+<h1>Products &amp; funnels</h1>
+<p class="lede">Product pages, order bumps, post-purchase funnels, geo pricing, lead magnets, coupons and bundles.</p>
+
+<h2 id="products">Products</h2>
+<p>Admin → Products → New product: title, slug (<code>/p/&lt;slug&gt;</code>), price and optional
+compare-at price, description (rich-text editor), benefits, FAQ, guarantee text, cover/gallery
+images and the deliverable files buyers download. Prices are stored as integer minor units
+(cents/paise); the admin form takes major units. Draft products are invisible; archived products
+keep their order history.</p>
+<p>Three product-page templates (classic / minimal / bold long-form) with per-section toggles
+(benefits / FAQ / guarantee / testimonials), SEO meta fields and an honest availability line
+that only shows when you write one. Delivery links are signed, expire after 72 hours and allow
+5 downloads; buyers can recover links from the recover page.</p>
+
+<h2 id="bump">Order bump</h2>
+<p>On a product's edit page, pick a bump product, a bump price and a headline. The bump is a
+one-click checkbox at checkout, charged in the same payment, and delivered with the main product.
+Bump take-rate shows in analytics.</p>
+
+<h2 id="funnel">Post-purchase funnel</h2>
+<p>Per product: <strong>upsell → downsell</strong> (shown on decline) <strong>→ second upsell →
+thank-you cross-sell</strong>, reached through signed, expiring links. Each accepted offer is its
+own order linked to the parent. One-click charging works where the gateway supports it (Stripe
+saved card, PayPal Vault opt-in, TEST gateway); otherwise the buyer gets a prefilled second
+checkout. Funnel links also travel in the delivery email, so buyers who closed the tab still see
+the offers. Take-rates are in analytics.</p>
+
+<h2 id="bundles">Bundles</h2>
+<p>A bundle product has its own price and delivers its own files plus every included product's
+files (one level only; bundle-in-bundle is prevented). License-enabled included products assign
+keys as usual.</p>
+
+<h2 id="coupons">Coupons</h2>
+<p>Admin → Coupons: percent or fixed amount, currency, expiry and redemption cap. Totals are
+always recomputed server-side. A coupon that brings the total to zero completes the order
+without a gateway. Coupons can also be created via the <a href="api-webhooks.html#api-coupons">REST API</a>.</p>
+
+<h2 id="geo">Geo / PPP pricing</h2>
+<p>Admin → Geo pricing: per-product or store-wide rules by country group
+(IN / US / EU-27 / rest of world) with an explicit regional price or a percent discount, in a
+chosen currency, plus optional charm rounding (.99/.95/whole/nearest 10/100). Owner-maintained
+exchange rates convert base prices when no explicit rule exists; there is no live FX feed.
+Prices resolve server-side from Cloudflare geo at product page, quote and checkout; unknown
+country pays the base price. A manual currency switcher changes charge currency without granting
+another region's discount. Razorpay and PhonePe stay INR-only. Bump and funnel offers follow the
+same resolution in the order currency, and orders record buyer country/group/rule for
+revenue-by-country analytics.</p>
+
+<h2 id="lead-magnets">Lead magnets</h2>
+<p>Set a product's type to <em>Lead magnet (free)</em> and attach the free file. It gets a hosted
+landing page at <code>/free/&lt;slug&gt;</code> and a copy-paste embeddable form for other sites.
+Signup is <strong>double opt-in</strong>: a hashed, expiring confirm token is emailed, and only
+after confirmation are signed download links issued. Automated sequence emails per magnet
+(configurable delay days, editable templates, click tracking) respect unsubscribe and
+suppression, and stop on purchase per your rule (any / related product / never). Admin → Leads
+has the lead list, CSV export, conversion tracking and per-magnet analytics.</p>
+
+<h2 id="testimonials-countdowns">Testimonials &amp; countdowns</h2>
+<p>Testimonials are owner-managed (Admin → Testimonials) and ship empty: only genuine reviews
+you add, with permission, are ever shown. Aggregate-rating structured data uses real reviews
+only and is off until you enable it. Countdowns (Admin → Countdowns) are global and/or per
+product, fixed end time or evergreen per-visitor, with an optional sale price that reverts
+server-side when a fixed timer ends. Use countdowns only for real offer ends.</p>
+
+<h2 id="ab">A/B testing</h2>
+<p>Per product, a sticky 50/50 variant B headline/price — the variant price is the real charged
+price. Views, checkouts, purchases and revenue per variant are reported; promote the winner or
+stop the test from admin.</p>
+
+<h2 id="abandoned">Abandoned checkout recovery</h2>
+<p>Opt-in cron reminders for checkouts that never converted, with signed resume links,
+unsubscribe/suppression/completed-buyer exclusions, configurable delay/spacing/max reminders,
+and recovered-order attribution. Set your Site URL in settings so cron links are correct.</p>
+
+</main>
+</div>
+<footer class="site">
+Shelfstack (working name) — open-source, self-hosted digital product store.
+AGPL-3.0. These docs are plain static files in <code>site/</code>.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
