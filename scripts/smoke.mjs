@@ -26,6 +26,11 @@
 // code ack/inert/CSP-exception, custom pixels, server purchase
 // health log (test mode), analytics range/funnel/chart/UTM/device/
 // top-pages/CSV, backup pages/pixels without secrets.
+// Increment F: geo/PPP pricing (explicit/percent/charm math, country
+// groups, unknown fallback, switcher without PPP leakage, gateway INR
+// constraint, bump + funnel geo prices, revenue by country) and
+// license keys (pool generate/import, assignment uniqueness, seats,
+// checksum, revoke/reissue, expiry, pending fill, refund revocation).
 // Milestone A: policy pages + footer links + admin edit, terms acceptance
 // (rejection + recorded version/hash), cookie-consent gating (banner
 // markup, pixel loader, server event drop), tax math both modes with exact
@@ -228,7 +233,7 @@ check("security headers present (nosniff, frame, referrer, permissions)",
   (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
 const health2 = await (await req("/api/health", { auth: false })).json();
 check("extended health: migration level + configured summary, no secrets",
-  health2.ok === true && String(health2.migrationLevel).includes("0007") &&
+  health2.ok === true && String(health2.migrationLevel).includes("0008") &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -2246,6 +2251,344 @@ check("audit log records integrations/custom code/page/pixel/gallery changes",
    "custom_pixel_created", "product_images_added"]
     .every((action) => auditE.includes(action)));
 
+
+
+// ---------- Increment F: Geo/PPP pricing + license keys ----------
+// Tax off for exact geo math; ?country= override works in test mode.
+await saveSettingsPartial({ tax_rate_percent: "0", tax_label: "GST", _checkbox_tax_prices_include_tax: "1" });
+
+const geoBump = await createProduct({
+  title: `Geo Bump ${runId}`, slug: `geo-bump-${runId}`,
+  description: "Geo bump.", price: "10.00", currency: "USD", status: "active",
+}, "GEO BUMP FILE");
+const geoUpsell = await createProduct({
+  title: `Geo Upsell ${runId}`, slug: `geo-upsell-${runId}`,
+  description: "Geo upsell.", price: "15.00", currency: "USD", status: "active",
+}, "GEO UPSELL FILE");
+const geoMain = await createProduct({
+  title: `Geo Main ${runId}`, slug: `geo-main-${runId}`,
+  description: "Geo main product.", price: "20.00", currency: "USD", status: "active",
+  bump_product_id: geoBump.id, bump_price: "8.00", bump_headline: "Add the geo bump",
+  upsell_product_id: geoUpsell.id, upsell_price: "12.00", upsell_headline: "Add the geo upsell",
+}, "GEO MAIN FILE");
+check("geo products created", Boolean(geoMain.id && geoBump.id && geoUpsell.id));
+
+// Exchange rates + rules: IN explicit INR 499 charm .99, EU 50% off in
+// EUR charm .95, REST 25% off USD, bump/upsell IN explicit prices.
+for (const [from, to, rate] of [["USD", "INR", "80"], ["USD", "EUR", "0.9"]]) {
+  const r = await postForm("/admin/pricing/rates", { from_currency: from, to_currency: to, rate });
+  check(`exchange rate ${from}->${to} saved`, r.status === 302);
+}
+async function geoRule(fields) {
+  return postForm("/admin/pricing/rules", { active: "1", charm_rounding: "none", ...fields });
+}
+check("IN explicit rule created", (await geoRule({
+  product_id: geoMain.id, country_group: "IN", currency: "INR",
+  mode: "explicit", price: "499.00", charm_rounding: "charm_99",
+})).status === 302);
+check("EU percent rule created", (await geoRule({
+  product_id: geoMain.id, country_group: "EU", currency: "EUR",
+  mode: "percent", percent_off: "50", charm_rounding: "charm_95",
+})).status === 302);
+check("REST percent rule created", (await geoRule({
+  product_id: geoMain.id, country_group: "REST", currency: "USD",
+  mode: "percent", percent_off: "25",
+})).status === 302);
+await geoRule({ product_id: geoBump.id, country_group: "IN", currency: "INR", mode: "explicit", price: "199.00" });
+await geoRule({ product_id: geoUpsell.id, country_group: "IN", currency: "INR", mode: "explicit", price: "299.00" });
+const dupRule = await geoRule({
+  product_id: geoMain.id, country_group: "IN", currency: "INR",
+  mode: "explicit", price: "399.00",
+});
+check("duplicate geo rule scope rejected",
+  (dupRule.headers.get("location") ?? "").includes("error="));
+const pricingAdmin = await (await req("/admin/pricing")).text();
+check("admin pricing page lists rules, rates, switcher settings",
+  pricingAdmin.includes("Geo pricing") && pricingAdmin.includes("USD → INR") &&
+  pricingAdmin.includes("currency_switcher_enabled") && pricingAdmin.includes("charm_99"));
+
+async function geoQuote(country, extra = {}, headers = {}) {
+  const qs = country ? `?country=${country}` : "";
+  const res = await fetch(`${base}/api/checkout/quote${qs}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ slug: `geo-main-${runId}`, ...extra }),
+  });
+  return res.json();
+}
+// IN explicit 499.00 -> charm .99 nearest = 498.99.
+const qIn = await geoQuote("IN");
+check("geo quote IN explicit + charm .99 math",
+  qIn.currency === "INR" && qIn.total === 49899 && qIn.country === "IN" &&
+  qIn.countryGroup === "IN" && qIn.pricingSource === "rule_explicit" && Boolean(qIn.pricingRuleId),
+  JSON.stringify(qIn));
+// EU: 20.00 USD -> 18.00 EUR at 0.9, 50% off = 9.00, charm .95 = 8.95.
+const qEu = await geoQuote("DE");
+check("geo quote EU percent + conversion + charm .95 math",
+  qEu.currency === "EUR" && qEu.total === 895 && qEu.countryGroup === "EU" &&
+  qEu.pricingSource === "rule_percent", JSON.stringify(qEu));
+// REST (BR): 25% off USD 20 = 15.00. US: REST must not leak, base 20.
+const qRest = await geoQuote("BR");
+check("geo quote REST percent math",
+  qRest.currency === "USD" && qRest.total === 1500 && qRest.countryGroup === "REST",
+  JSON.stringify(qRest));
+const qUs = await geoQuote("US");
+check("geo quote US pays base (REST does not leak)",
+  qUs.currency === "USD" && qUs.total === 2000 && qUs.pricingSource === "base",
+  JSON.stringify(qUs));
+// Unknown country: base price, no PPP discount.
+const qUnknown = await geoQuote("XX");
+check("geo quote unknown country falls back to base price",
+  qUnknown.currency === "USD" && qUnknown.total === 2000 &&
+  qUnknown.countryGroup === "UNKNOWN" && qUnknown.pricingSource === "base",
+  JSON.stringify(qUnknown));
+// request.cf.country wins over the CF-IPCountry header (the header is
+// only a fallback when cf data is absent, which wrangler dev cannot
+// simulate — it reports a US cf country locally).
+const qHeader = await geoQuote("", {}, { "cf-ipcountry": "IN" });
+check("geo cf country takes precedence over CF-IPCountry header",
+  qHeader.country === "US" && qHeader.total === 2000, JSON.stringify(qHeader));
+// Bump follows its own IN rule inside the INR order, scaled by the
+// bump discount ratio (8.00/10.00): 199.00 * 0.8 = 159.20.
+const qBump = await geoQuote("IN", { bump: true });
+check("geo bump priced by its own regional rule (offer-ratio scaled)",
+  qBump.bumpAvailable === true && qBump.bumpPrice === 15920 && qBump.total === 65819,
+  JSON.stringify(qBump));
+// PDP shows regional price, switcher, and bypasses shared cache.
+const pdpInRes = await fetch(`${base}/p/geo-main-${runId}?country=IN`);
+const pdpIn = await pdpInRes.text();
+check("PDP IN shows INR PPP price + currency switcher, cache bypassed",
+  pdpIn.includes("498.99") && pdpIn.includes("data-currency-switcher") &&
+  pdpInRes.headers.get("x-shelfstack-cache") === "BYPASS");
+// Switcher: IN buyer switching to USD pays base USD (no PPP price in USD).
+const switchRes = await fetch(`${base}/currency?currency=USD&next=/p/geo-main-${runId}`, { redirect: "manual" });
+const switchCookie = (switchRes.headers.getSetCookie?.() ?? []).join("; ");
+check("currency switcher sets cookie and redirects back",
+  switchRes.status === 302 && switchCookie.includes("shelfstack_currency=USD"));
+const qSwitchUsd = await geoQuote("IN", {}, { cookie: "shelfstack_currency=USD" });
+check("switcher override: IN buyer in USD pays base, not PPP",
+  qSwitchUsd.currency === "USD" && qSwitchUsd.total === 2000, JSON.stringify(qSwitchUsd));
+// Switcher EUR from IN: plain conversion 20*0.9=18.00, no EU discount.
+const qSwitchEur = await geoQuote("IN", {}, { cookie: "shelfstack_currency=EUR" });
+check("switcher conversion without regional discount",
+  qSwitchEur.currency === "EUR" && qSwitchEur.total === 1800 &&
+  qSwitchEur.pricingSource === "exchange", JSON.stringify(qSwitchEur));
+// US buyer switching to INR: conversion 20*80=1600.00, never the 498.99 PPP price.
+const qSwitchInr = await geoQuote("US", {}, { cookie: "shelfstack_currency=INR" });
+check("switcher cannot leak India PPP price to US buyer",
+  qSwitchInr.currency === "INR" && qSwitchInr.total === 160000, JSON.stringify(qSwitchInr));
+// Gateway INR constraint: Razorpay cannot charge EUR.
+const rzpEur = await fetch(`${base}/api/checkout/create?country=DE`, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    slug: `geo-main-${runId}`, email: "geo-eu@example.com",
+    gateway: "razorpay", termsAccepted: true,
+  }),
+});
+const rzpEurJson = await rzpEur.json();
+check("gateway INR constraint rejects Razorpay for EUR checkout",
+  rzpEur.status === 400 && String(rzpEurJson.error).includes("INR only"),
+  JSON.stringify(rzpEurJson));
+// Full geo checkout IN via TEST gateway, funnel upsell in INR.
+let geoIpSeq = 10;
+async function buyGeo(country, email, slug = `geo-main-${runId}`) {
+  const create = await (await fetch(`${base}/api/checkout/create?country=${country}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": `203.0.113.${geoIpSeq++}` },
+    body: JSON.stringify({
+      slug, email, gateway: "test", termsAccepted: true, consent: "accepted",
+      idempotencyKey: `smoke-${runId}-geo-${Math.random().toString(36).slice(2)}`,
+    }),
+  })).json();
+  const complete = await fetch(`${base}/api/checkout/test-complete`, {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ orderId: create.orderId }), redirect: "manual",
+  });
+  return { create, location: complete.headers.get("location") ?? "" };
+}
+const geoBuy = await buyGeo("IN", "geo-buyer@example.com");
+check("geo checkout creates order and enters funnel",
+  Boolean(geoBuy.create.orderId) && geoBuy.location.includes("/funnel/"), geoBuy.location);
+const geoOrderAdmin = await (await req(`/admin/orders/${geoBuy.create.orderId}`)).text();
+check("order records buyer country, group, currency and rule",
+  geoOrderAdmin.includes("Buyer country: IN (IN)") &&
+  geoOrderAdmin.includes("Pricing: rule_explicit") &&
+  geoOrderAdmin.includes("Currency: INR") && geoOrderAdmin.includes("498.99"));
+const geoFunnelPage = await (await fetch(new URL(geoBuy.location, base))).text();
+check("funnel upsell priced in order currency by its IN rule (offer-ratio scaled)",
+  geoFunnelPage.includes("239.20"), geoFunnelPage.slice(0, 200));
+const geoAnalytics = await (await req("/admin/analytics?range=30")).text();
+check("analytics revenue by country shows IN orders",
+  geoAnalytics.includes("Revenue by country") && geoAnalytics.includes("<td>IN</td>"));
+
+// --- License keys ---
+const licMain = await createProduct({
+  title: `License App ${runId}`, slug: `license-app-${runId}`,
+  description: "Licensed app.", price: "30.00", currency: "USD", status: "active",
+  _license_marker: "1", license_enabled: "1", license_seats: "2",
+  license_prefix: "PRO", license_auto_generate: "1",
+}, "LICENSE APP FILE");
+check("license product created", Boolean(licMain.id));
+const genRes = await postForm("/admin/licenses/generate", {
+  product_id: licMain.id, count: "3",
+});
+const genHtml = await genRes.text();
+const poolKeys = [...genHtml.matchAll(/PRO-[A-Z2-9]{5}-[A-Z2-9]{5}-[A-Z2-9]{5}-[A-Z2-9]{5}/g)].map((m) => m[0]);
+check("pool generation shows 3 unique formatted keys once",
+  genRes.status === 200 && poolKeys.length === 3 && new Set(poolKeys).size === 3,
+  poolKeys.join(","));
+async function buyLicense(email, slug = `license-app-${runId}`) {
+  const create = await (await fetch(`${base}/api/checkout/create`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": `203.0.113.${geoIpSeq++}` },
+    body: JSON.stringify({
+      slug, email, gateway: "test", termsAccepted: true, consent: "accepted",
+      idempotencyKey: `smoke-${runId}-lic-${Math.random().toString(36).slice(2)}`,
+    }),
+  })).json();
+  const complete = await fetch(`${base}/api/checkout/test-complete`, {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ orderId: create.orderId }), redirect: "manual",
+  });
+  const bought = { create, location: complete.headers.get("location") ?? "" };
+  const thankYou = await (await req(bought.location, { auth: false })).text();
+  const key = thankYou.match(/data-license-key>([^<]+)</)?.[1] ?? "";
+  return { ...bought, thankYou, key };
+}
+const licBuy1 = await buyLicense("lic1@example.com");
+const licBuy2 = await buyLicense("lic2@example.com");
+check("license assignment delivers pool keys on thank-you, unique per order",
+  poolKeys.includes(licBuy1.key) && poolKeys.includes(licBuy2.key) &&
+  licBuy1.key !== licBuy2.key, `${licBuy1.key} vs ${licBuy2.key}`);
+const licOrderAdmin = await (await req(`/admin/orders/${licBuy1.create.orderId}`)).text();
+check("admin order shows license last4 only, not full key",
+  licOrderAdmin.includes(`••••${licBuy1.key.slice(-4)}`) &&
+  !licOrderAdmin.includes(licBuy1.key));
+async function licApi(action, body) {
+  const res = await fetch(`${base}/api/licenses/${action}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, json: await res.json() };
+}
+const licValidate = await licApi("validate", { key: licBuy1.key });
+check("license validate: active, seats from product setting",
+  licValidate.json.valid === true && licValidate.json.seats === 2 &&
+  licValidate.json.product === `license-app-${runId}`, JSON.stringify(licValidate.json));
+const actA = await licApi("activate", { key: licBuy1.key, deviceFingerprint: "device-a", deviceLabel: "Laptop" });
+const actAAgain = await licApi("activate", { key: licBuy1.key, deviceFingerprint: "device-a" });
+const actB = await licApi("activate", { key: licBuy1.key, deviceFingerprint: "device-b" });
+const actC = await licApi("activate", { key: licBuy1.key, deviceFingerprint: "device-c" });
+check("license activation: seat limit enforced, same device idempotent",
+  actA.json.activated === true && actAAgain.json.alreadyActive === true &&
+  actB.json.activated === true && actC.status === 409 &&
+  actC.json.reason === "seat_limit", JSON.stringify(actC.json));
+const deactB = await licApi("deactivate", { key: licBuy1.key, deviceFingerprint: "device-b" });
+const actCAfter = await licApi("activate", { key: licBuy1.key, deviceFingerprint: "device-c" });
+check("license deactivate frees a seat",
+  deactB.json.deactivated === true && deactB.json.wasActive === true &&
+  actCAfter.json.activated === true);
+const badChecksumKey = licBuy1.key.slice(0, -1) + (licBuy1.key.endsWith("A") ? "B" : "A");
+const badValidate = await licApi("validate", { key: badChecksumKey });
+check("license checksum rejects typo key",
+  badValidate.json.valid === false && badValidate.json.reason === "invalid");
+// Import a foreign-format key; pool drains first, then import assigns.
+const importRes = await postForm("/admin/licenses/import", {
+  product_id: licMain.id, keys: `IMPORTED-KEY-${runId.toUpperCase()}\nIMPORTED-KEY-${runId.toUpperCase()}`,
+});
+check("license import dedupes",
+  (importRes.headers.get("location") ?? "").includes(encodeURIComponent("1 duplicate")));
+const licBuy3 = await buyLicense("lic3@example.com");
+const licBuy4 = await buyLicense("lic4@example.com");
+check("assignment drains pool then imported keys",
+  poolKeys.includes(licBuy3.key) &&
+  licBuy4.key === `IMPORTED-KEY-${runId.toUpperCase()}`,
+  `${licBuy3.key} / ${licBuy4.key}`);
+const importedValidate = await licApi("validate", { key: licBuy4.key });
+check("imported foreign-format key validates by hash lookup",
+  importedValidate.json.valid === true);
+// Admin search + revoke key2.
+async function licenseIdFor(email) {
+  const page = await (await req(`/admin/licenses?q=${encodeURIComponent(email)}`)).text();
+  return page.match(/\/admin\/licenses\/([0-9a-f-]{36})\/revoke/)?.[1] ?? "";
+}
+const lic2Id = await licenseIdFor("lic2@example.com");
+check("admin license search finds buyer key", Boolean(lic2Id));
+await postForm(`/admin/licenses/${lic2Id}/revoke`, {});
+const revokedValidate = await licApi("validate", { key: licBuy2.key });
+const revokedActivate = await licApi("activate", { key: licBuy2.key, deviceFingerprint: "device-x" });
+check("revoked license fails validate and activate",
+  revokedValidate.json.valid === false && revokedValidate.json.reason === "revoked" &&
+  revokedActivate.json.activated === false);
+// Reissue key1: old dies, new key delivered + emailed, seats reset.
+const lic1Id = await licenseIdFor("lic1@example.com");
+const reissueRes = await postForm(`/admin/licenses/${lic1Id}/reissue`, {});
+const reissueHtml = await reissueRes.text();
+const reissuedKey = reissueHtml.match(/data-license-key>([^<]+)</)?.[1] ?? "";
+const oldAfterReissue = await licApi("validate", { key: licBuy1.key });
+const newValidate = await licApi("validate", { key: reissuedKey });
+check("reissue revokes old key and issues a working new key",
+  Boolean(reissuedKey) && reissuedKey !== licBuy1.key &&
+  oldAfterReissue.json.reason === "revoked" && newValidate.json.valid === true &&
+  newValidate.json.seatsUsed === 0);
+// Expiry: set reissued key expiry in the past -> validate expired.
+const reissuedId = await licenseIdFor("lic1@example.com");
+await postForm(`/admin/licenses/${reissuedId}/extend`, { expires_at: "2020-01-01" });
+const expiredValidate = await licApi("validate", { key: reissuedKey });
+check("expired license fails validate",
+  expiredValidate.json.valid === false && expiredValidate.json.reason === "expired");
+// Refund revocation: auto-generated key (pool empty), partial keeps
+// it live, full refund revokes it.
+const licBuy5 = await buyLicense("lic5@example.com");
+check("auto-generate mints key when pool is empty",
+  /^PRO-[A-Z2-9-]{23}$/.test(licBuy5.key), licBuy5.key);
+await postForm(`/admin/orders/${licBuy5.create.orderId}/refund`, { amount: "5.00" });
+const afterPartial = await licApi("validate", { key: licBuy5.key });
+check("partial refund keeps license live", afterPartial.json.valid === true);
+await postForm(`/admin/orders/${licBuy5.create.orderId}/refund`, {});
+const afterFull = await licApi("validate", { key: licBuy5.key });
+check("full refund revokes license key",
+  afterFull.json.valid === false && afterFull.json.reason === "revoked");
+// Pending assignment: auto-generate off + expired pool key only.
+const licPending = await createProduct({
+  title: `License Pending ${runId}`, slug: `license-pending-${runId}`,
+  description: "Pending license app.", price: "10.00", currency: "USD", status: "active",
+  _license_marker: "1", license_enabled: "1", license_seats: "1",
+}, "PENDING FILE");
+await postForm("/admin/licenses/generate", {
+  product_id: licPending.id, count: "1", expires_at: "2020-01-01",
+});
+const pendingBuy = await buyLicense("lic-pending@example.com", `license-pending-${runId}`);
+check("expired pool key is never assigned; slot stays pending",
+  pendingBuy.key === "" && pendingBuy.thankYou.includes("license pending"));
+const licensesAdmin = await (await req("/admin/licenses")).text();
+check("admin licenses shows pending warning and pools",
+  licensesAdmin.includes("waiting for a key") && licensesAdmin.includes("Pools"));
+await postForm("/admin/licenses/import", {
+  product_id: licPending.id, keys: `PENDING-FILL-${runId.toUpperCase()}`,
+});
+const pendingThankYou = await (await req(pendingBuy.location, { auth: false })).text();
+check("importing keys fills pending assignment",
+  pendingThankYou.includes(`PENDING-FILL-${runId.toUpperCase()}`));
+// Backup: geo rules/rates round-trip, license keys excluded.
+const backupF = JSON.parse(await (await req("/admin/data/export.json")).text());
+check("backup includes geo rules + rates, excludes license keys",
+  Array.isArray(backupF.geo_pricing_rules) && backupF.geo_pricing_rules.length >= 5 &&
+  Array.isArray(backupF.exchange_rates) && backupF.exchange_rates.length >= 2 &&
+  !("license_keys" in backupF) &&
+  !JSON.stringify(backupF).includes(licBuy3.key));
+const importF = await doImport(backupF);
+check("backup re-import upserts geo rules + rates",
+  importF.json.counts.geoRulesUpserted >= 5 &&
+  importF.json.counts.exchangeRatesUpserted >= 2,
+  JSON.stringify(importF.json.counts));
+const auditF = await (await req("/admin/security/audit")).text();
+check("audit log records geo + license actions",
+  ["geo_rule_created", "exchange_rate_saved", "license_keys_generated",
+   "license_keys_imported", "license_key_revoked", "license_key_reissued"]
+    .every((action) => auditF.includes(action)));
+// Clear any switcher cookie state in the jar for later checks.
+await req("/currency?currency=auto&next=/", { auth: false });
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

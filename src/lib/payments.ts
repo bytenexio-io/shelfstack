@@ -26,6 +26,11 @@ import { RAZORPAY_SETTING_KEYS, razorpayConfigured } from "./razorpay";
 import { STRIPE_SETTING_KEYS, stripeConfigured } from "./stripe";
 import { PHONEPE_SETTING_KEYS, phonepeConfigured } from "./phonepe";
 import { reorderUrl } from "./customize";
+import { gatewaySupportsCurrency } from "./geo";
+import {
+  ensureLicenseAssignments,
+  listOrderLicenseKeys,
+} from "./licenses";
 import {
   ensureFunnelSession,
   funnelUrl,
@@ -81,6 +86,10 @@ export interface OrderRow {
   terms_policy_hash: string;
   consent_given: number | null;
   ga_client_id: string;
+  buyer_country: string;
+  country_group: string;
+  pricing_rule_id: string | null;
+  pricing_source: string;
   ref: string;
   utm_source: string;
   utm_medium: string;
@@ -116,10 +125,10 @@ export async function availableGateways(
   if (paypalConfigured(s)) {
     out.push({ id: "paypal", label: "PayPal / Card" });
   }
-  if (razorpayConfigured(s) && currency === "INR") {
+  if (razorpayConfigured(s) && gatewaySupportsCurrency("razorpay", currency)) {
     out.push({ id: "razorpay", label: "UPI / Card / Netbanking (Razorpay)" });
   }
-  if (phonepeConfigured(s) && currency === "INR") {
+  if (phonepeConfigured(s) && gatewaySupportsCurrency("phonepe", currency)) {
     out.push({ id: "phonepe", label: "UPI / Card (PhonePe)" });
   }
   if (s.test_mode === "1") {
@@ -214,6 +223,18 @@ export async function createGrantsAndEmail(
     }
   }
 
+  // License keys assigned to this order (ensureLicenseAssignments ran
+  // at completion; pending slots are reported honestly, never faked).
+  const licenseKeys = await listOrderLicenseKeys(env, order.id).catch(() => []);
+  const licenseText = licenseKeys
+    .map((k) =>
+      k.key
+        ? `${k.productTitle}: ${k.key}${k.expiresAt ? ` (expires ${k.expiresAt.slice(0, 10)})` : ""}`
+        : k.status === "pending"
+          ? `${k.productTitle}: license key pending — we will email it shortly.`
+          : `${k.productTitle}: license ${k.status}.`,
+    )
+    .join("\n");
   const s = await getSettings(env, [
     "store_name",
     "email_template_subject",
@@ -235,6 +256,7 @@ export async function createGrantsAndEmail(
     tax_amount: fmt(order.tax_minor ?? 0),
     order_total: fmt(order.total_minor),
     reorder_url: await reorderUrl(env, origin, order.id),
+    license_keys: licenseText,
   };
   const rendered = renderEmailTemplate(
     s.email_template_body || DEFAULT_TEMPLATE_BODY,
@@ -271,6 +293,9 @@ export async function createGrantsAndEmail(
     ].filter(Boolean);
     appendExtra(`\n${lines.join("\n")}`);
   }
+  if (licenseText && !(s.email_template_body || "").includes("{{license_keys}}")) {
+    appendExtra(`\n\n---\nYour license key(s):\n${licenseText}`);
+  }
   // Funnel offers also travel by email, so buyers who closed the tab
   // (webhook-completed orders) still see them. Optional, expiring.
   if (!order.parent_order_id && !order.funnel_step) {
@@ -281,7 +306,10 @@ export async function createGrantsAndEmail(
           ? await rootProductForOrder(env, order.id)
           : null;
         const offers = root
-          ? await resolveOffers(env, root, order.currency)
+          ? await resolveOffers(env, root, order.currency, {
+              country: order.buyer_country ?? "",
+              group: (order.country_group || "UNKNOWN") as never,
+            })
           : {};
         if (nextStep(session, offers) !== "thank_you" || offers.cross_sell) {
           const link = await funnelUrl(env, origin, session);
@@ -331,6 +359,9 @@ export async function completeOrder(
     // Still record saved-instrument IDs learned late (e.g. webhook
     // after return URL) so one-click stays available.
     await saveInstrumentIds(env, order, saved);
+    // License assignment is idempotent; a retry after a crash between
+    // payment and assignment fills any missing slots.
+    await ensureLicenseAssignments(env, order).catch(() => undefined);
     return { alreadyPaid: true, order: (await getOrder(env, orderId)) ?? order };
   }
 
@@ -400,6 +431,10 @@ export async function completeOrder(
   }
 
   const paidOrder = (await getOrder(env, order.id)) ?? order;
+  // Assign license keys before the delivery email so the keys travel
+  // with the download links. Failure here must not lose the order:
+  // pending slots surface in admin and fill on retry/resend.
+  await ensureLicenseAssignments(env, paidOrder).catch(() => undefined);
   await createGrantsAndEmail(env, paidOrder, origin, "initial");
   const compliance = await getComplianceSettings(env);
   const analyticsAllowed =
@@ -421,6 +456,8 @@ export async function completeOrder(
         order_number: order.order_number,
         funnel_step: order.funnel_step || undefined,
         parent_order_id: order.parent_order_id ?? undefined,
+        buyer_country: order.buyer_country || undefined,
+        country_group: order.country_group || undefined,
       },
       variant: order.variant,
     });

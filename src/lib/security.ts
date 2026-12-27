@@ -139,6 +139,7 @@ export const RATE_LIMITS = {
   unsubscribe: { limit: 20, windowSeconds: 3600 },
   funnel: { limit: 60, windowSeconds: 600 },
   recover: { limit: 30, windowSeconds: 3600 },
+  licenseApi: { limit: 60, windowSeconds: 600 },
 } as const;
 
 // ---------- CSRF ----------

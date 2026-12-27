@@ -120,6 +120,25 @@ import {
   integrationSnippets,
 } from "../lib/integrations";
 import { deviceFromUserAgent } from "../lib/analytics";
+import {
+  GeoContext,
+  GeoSettings,
+  clearCurrencyCookie,
+  currencyCookie,
+  currencySwitcherHtml,
+  geoContextFor,
+  resolvePrice,
+  switcherCurrencies,
+  validCurrency,
+} from "../lib/geo";
+import {
+  activeActivationCount,
+  deviceFingerprintHash,
+  ensureLicenseAssignments,
+  licenseState,
+  listOrderLicenseKeys,
+  lookupLicenseKey,
+} from "../lib/licenses";
 
 export const store = new Hono<AppEnv>();
 
@@ -153,6 +172,8 @@ interface ProductRow {
   meta_title: string;
   meta_description: string;
   availability_text: string;
+  license_enabled: number;
+  license_seats: number;
   updated_at: string;
 }
 
@@ -427,14 +448,28 @@ function priceHtml(
   p: ProductRow,
   priceMinor?: number,
   compareOverride?: number | null,
+  currency?: string,
 ): string {
   const price = priceMinor ?? p.price_minor;
   const compare = compareOverride ?? p.compare_at_minor;
+  const cur = currency ?? p.currency;
   const sale =
     compare && compare > price
-      ? `<span class="compare">${fmtMoney(compare, p.currency)}</span><span class="sale">SAVE ${Math.round((1 - price / compare) * 100)}%</span>`
+      ? `<span class="compare">${fmtMoney(compare, cur)}</span><span class="sale">SAVE ${Math.round((1 - price / compare) * 100)}%</span>`
       : "";
-  return `<span class="price">${fmtMoney(price, p.currency)}</span>${sale}`;
+  return `<span class="price">${fmtMoney(price, cur)}</span>${sale}`;
+}
+
+// Compare-at price in the resolved currency: scaled by the same ratio
+// the geo resolution applied to the selling price, so the SAVE %
+// stays truthful in every region.
+function scaledCompare(
+  compareBase: number | null,
+  effectiveBase: number,
+  resolvedMinor: number,
+): number | null {
+  if (!compareBase || effectiveBase <= 0) return compareBase;
+  return Math.round(compareBase * (resolvedMinor / effectiveBase));
 }
 
 async function bundleIncluded(
@@ -462,8 +497,23 @@ async function bundleIncluded(
 }
 
 store.get("/", async (c) => {
+  const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
+  // Geo-personalised prices must never enter the shared edge cache:
+  // bypass when a switcher currency is chosen or any active product
+  // resolves to a regional/converted price for this visitor.
+  let geoPersonalised = Boolean(geo.chosenCurrency);
+  if (!geoPersonalised && geoSettings.enabled && geo.group !== "UNKNOWN") {
+    const rule = await c.env.DB.prepare(
+      "SELECT id FROM geo_pricing_rules WHERE active = 1 AND country_group = ? LIMIT 1",
+    )
+      .bind(geo.group)
+      .first<{ id: string }>()
+      .catch(() => null);
+    geoPersonalised = Boolean(rule);
+  }
   return cachedResponse(c, {
     path: "/",
+    bypass: geoPersonalised,
     render: async () => {
       const ch = await chrome(c.env);
       const { name, pixelId, consentEnabled, compliance, theme } = ch;
@@ -492,14 +542,16 @@ store.get("/", async (c) => {
               countdown: cd,
               productId: p.id,
             });
-            const compare =
+            const resolved = await resolvePrice(c.env, geoSettings, geo, p, price);
+            const compareBase =
               price < p.price_minor ? p.price_minor : p.compare_at_minor;
+            const compare = scaledCompare(compareBase, price, resolved.priceMinor);
             const cover = firstImages.get(p.id);
             return `<div class="card">
         ${cover ? productImageHtml(cover, { title: p.title, cfResizing: ch.cfResizing, sizes: "(max-width: 760px) 100vw, 520px", eager: index === 0, style: "width:100%;height:auto;border-radius:12px;aspect-ratio:4/3;object-fit:cover" }) : ""}
         <h2 style="margin:14px 0 6px"><a href="/p/${esc(p.slug)}" style="color:inherit;text-decoration:none">${esc(p.title)}</a></h2>
         <p class="muted">${esc(richTextPlain(p.description, 140))}</p>
-        <div>${priceHtml(p, price, compare)}${taxNote(compliance)}</div>
+        <div>${priceHtml(p, resolved.priceMinor, compare, resolved.currency)}${taxNote(compliance)}</div>
         ${p.availability_text ? `<p class="muted">${esc(p.availability_text)}</p>` : ""}
         <p style="margin-top:16px"><a class="btn" href="/p/${esc(p.slug)}">View product</a></p>
       </div>`;
@@ -661,9 +713,12 @@ store.get("/p/:slug", async (c) => {
     : ["classic", "minimal", "bold"].includes(p.template)
       ? p.template
       : "classic";
+  const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
+  const geoProbe = await resolvePrice(c.env, geoSettings, geo, p, p.price_minor);
   return cachedResponse(c, {
     path: `/p/${p.slug}`,
-    bypass: isPreview || p.ab_enabled === 1,
+    // Geo-personalised PDPs bypass the shared cache like A/B pages.
+    bypass: isPreview || p.ab_enabled === 1 || geoProbe.personalised,
     render: async () => {
       const ch = await chrome(c.env);
       const { name, pixelId, consentEnabled, compliance, theme } = ch;
@@ -698,13 +753,25 @@ store.get("/p/:slug", async (c) => {
         ? await listVisibleTestimonials(c.env, p.id, 12)
         : [];
       const rating = ratingSummary(testimonials);
-      const gateways = await availableGateways(c.env, p.currency);
-      const checkoutUrl = `/checkout/${esc(p.slug)}`;
-      const compare =
+      // Geo/PPP resolution on top of variant/countdown effective price.
+      const geoResolved = await resolvePrice(c.env, geoSettings, geo, p, displayPrice);
+      const displayCurrency = geoResolved.currency;
+      const gateways = await availableGateways(c.env, displayCurrency);
+      const countryQs = geo.source === "test_override" && geo.country
+        ? `?country=${geo.country}`
+        : "";
+      const checkoutUrl = `/checkout/${esc(p.slug)}${countryQs}`;
+      const compareBase =
         displayPrice < p.price_minor &&
         !(variant === "B" && variantPriceMinor(p, variant) === displayPrice)
           ? p.price_minor
           : p.compare_at_minor;
+      const compare = scaledCompare(compareBase, displayPrice, geoResolved.priceMinor);
+      const switcherHtml = currencySwitcherHtml({
+        currencies: await switcherCurrencies(c.env, geoSettings, geo, p),
+        current: displayCurrency,
+        nextPath: `/p/${p.slug}${countryQs}`,
+      });
 
       // Shared sections — every template renders the same data, the
       // per-product toggles decide what appears.
@@ -729,9 +796,11 @@ store.get("/p/:slug", async (c) => {
         ${countdown ? countdownHtml(countdown, "pdp") : ""}
         <p style="margin-top:22px"><a class="btn" style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access</a></p>
         ${trustBadgesHtml(gateways)}
+        ${p.license_enabled ? `<p class="muted" style="text-align:center">Includes a license key${p.license_seats > 0 ? ` for ${p.license_seats} device${p.license_seats === 1 ? "" : "s"}` : ""}, delivered by email.</p>` : ""}
+        ${switcherHtml}
         ${p.availability_text ? `<p class="muted" style="text-align:center">${esc(p.availability_text)}</p>` : ""}
         ${await socialProofHtml(c.env, theme, p.id)}`;
-      const priceBlock = `<div>${priceHtml(p, displayPrice, compare)}${taxNote(compliance)}</div>`;
+      const priceBlock = `<div>${priceHtml(p, geoResolved.priceMinor, compare, displayCurrency)}${taxNote(compliance)}</div>`;
       const descriptionHtml = `<div class="ss-richtext" style="font-size:16px">${renderRichText(p.description)}</div>`;
 
       let mainHtml = "";
@@ -828,21 +897,21 @@ store.get("/p/:slug", async (c) => {
       <div class="stickybar">
         ${countdown ? countdownHtml(countdown, "sticky") : ""}
         <div class="wrap" style="display:flex;justify-content:space-between;align-items:center;gap:16px">
-          <div><strong>${esc(displayHeadline)}</strong><div>${fmtMoney(displayPrice, p.currency)}</div></div>
+          <div><strong>${esc(displayHeadline)}</strong><div>${fmtMoney(geoResolved.priceMinor, displayCurrency)}</div></div>
           <a class="btn" href="${checkoutUrl}">Get instant access</a>
         </div>
       </div>
       ${exitHtml}
       <script>
         window.__shelfstackTrack && __shelfstackTrack('page_view', {product_id: ${JSON.stringify(p.id)}, variant: ${JSON.stringify(variant)}});
-        window.__shelfstackTrack && __shelfstackTrack('view_product', {product_id: ${JSON.stringify(p.id)}, value_minor: ${displayPrice}, currency: ${JSON.stringify(p.currency)}, variant: ${JSON.stringify(variant)}});
-        window.__shelfstackEvent && __shelfstackEvent('view_item', {value:${displayPrice / 100},currency:${JSON.stringify(p.currency)},items:[{item_id:${JSON.stringify(p.id)},item_name:${JSON.stringify(displayHeadline)},price:${displayPrice / 100},quantity:1}]});
+        window.__shelfstackTrack && __shelfstackTrack('view_product', {product_id: ${JSON.stringify(p.id)}, value_minor: ${geoResolved.priceMinor}, currency: ${JSON.stringify(displayCurrency)}, variant: ${JSON.stringify(variant)}});
+        window.__shelfstackEvent && __shelfstackEvent('view_item', {value:${geoResolved.priceMinor / 100},currency:${JSON.stringify(displayCurrency)},items:[{item_id:${JSON.stringify(p.id)},item_name:${JSON.stringify(displayHeadline)},price:${geoResolved.priceMinor / 100},quantity:1}]});
       </script>
       <script>
       (function(){
         // Recently viewed (this device only, localStorage): render
         // other products the visitor looked at, then record this one.
-        var current = ${JSON.stringify({ slug: p.slug, title: displayHeadline, price: fmtMoney(displayPrice, p.currency) })};
+        var current = ${JSON.stringify({ slug: p.slug, title: displayHeadline, price: fmtMoney(geoResolved.priceMinor, displayCurrency) })};
         var list = [];
         try { list = JSON.parse(localStorage.getItem('shelfstack_recent') || '[]'); } catch(e) {}
         var others = list.filter(function(x){ return x && x.slug && x.slug !== current.slug; }).slice(0, 4);
@@ -932,16 +1001,16 @@ store.get("/p/:slug", async (c) => {
             canonical,
             imageUrl,
             type: "product",
-            priceMinor: displayPrice,
-            currency: p.currency,
+            priceMinor: geoResolved.priceMinor,
+            currency: displayCurrency,
             jsonLd: productJsonLd({
               name: displayHeadline,
               description: metaDescription,
               url: canonical,
               imageUrl,
               sku: p.slug,
-              priceMinor: displayPrice,
-              currency: p.currency,
+              priceMinor: geoResolved.priceMinor,
+              currency: displayCurrency,
               rating,
               aggregateRatingEnabled: theme.aggregateRatingEnabled,
             }),
@@ -975,18 +1044,47 @@ interface Quote {
   pricesIncludeTax: boolean;
   total: number;
   couponError?: string;
+  // Geo resolution (Increment F): every amount above is in `currency`.
+  currency: string;
+  country: string;
+  countryGroup: string;
+  pricingRuleId: string | null;
+  pricingSource: string;
+  mainPrice: number;
+  bumpPrice: number;
+  bumpAvailable: boolean;
 }
 
+// Server-side quote: geo/PPP resolution happens here (and again at
+// order creation), never from client-sent prices. The bump follows
+// the same geo resolution as its own product, forced into the main
+// product's resolved currency; a bump that cannot be priced in that
+// currency (no rule, no exchange rate) is excluded, never charged in
+// a mismatched currency.
 async function computeQuote(
   env: Env,
   p: ProductRow,
   bumpTaken: boolean,
   couponCode: string,
-  effectivePriceMinor?: number,
+  effectiveBaseMinor: number,
+  geo: GeoContext,
+  geoSettings: GeoSettings,
 ): Promise<Quote> {
+  const main = await resolvePrice(env, geoSettings, geo, p, effectiveBaseMinor);
   const bump = bumpTaken ? await bumpProduct(env, p) : null;
-  const bumpPrice = bump ? (p.bump_price_minor ?? bump.price_minor) : 0;
-  const subtotal = (effectivePriceMinor ?? p.price_minor) + bumpPrice;
+  let bumpPrice = 0;
+  let bumpAvailable = false;
+  if (bump) {
+    const configured = p.bump_price_minor ?? bump.price_minor;
+    const resolvedBump = await resolvePrice(env, geoSettings, geo, bump, configured, {
+      forceCurrency: main.currency,
+    });
+    if (resolvedBump.priceMinor >= 0 && resolvedBump.currency === main.currency) {
+      bumpPrice = resolvedBump.priceMinor;
+      bumpAvailable = true;
+    }
+  }
+  const subtotal = main.priceMinor + bumpPrice;
   let discount = 0;
   let couponError: string | undefined;
   if (couponCode) {
@@ -1007,7 +1105,7 @@ async function computeQuote(
       couponError = "That coupon has expired.";
     else if (coupon.max_redemptions !== null && coupon.redemptions >= coupon.max_redemptions)
       couponError = "That coupon has been fully redeemed.";
-    else if (coupon.kind === "fixed" && coupon.currency !== p.currency)
+    else if (coupon.kind === "fixed" && coupon.currency !== main.currency)
       couponError = "That coupon is for a different currency.";
     else if (coupon.kind === "percent")
       discount = Math.round((subtotal * Math.min(coupon.value, 100)) / 100);
@@ -1029,6 +1127,14 @@ async function computeQuote(
     pricesIncludeTax: compliance.taxPricesIncludeTax,
     total: totalMinor,
     couponError,
+    currency: main.currency,
+    country: geo.country,
+    countryGroup: geo.group,
+    pricingRuleId: main.ruleId,
+    pricingSource: main.source,
+    mainPrice: main.priceMinor,
+    bumpPrice,
+    bumpAvailable,
   };
 }
 
@@ -1096,14 +1202,24 @@ store.get("/checkout/:slug", async (c) => {
     .toUpperCase()
     .replace(/[^A-Z0-9_-]/g, "")
     .slice(0, 64);
-  const bump = await bumpProduct(c.env, p);
-  const bumpPrice = bump ? (p.bump_price_minor ?? bump.price_minor) : 0;
-  const gateways = await availableGateways(c.env, p.currency);
+  const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
+  const geoResolved = await resolvePrice(c.env, geoSettings, geo, p, displayPrice);
+  const displayCurrency = geoResolved.currency;
+  const bumpQuote = await computeQuote(c.env, p, true, "", displayPrice, geo, geoSettings);
+  const bump = bumpQuote.bumpAvailable ? await bumpProduct(c.env, p) : null;
+  const bumpPrice = bumpQuote.bumpPrice;
+  const gateways = await availableGateways(c.env, displayCurrency);
   const testMode = gateways.some((g) => g.id === "test");
+  const switcherHtml = currencySwitcherHtml({
+    currencies: await switcherCurrencies(c.env, geoSettings, geo, p),
+    current: displayCurrency,
+    nextPath: `/checkout/${p.slug}${geo.source === "test_override" && geo.country ? `?country=${geo.country}` : ""}`,
+  });
 
   const body = `<main class="wrap" id="main" tabindex="-1" style="max-width:680px;padding-top:36px;padding-bottom:48px">
     <h1 style="margin:0 0 6px">Checkout</h1>
-    <p class="muted">${esc(variantHeadline(p, variant))} — ${fmtMoney(displayPrice, p.currency)}</p>
+    <p class="muted">${esc(variantHeadline(p, variant))} — ${fmtMoney(geoResolved.priceMinor, displayCurrency)}</p>
+    ${switcherHtml}
     ${recovery ? `<div class="card" style="background:#ecfdf5;border-color:#a7f3d0;margin-bottom:16px">Welcome back — we saved your checkout. Your email is filled in below.</div>` : ""}
     ${reorderEmail ? `<div class="card" style="background:#ecfdf5;border-color:#a7f3d0;margin-bottom:16px">Welcome back — reordering is one step: confirm payment below. Your email is filled in.</div>` : ""}
     ${countdown ? countdownHtml(countdown, "checkout") : ""}
@@ -1113,7 +1229,7 @@ store.get("/checkout/:slug", async (c) => {
       <label for="email">Email address (delivery goes here)</label>
       <input id="email" type="email" required autocomplete="email" placeholder="you@example.com" value="${esc(recovery?.email ?? reorderEmail)}">
       ${bump ? `<div class="checkline"><input type="checkbox" id="bump"><div>
-        <label for="bump" style="margin:0">${esc(p.bump_headline || `Add ${bump.title}`)} — ${fmtMoney(bumpPrice, p.currency)}</label>
+        <label for="bump" style="margin:0">${esc(p.bump_headline || `Add ${bump.title}`)} — ${fmtMoney(bumpPrice, displayCurrency)}</label>
         <div class="muted">${esc(richTextPlain(bump.description, 160))}</div>
       </div></div>` : ""}
       <label for="coupon">Coupon code (optional)</label>
@@ -1121,7 +1237,7 @@ store.get("/checkout/:slug", async (c) => {
       <div id="totals" style="margin-top:20px;line-height:1.9"></div>
       <fieldset>
         <legend>Payment method</legend>
-        ${gateways.length ? gateways.map((g, i) => `<div style="margin:8px 0"><input type="radio" id="gateway-${g.id}" name="gateway" value="${g.id}" ${i === 0 ? "checked" : ""} style="width:auto"> <label for="gateway-${g.id}" style="display:inline;font-weight:500;margin:0">${esc(g.label)}</label></div>`).join("") : `<p class="muted">No payment gateway is configured yet. The store owner needs to add a gateway (Stripe, PayPal, Razorpay or PhonePe) in admin settings.</p>`}
+        ${gateways.length ? gateways.map((g, i) => `<div style="margin:8px 0"><input type="radio" id="gateway-${g.id}" name="gateway" value="${g.id}" ${i === 0 ? "checked" : ""} style="width:auto"> <label for="gateway-${g.id}" style="display:inline;font-weight:500;margin:0">${esc(g.label)}</label></div>`).join("") : `<p class="muted">No payment gateway is available for ${esc(displayCurrency)} yet. Razorpay and PhonePe settle INR only; Stripe and PayPal cover most other currencies. The store owner can add a gateway in admin settings, or switch currency above.</p>`}
       </fieldset>
       <div class="checkline" style="background:#fff;border:1px solid #a8a29e">
         <input type="checkbox" id="terms" required>
@@ -1144,7 +1260,7 @@ store.get("/checkout/:slug", async (c) => {
     // network retries return the same order instead of duplicating it.
     var idempotencyKey = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
     __shelfstackTrack('checkout_start', {product_id: productId, variant: ${JSON.stringify(variant)}});
-    if (window.__shelfstackEvent) __shelfstackEvent('begin_checkout', {value:${displayPrice / 100},currency:${JSON.stringify(p.currency)},items:[{item_id:productId,item_name:${JSON.stringify(p.title)},price:${displayPrice / 100},quantity:1}]});
+    if (window.__shelfstackEvent) __shelfstackEvent('begin_checkout', {value:${geoResolved.priceMinor / 100},currency:${JSON.stringify(displayCurrency)},items:[{item_id:productId,item_name:${JSON.stringify(p.title)},price:${geoResolved.priceMinor / 100},quantity:1}]});
     function gaClientId(){
       if (!window.__shelfstackConsent || __shelfstackConsent() !== 'accepted') return '';
       var m = document.cookie.match(/(?:^|; )_ga=GA\d+\.\d+\.([0-9.]+)/);
@@ -1152,10 +1268,12 @@ store.get("/checkout/:slug", async (c) => {
     }
     ${bump ? `__shelfstackTrack('bump_shown', {product_id: productId});` : ""}
     function attr(){ return window.__shelfstackCheckoutAttr ? __shelfstackCheckoutAttr() : (window.__shelfstackAttr || {}); }
+    var countryParam = new URLSearchParams(location.search).get('country');
+    var countryQs = countryParam ? '?country=' + encodeURIComponent(countryParam) : '';
     function showErr(msg){ var e=document.getElementById('err'); e.textContent=msg; e.style.display='block'; }
     async function quote(){
       var bumpEl = document.getElementById('bump');
-      var res = await fetch('/api/checkout/quote', {method:'POST', headers:{'content-type':'application/json'},
+      var res = await fetch('/api/checkout/quote' + countryQs, {method:'POST', headers:{'content-type':'application/json'},
         body: JSON.stringify({slug: slug, bump: !!(bumpEl && bumpEl.checked), coupon: document.getElementById('coupon').value.trim()})});
       var q = await res.json();
       var fmt = function(m){ return new Intl.NumberFormat('en-US',{style:'currency',currency:q.currency}).format(m/100); };
@@ -1182,10 +1300,10 @@ store.get("/checkout/:slug", async (c) => {
       if (!document.getElementById('terms').checked) { showErr('Please agree to the Terms of Service to continue.'); document.getElementById('terms').focus(); return; }
       var btn = document.getElementById('pay'); btn.disabled = true; btn.textContent = 'Processing…';
       if (window.__shelfstackIdentify) __shelfstackIdentify(email);
-      if (window.__shelfstackEvent) __shelfstackEvent('add_payment_info', {value:${displayPrice / 100},currency:${JSON.stringify(p.currency)},payment_type:gw.value,items:[{item_id:productId,item_name:${JSON.stringify(p.title)},price:${displayPrice / 100},quantity:1}]});
+      if (window.__shelfstackEvent) __shelfstackEvent('add_payment_info', {value:${geoResolved.priceMinor / 100},currency:${JSON.stringify(displayCurrency)},payment_type:gw.value,items:[{item_id:productId,item_name:${JSON.stringify(p.title)},price:${geoResolved.priceMinor / 100},quantity:1}]});
       try {
         var tsEl = document.querySelector('[name="cf-turnstile-response"]');
-        var res = await fetch('/api/checkout/create', {method:'POST', headers:{'content-type':'application/json','idempotency-key':idempotencyKey},
+        var res = await fetch('/api/checkout/create' + countryQs, {method:'POST', headers:{'content-type':'application/json','idempotency-key':idempotencyKey},
           body: JSON.stringify({slug: slug, email: email, bump: !!(bumpEl2 && bumpEl2.checked),
             coupon: document.getElementById('coupon').value.trim(), gateway: gw.value, attribution: attr(),
             recovery: ${JSON.stringify(recovery)},
@@ -1252,6 +1370,7 @@ store.post("/api/checkout/quote", async (c) => {
   if (!p) return c.json({ error: "Product not found." }, 404);
   const assignment = assignVariant(p, c.req.header("cookie"), false, false);
   const countdown = await getCountdownForProduct(c.env, p.id);
+  const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
   const q = await computeQuote(
     c.env,
     p,
@@ -1264,8 +1383,10 @@ store.post("/api/checkout/quote", async (c) => {
       countdown,
       productId: p.id,
     }),
+    geo,
+    geoSettings,
   );
-  return c.json({ ...q, currency: p.currency, variant: assignment.variant });
+  return c.json({ ...q, variant: assignment.variant });
 });
 
 store.post("/api/checkout/create", async (c) => {
@@ -1296,11 +1417,7 @@ store.post("/api/checkout/create", async (c) => {
     .bind(body.slug ?? "")
     .first<ProductRow>();
   if (!p) return c.json({ error: "Product not found." }, 404);
-  const gateways = await availableGateways(c.env, p.currency);
   const gateway = body.gateway ?? "";
-  if (!gateways.some((g) => g.id === gateway)) {
-    return c.json({ error: "That payment method is not available." }, 400);
-  }
   if (body.termsAccepted !== true) {
     return c.json(
       { error: "Please agree to the Terms of Service to continue." },
@@ -1319,7 +1436,22 @@ store.post("/api/checkout/create", async (c) => {
     countdown,
     productId: p.id,
   });
-  const q = await computeQuote(c.env, p, Boolean(body.bump), couponCode, effectivePrice);
+  const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
+  const q = await computeQuote(c.env, p, Boolean(body.bump), couponCode, effectivePrice, geo, geoSettings);
+  // Gateway currency constraints on the RESOLVED currency: Razorpay
+  // and PhonePe settle INR only, whatever the product base currency.
+  const gateways = await availableGateways(c.env, q.currency);
+  if (!gateways.some((g) => g.id === gateway)) {
+    const inrOnly = gateway === "razorpay" || gateway === "phonepe";
+    return c.json(
+      {
+        error: inrOnly && q.currency !== "INR"
+          ? `That payment method settles INR only and cannot charge ${q.currency}. Choose another payment method or switch currency.`
+          : "That payment method is not available.",
+      },
+      400,
+    );
+  }
   // Recovery attribution only with a valid signed token for a session
   // on this product and the same email.
   let recoveredFromSessionId: string | null = null;
@@ -1355,7 +1487,7 @@ store.post("/api/checkout/create", async (c) => {
   const idempotencyKey = rawKey.length >= 8 && rawKey.length <= 128 ? rawKey : "";
   const keyHash = idempotencyKey ? await sha256Hex(`checkout:${idempotencyKey}`) : "";
   const fingerprint = await sha256Hex(
-    JSON.stringify([p.slug, email, Boolean(body.bump), couponCode, gateway, q.total, variant]),
+    JSON.stringify([p.slug, email, Boolean(body.bump), couponCode, gateway, q.total, variant, q.currency, q.country, q.pricingRuleId]),
   );
   const sessionId = crypto.randomUUID();
   const orderId = crypto.randomUUID();
@@ -1411,13 +1543,13 @@ store.post("/api/checkout/create", async (c) => {
   const orderNumber = `SS-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `INSERT INTO checkout_sessions (id, product_id, email, bump_taken, coupon_code, ref, utm_source, utm_medium, utm_campaign, consent_given, terms_accepted, variant)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      `INSERT INTO checkout_sessions (id, product_id, email, bump_taken, coupon_code, ref, utm_source, utm_medium, utm_campaign, consent_given, terms_accepted, variant, buyer_country, country_group, currency, pricing_rule_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
     ).bind(
       sessionId,
       p.id,
       email,
-      bump ? 1 : 0,
+      bump && q.bumpAvailable ? 1 : 0,
       couponCode || null,
       attr.ref ?? "",
       attr.utm_source ?? "",
@@ -1425,19 +1557,24 @@ store.post("/api/checkout/create", async (c) => {
       attr.utm_campaign ?? "",
       consentGiven,
       variant,
+      q.country,
+      q.countryGroup,
+      q.currency,
+      q.pricingRuleId,
     ),
     c.env.DB.prepare(
       `INSERT INTO orders (id, order_number, email, status, currency, subtotal_minor, discount_minor,
          total_minor, tax_minor, tax_rate_percent, tax_label, prices_include_tax,
          terms_accepted_at, terms_policy_version, terms_policy_hash, consent_given,
          coupon_code, gateway, checkout_session_id, ref, utm_source, utm_medium, utm_campaign,
-         variant, recovered_from_session_id, ga_client_id)
-       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         variant, recovered_from_session_id, ga_client_id,
+         buyer_country, country_group, pricing_rule_id, pricing_source)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       orderId,
       orderNumber,
       email,
-      p.currency,
+      q.currency,
       q.subtotal,
       q.discount,
       q.total,
@@ -1458,12 +1595,16 @@ store.post("/api/checkout/create", async (c) => {
       variant,
       recoveredFromSessionId,
       gaClientId,
+      q.country,
+      q.countryGroup,
+      q.pricingRuleId,
+      q.pricingSource,
     ),
     c.env.DB.prepare(
       "INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump) VALUES (?, ?, ?, ?, ?, 0)",
-    ).bind(crypto.randomUUID(), orderId, p.id, p.title, effectivePrice),
+    ).bind(crypto.randomUUID(), orderId, p.id, p.title, q.mainPrice),
   ]);
-  if (bump) {
+  if (bump && q.bumpAvailable) {
     await c.env.DB.prepare(
       "INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump) VALUES (?, ?, ?, ?, ?, 1)",
     )
@@ -1472,7 +1613,7 @@ store.post("/api/checkout/create", async (c) => {
         orderId,
         bump.id,
         bump.title,
-        p.bump_price_minor ?? bump.price_minor,
+        q.bumpPrice,
       )
       .run();
   }
@@ -1718,7 +1859,18 @@ store.get("/thank-you/:orderId", async (c) => {
   }
   const origin = new URL(c.req.url).origin;
   // Fresh grants for the thank-you page; email already carries its own set.
+  await ensureLicenseAssignments(c.env, order).catch(() => undefined);
   const links = await createGrantsAndEmail(c.env, order, origin, `thankyou:${exp}`);
+  const licenseKeys = await listOrderLicenseKeys(c.env, order.id).catch(() => []);
+  const licenseHtml = licenseKeys.length
+    ? `<div style="text-align:left;margin-top:20px;border-top:1px solid #e7e5e4;padding-top:16px">
+        <h2 style="font-size:17px;margin:0 0 8px">Your license key${licenseKeys.length === 1 ? "" : "s"}</h2>
+        ${licenseKeys.map((k) => k.key
+          ? `<p style="margin:8px 0"><span class="muted">${esc(k.productTitle)}</span><br><code style="font-size:16px;font-weight:700;word-break:break-all" data-license-key>${esc(k.key)}</code>${k.expiresAt ? `<br><span class="muted">Expires ${esc(k.expiresAt.slice(0, 10))}</span>` : ""}</p>`
+          : `<p style="margin:8px 0"><span class="muted">${esc(k.productTitle)}: license ${esc(k.status)}${k.status === "pending" ? " — we will email your key shortly" : ""}.</span></p>`).join("")}
+        <p class="muted">Keep your key safe — it is also in your delivery email.</p>
+      </div>`
+    : "";
   // Thank-you cross-sell (final funnel step), shown once until the
   // buyer accepts or declines it.
   let crossSellHtml = "";
@@ -1728,7 +1880,12 @@ store.get("/thank-you/:orderId", async (c) => {
       await syncSessionFromChildren(c.env, session);
       const fresh = await getFunnelSessionForOrder(c.env, order.id);
       const root = await rootProductForOrder(c.env, order.id);
-      const offers = root ? await resolveOffers(c.env, root, order.currency) : {};
+      const offers = root
+        ? await resolveOffers(c.env, root, order.currency, {
+            country: order.buyer_country ?? "",
+            group: (order.country_group || "UNKNOWN") as never,
+          })
+        : {};
       const offer = offers.cross_sell;
       if (fresh && offer && nextStep(fresh, offers) === "thank_you") {
         const status = stepStatus(fresh, "cross_sell");
@@ -1808,6 +1965,7 @@ store.get("/thank-you/:orderId", async (c) => {
           <p class="muted">Order ${esc(order.order_number)} · Receipt and download links sent to ${esc(order.email)}</p>
           ${links.length ? links.map((l) => `<p><a class="btn" style="width:100%" href="${esc(l.url)}">⬇ Download ${esc(l.filename)}</a></p>`).join("") : "<p>Your files will arrive by email shortly.</p>"}
           <p class="muted">Links are valid for 72 hours, up to 5 downloads each.</p>
+          ${licenseHtml}
           ${invoice}
         </div>
         ${crossSellHtml}
@@ -1867,6 +2025,226 @@ store.get("/download/:token", async (c) => {
       "Content-Disposition": `attachment; filename="${grant.filename.replaceAll('"', "")}"`,
       "Cache-Control": "private, no-store",
     },
+  });
+});
+
+
+// ---------- currency switcher ----------
+
+// Manual currency choice: sets (or clears, with currency=auto) the
+// switcher cookie and returns to the page. The cookie only picks the
+// charge currency; pricing/discount eligibility still resolves from
+// the detected country server-side (lib/geo.ts), and a currency the
+// store cannot price in simply falls back to the base price.
+store.get("/currency", async (c) => {
+  const currency = (c.req.query("currency") ?? "").trim().toUpperCase();
+  const nextRaw = c.req.query("next") ?? "/";
+  const next =
+    nextRaw.startsWith("/") && !nextRaw.startsWith("//") ? nextRaw : "/";
+  const secure = c.req.url.startsWith("https://");
+  if (currency === "AUTO" || currency === "") {
+    c.header("Set-Cookie", clearCurrencyCookie(secure));
+  } else if (validCurrency(currency)) {
+    c.header("Set-Cookie", currencyCookie(currency, secure));
+  } else {
+    return c.json({ error: "Invalid currency." }, 400);
+  }
+  return c.redirect(next);
+});
+
+// ---------- license key API ----------
+//
+// Public, account-free API for desktop/app activation. Keys are
+// high-entropy + checksummed; responses never include buyer email or
+// order details. CORS is open (no cookies involved) so apps and web
+// clients can call it directly. Rate limited per IP.
+
+const LICENSE_CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "content-type",
+};
+
+for (const action of ["validate", "activate", "deactivate"]) {
+  store.options(`/api/licenses/${action}`, (c) =>
+    c.body(null, 204, LICENSE_CORS),
+  );
+}
+
+async function licenseApiBody(c: {
+  req: { json: () => Promise<unknown> };
+}): Promise<{ key: string; deviceFingerprint: string; deviceLabel: string }> {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    key?: string;
+    deviceFingerprint?: string;
+    deviceLabel?: string;
+  };
+  return {
+    key: String(body.key ?? "").trim().slice(0, 200),
+    deviceFingerprint: String(body.deviceFingerprint ?? "").trim().slice(0, 500),
+    deviceLabel: String(body.deviceLabel ?? "").trim().slice(0, 120),
+  };
+}
+
+function licenseJson(
+  c: { json: (data: unknown, status?: number) => Response; header: (k: string, v: string) => void },
+  data: Record<string, unknown>,
+  status = 200,
+): Response {
+  for (const [k, v] of Object.entries(LICENSE_CORS)) c.header(k, v);
+  return c.json(data, status as never);
+}
+
+store.post("/api/licenses/validate", async (c) => {
+  if (await tooMany(c, "licenseApi")) {
+    return licenseJson(c, { valid: false, reason: "rate_limited" }, 429);
+  }
+  const { key, deviceFingerprint } = await licenseApiBody(c);
+  if (!key) return licenseJson(c, { valid: false, reason: "invalid" }, 400);
+  const found = await lookupLicenseKey(c.env, key);
+  const state = licenseState(found);
+  if (!found || state !== "active") {
+    return licenseJson(c, {
+      valid: false,
+      reason: state,
+      ...(found
+        ? { product: found.product_slug, expiresAt: found.expires_at }
+        : {}),
+    });
+  }
+  const seatsUsed = await activeActivationCount(c.env, found.id);
+  let deviceActivated: boolean | undefined;
+  if (deviceFingerprint) {
+    const row = await c.env.DB.prepare(
+      `SELECT id FROM license_activations
+       WHERE license_key_id = ? AND device_fingerprint_hash = ?
+         AND deactivated_at IS NULL`,
+    )
+      .bind(found.id, await deviceFingerprintHash(deviceFingerprint))
+      .first<{ id: string }>();
+    deviceActivated = Boolean(row);
+  }
+  return licenseJson(c, {
+    valid: true,
+    status: "active",
+    product: found.product_slug,
+    productTitle: found.product_title,
+    expiresAt: found.expires_at,
+    seats: found.license_seats,
+    seatsUsed,
+    ...(deviceActivated !== undefined ? { deviceActivated } : {}),
+  });
+});
+
+store.post("/api/licenses/activate", async (c) => {
+  if (await tooMany(c, "licenseApi")) {
+    return licenseJson(c, { activated: false, reason: "rate_limited" }, 429);
+  }
+  const { key, deviceFingerprint, deviceLabel } = await licenseApiBody(c);
+  if (!key || !deviceFingerprint) {
+    return licenseJson(
+      c,
+      { activated: false, reason: "key and deviceFingerprint are required" },
+      400,
+    );
+  }
+  const found = await lookupLicenseKey(c.env, key);
+  const state = licenseState(found);
+  if (!found || state !== "active") {
+    return licenseJson(c, { activated: false, reason: state }, 403);
+  }
+  const fingerprintHash = await deviceFingerprintHash(deviceFingerprint);
+  const existing = await c.env.DB.prepare(
+    `SELECT id FROM license_activations
+     WHERE license_key_id = ? AND device_fingerprint_hash = ?
+       AND deactivated_at IS NULL`,
+  )
+    .bind(found.id, fingerprintHash)
+    .first<{ id: string }>();
+  if (existing) {
+    await c.env.DB.prepare(
+      `UPDATE license_activations SET last_seen_at = datetime('now'),
+         device_label = CASE WHEN ? != '' THEN ? ELSE device_label END
+       WHERE id = ?`,
+    )
+      .bind(deviceLabel, deviceLabel, existing.id)
+      .run();
+    return licenseJson(c, {
+      activated: true,
+      alreadyActive: true,
+      product: found.product_slug,
+      expiresAt: found.expires_at,
+      seats: found.license_seats,
+      seatsUsed: await activeActivationCount(c.env, found.id),
+    });
+  }
+  const seatsUsed = await activeActivationCount(c.env, found.id);
+  if (found.license_seats > 0 && seatsUsed >= found.license_seats) {
+    return licenseJson(
+      c,
+      {
+        activated: false,
+        reason: "seat_limit",
+        seats: found.license_seats,
+        seatsUsed,
+      },
+      409,
+    );
+  }
+  try {
+    await c.env.DB.prepare(
+      `INSERT INTO license_activations
+         (id, license_key_id, device_fingerprint_hash, device_label)
+       VALUES (?, ?, ?, ?)`,
+    )
+      .bind(crypto.randomUUID(), found.id, fingerprintHash, deviceLabel)
+      .run();
+  } catch {
+    // Concurrent activation of the same device won the unique index.
+    return licenseJson(c, {
+      activated: true,
+      alreadyActive: true,
+      product: found.product_slug,
+      expiresAt: found.expires_at,
+      seats: found.license_seats,
+      seatsUsed: await activeActivationCount(c.env, found.id),
+    });
+  }
+  return licenseJson(c, {
+    activated: true,
+    product: found.product_slug,
+    expiresAt: found.expires_at,
+    seats: found.license_seats,
+    seatsUsed: seatsUsed + 1,
+  });
+});
+
+store.post("/api/licenses/deactivate", async (c) => {
+  if (await tooMany(c, "licenseApi")) {
+    return licenseJson(c, { deactivated: false, reason: "rate_limited" }, 429);
+  }
+  const { key, deviceFingerprint } = await licenseApiBody(c);
+  if (!key || !deviceFingerprint) {
+    return licenseJson(
+      c,
+      { deactivated: false, reason: "key and deviceFingerprint are required" },
+      400,
+    );
+  }
+  const found = await lookupLicenseKey(c.env, key);
+  if (!found) return licenseJson(c, { deactivated: false, reason: "invalid" }, 403);
+  const result = await c.env.DB.prepare(
+    `UPDATE license_activations SET deactivated_at = datetime('now')
+     WHERE license_key_id = ? AND device_fingerprint_hash = ?
+       AND deactivated_at IS NULL`,
+  )
+    .bind(found.id, await deviceFingerprintHash(deviceFingerprint))
+    .run();
+  return licenseJson(c, {
+    deactivated: true,
+    wasActive: (result.meta.changes ?? 0) > 0,
+    seats: found.license_seats,
+    seatsUsed: await activeActivationCount(c.env, found.id),
   });
 });
 
@@ -2123,7 +2501,12 @@ async function funnelContext(
   const fresh = await getFunnelSessionForOrder(env, parent.id);
   if (!fresh) return null;
   const root = await rootProductForOrder(env, parent.id);
-  const offers = root ? await resolveOffers(env, root, parent.currency) : {};
+  const offers = root
+    ? await resolveOffers(env, root, parent.currency, {
+        country: parent.buyer_country ?? "",
+        group: (parent.country_group || "UNKNOWN") as never,
+      })
+    : {};
   return { session: fresh, parent, root, offers };
 }
 
@@ -2159,7 +2542,7 @@ function funnelOfferPage(opts: {
       ${offer.product.image_key ? `<img src="/media/${esc(offer.product.image_key)}" alt="${esc(offer.product.image_alt || offer.product.title)}" width="1200" height="900" loading="lazy" style="width:100%;height:auto;border-radius:14px;margin:10px 0">` : ""}
       <div class="ss-richtext">${renderRichText(offer.product.description)}</div>
       <p><strong style="font-size:30px">${fmtMoney(offer.priceMinor, opts.currency)}</strong>
-      ${offer.product.price_minor !== offer.priceMinor ? `<span class="compare">${fmtMoney(offer.product.price_minor, opts.currency)}</span>` : ""}</p>
+      ${offer.product.currency === opts.currency && offer.product.price_minor !== offer.priceMinor ? `<span class="compare">${fmtMoney(offer.product.price_minor, opts.currency)}</span>` : ""}</p>
       <p class="muted">${oneClick ? "One click — charged to the payment method you just used. Delivered instantly by email." : "You will confirm payment on the next screen. Delivered instantly by email."}</p>
       <form method="post" action="/funnel/${opts.sessionId}/accept?exp=${encodeURIComponent(opts.exp)}&sig=${encodeURIComponent(opts.sig)}">
         <input type="hidden" name="step" value="${offer.step}">

@@ -1,9 +1,10 @@
 // Gateway refunds from admin: PayPal capture refund, Razorpay
 // payment refund, Stripe PaymentIntent refund, PhonePe refund, and a
 // simulated TEST-gateway refund. Partial refunds keep the order paid
-// (downloads stay live) and track the cumulative refunded amount; a
-// full refund flips the order to refunded and revokes download
-// grants. Every refund lands in the refunds ledger + audit log.
+// (downloads and license keys stay live) and track the cumulative
+// refunded amount; a full refund flips the order to refunded and
+// revokes download grants and license keys (with their device
+// activations). Every refund lands in the refunds ledger + audit log.
 
 import { Env, getSettings, recordEvent } from "./core";
 import { getComplianceSettings } from "./compliance";
@@ -13,6 +14,7 @@ import { razorpayRefundPayment } from "./razorpay";
 import { stripeRefundPaymentIntent } from "./stripe";
 import { phonepeRefund } from "./phonepe";
 import { audit } from "./security";
+import { revokeOrderLicenses } from "./licenses";
 
 export interface RefundResult {
   refundId: string;
@@ -187,6 +189,11 @@ export async function applyRefund(
     );
   }
   await env.DB.batch(statements);
+  if (full) {
+    await revokeOrderLicenses(env, order.id, "order refunded").catch(
+      () => undefined,
+    );
+  }
   await audit(
     env,
     refund.actor,

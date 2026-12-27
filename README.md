@@ -37,7 +37,8 @@ Full guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 Phase 1 MVP + Milestone A policies & compliance + Milestone B security &
 reliability + Milestone C funnel & gateways + Milestone D customization,
 speed & conversion + Milestone E editor, images, integrations &
-analytics (v0.5.0, private testing):
+analytics + Increment F geo/PPP pricing & license keys (v0.6.0,
+private testing):
 
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
@@ -66,6 +67,25 @@ analytics (v0.5.0, private testing):
   (`?ref=` + UTM), Meta Pixel + Conversions API with deduplication
 - Admin: dashboard, products, orders (resend delivery, gateway refunds),
   customers, coupons, analytics, settings with encrypted secrets
+- Geo/PPP pricing (Admin → Geo pricing): per-product or store-wide
+  regional rules by country group (IN / US / EU-27 / rest of world)
+  with an explicit price or percent discount, charm rounding
+  (.99/.95/whole/nearest 10/100), owner-maintained exchange rates and
+  a manual currency switcher that changes charge currency without
+  granting another region's discount. Prices resolve server-side from
+  Cloudflare geo at PDP, quote and checkout; unknown country pays the
+  base price; Razorpay/PhonePe stay INR-only; bump and funnel offers
+  follow the same resolution in the order currency. Orders record
+  buyer country/group/rule; analytics adds revenue by country
+- License keys (Admin → Licenses): per-product delivery with device
+  seat limits, expiry and key prefix; auto-generated pools (formatted,
+  checksummed keys) or imported key lists; one key per unit assigned
+  idempotently on paid orders (bundles license included products),
+  delivered in the email and on the thank-you page; public
+  validate/activate/deactivate API with hashed device fingerprints;
+  admin search/revoke/reissue/reveal (audit-logged), pending-slot
+  filling, full-refund revocation. Keys are stored encrypted with a
+  hash for lookup — lists show last 4 only
 - TEST gateway for local funnel testing (off by default, clearly labelled)
 - Editable policy pages (privacy, terms, refunds, digital delivery, cookies)
   with starter templates you must review; footer + checkout links; terms

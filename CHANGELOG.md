@@ -3,6 +3,51 @@
 All notable changes to Shelfstack are documented here. The project is in
 private development; versions are pre-1.0 and may change without notice.
 
+## 0.6.0 — Increment F: Geo/PPP pricing + license keys
+
+- Geo/PPP pricing (Admin → Geo pricing): per-product or store-wide
+  rules by country group (IN / US / EU-27 / REST = known country
+  outside IN/US/EU) with explicit price or percent discount, charm
+  rounding (nearest .99/.95/whole/10/100), owner-maintained exchange
+  rates (reverse pairs derived), and a manual currency switcher
+  (cookie) on PDP/checkout that changes charge currency without
+  granting another region's discount. Country from
+  request.cf.country, then CF-IPCountry, else unknown (base price,
+  never a PPP discount); ?country= override only in test mode.
+  Resolution is server-side at PDP/quote/checkout on top of the
+  A/B-variant/countdown effective price (explicit prices scale with
+  sales); client-sent prices/currencies are never trusted. Razorpay/
+  PhonePe INR-only enforced on the resolved currency with a clear
+  checkout error; Stripe/PayPal/TEST multi-currency. Bump and funnel
+  offer prices follow the same resolution in the order currency and
+  are hidden when they cannot be priced in it. Orders/checkout
+  sessions record buyer country/group/currency/source/rule; analytics
+  adds revenue by country; geo-personalised home/PDP bypass the
+  shared edge cache. Backup export/import round-trips rules + rates.
+- License keys (Admin → Licenses): per-product flag with device seat
+  limit (0 = unlimited), expiry days, key prefix and auto-generate
+  toggle. Formatted checksummed keys ([PREFIX-]XXXXX-…-XXXXC),
+  generated pools (shown once) or imported lists (deduped, foreign
+  formats validate by hash). One key per unit assigned idempotently
+  on paid orders (bundles license included products; expired pool
+  keys never assigned; pending slots fill when keys are added),
+  delivered in email ({{license_keys}}) + thank-you. Storage: SHA-256
+  hash for lookup + AES-GCM-encrypted full key for delivery, last-4
+  in lists, audit-logged reveal; keys excluded from backups/exports.
+  Public validate/activate/deactivate API (CORS-open, rate-limited,
+  hashed device fingerprints, seat-limit 409). Admin search/revoke/
+  reissue (new key emailed)/free-seats/set-expiry; full refund
+  revokes keys + activations, partial refund leaves them live.
+- Migration `0008_increment_f.sql`. Defaults: geo pricing and the
+  switcher on but inert (no rules/rates seeded), licenses off per
+  product, no keys seeded.
+- Smoke suite extended from 307 to 356 checks (geo explicit/percent/
+  charm math, groups, unknown fallback, switcher without PPP
+  leakage, gateway INR constraint, bump + funnel geo prices, revenue
+  by country, license pool/import/assignment uniqueness, seats,
+  checksum, revoke/reissue/expiry, pending fill, refund revocation,
+  backup round-trip).
+
 ## 0.5.0 — Milestone E: WYSIWYG editor, image optimization, integrations, analytics
 
 - Rich-text editor (lightweight, no framework): product descriptions,

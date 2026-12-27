@@ -605,3 +605,88 @@ cards remain, scoped to the range where they are event/order based.
 Analytics still contains **consented visitors only**. A daily
 rollup table is maintained by cron (yesterday + today) to keep
 long-range reporting cheap on D1.
+
+## Geo/PPP pricing (Admin → Geo pricing)
+
+Regional pricing resolved **server-side** from the buyer's country:
+Cloudflare's `request.cf.country` first, then the `CF-IPCountry`
+header, else unknown. A `?country=XX` override is honoured **only
+while test mode is on** (smoke tests / preview); live buyers cannot
+talk their way into another region's price.
+
+- **Rules** are per product or store-wide, keyed by country group —
+  IN, US, EU (EU-27), or REST (a known country outside IN/US/EU; a
+  REST rule never applies to IN/US/EU buyers) — and charge currency,
+  with an **explicit price** or a **percent discount**. Product rules
+  beat store-wide rules. Unknown country always pays the base price,
+  never a PPP discount.
+- **Interaction with sales**: resolution starts from the effective
+  price (A/B variant / countdown sale applied). Percent rules
+  discount that price; explicit rules are stated for the list price
+  and scale proportionally when a sale/variant moves the price.
+  Charm rounding (nearest .99 / .95 / whole / nearest 10 / nearest
+  100) applies last.
+- **Exchange rates** (owner-maintained, no live FX feed; reverse
+  pairs derive automatically) convert the base price when a buyer
+  switches currency or a percent rule is priced in another currency
+  and no explicit regional price exists. The converted price is the
+  charged price — display always equals charge.
+- **Currency switcher** (product + checkout pages, cookie): changes
+  the charge currency only. Discount eligibility stays with the
+  detected country, so a US buyer switching to INR pays the converted
+  price, never the India PPP price. Only currencies the buyer can
+  actually be priced in are offered.
+- **Gateways**: Razorpay and PhonePe settle INR only and are hidden /
+  rejected for other currencies with a clear message; Stripe, PayPal
+  and the TEST gateway are treated as multi-currency (the gateway
+  itself rejects currencies it does not support).
+- **Bump + funnel offers** follow the same resolution as their own
+  product, forced into the order currency (configured offer price is
+  the input, so offer discounts scale into the regional price). An
+  offer that cannot be priced in the order currency — no rule and no
+  exchange rate — is hidden rather than charged in a mismatched
+  currency.
+- Orders record buyer country, group, currency, pricing source and
+  rule; Admin → Analytics adds **revenue by country**. Geo-personalised
+  home/PDP pages bypass the shared edge cache. Nothing is seeded:
+  with no rules and no rates every price is exactly as before.
+
+## License keys (Admin → Licenses)
+
+Enable per product on its edit page: device **seats** per key
+(0 = unlimited), optional **expiry days** from purchase, optional key
+**prefix**, and **auto-generate** (mint a fresh key at purchase when
+the pool is empty; off = the order slot stays pending, shown in
+Admin → Licenses, and fills automatically when you add keys).
+
+- **Assignment**: one key per unit on every paid order, idempotent
+  across webhook/return-URL retries and thank-you reloads. Bundles
+  license their included license-enabled products too. Keys are
+  delivered in the delivery email (`{{license_keys}}` template
+  variable, appended automatically when the template does not place
+  it) and on the thank-you page. Expired pool keys are never handed
+  out.
+- **Pools**: generate formatted keys (`[PREFIX-]XXXXX-XXXXX-XXXXX-XXXXC`,
+  unambiguous alphabet + checksum character, shown once when
+  generated) or import your own list (one per line, duplicates
+  skipped; foreign formats validate by hash lookup).
+- **Storage**: lookup/validation uses SHA-256(key); the full key is
+  stored AES-GCM encrypted with the master key so pool keys remain
+  deliverable when assigned later. Admin lists show last 4 only;
+  revealing a full key is an explicit, audit-logged action. A database
+  leak alone exposes no keys; database + master key does (same trust
+  boundary as gateway credentials). License keys are never included
+  in backups or customer exports (last-4 only there).
+- **Public API** (no account, CORS-open, rate-limited per IP):
+  `POST /api/licenses/validate` `{key, deviceFingerprint?}`,
+  `POST /api/licenses/activate` `{key, deviceFingerprint, deviceLabel?}`,
+  `POST /api/licenses/deactivate` `{key, deviceFingerprint}`.
+  Responses carry product slug/title, expiry and seat usage — never
+  buyer email or order details. Device fingerprints are stored
+  hashed. Re-activating the same device is idempotent; exceeding the
+  seat limit returns `409 seat_limit`.
+- **Admin**: search by last-4 / buyer email / order number / product,
+  revoke, reissue (old key revoked, new key assigned and emailed),
+  free all seats, set/clear expiry. A **full refund revokes** the
+  order's keys and activations; a partial refund leaves them live,
+  exactly like download grants.

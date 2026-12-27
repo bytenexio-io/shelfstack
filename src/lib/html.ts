@@ -300,6 +300,8 @@ export function adminPage(opts: {
     ["orders", "/admin/orders", "Orders"],
     ["customers", "/admin/customers", "Customers"],
     ["coupons", "/admin/coupons", "Coupons"],
+    ["pricing", "/admin/pricing", "Geo pricing"],
+    ["licenses", "/admin/licenses", "Licenses"],
     ["theme", "/admin/theme", "Theme"],
     ["testimonials", "/admin/testimonials", "Testimonials"],
     ["countdowns", "/admin/countdowns", "Countdowns"],

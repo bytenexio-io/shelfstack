@@ -282,7 +282,7 @@ export function registerAdminOps(admin: Admin): void {
         active: "data",
         body: `${imported ? `<p class="badge">Import done: ${esc(imported)}</p>` : ""}
         <div class="card"><h2 style="margin-top:0">Export</h2>
-          <p class="muted">The JSON backup contains products, orders, customers, coupons, policies, testimonials, countdowns, custom pages, custom pixels, product image metadata and settings (including theme/custom code and integration IDs). Image files themselves live in R2 and are not in the backup. <strong>Secrets are never included</strong> — gateway/email/Turnstile credentials and 2FA secrets stay out, so the file is safe to store and to use for products/coupons import.</p>
+          <p class="muted">The JSON backup contains products, orders, customers, coupons, policies, testimonials, countdowns, custom pages, custom pixels, product image metadata, geo pricing rules, exchange rates and settings (including theme/custom code and integration IDs). Image files themselves live in R2 and are not in the backup. <strong>Secrets and license keys are never included</strong> — gateway/email/Turnstile credentials and 2FA secrets stay out, so the file is safe to store and to use for products/coupons import.</p>
           <p style="display:flex;gap:10px;flex-wrap:wrap">
             <a class="btn" href="/admin/data/export.json">Download JSON backup</a>
             <a class="btn secondary" href="/admin/data/orders.csv">Orders CSV</a>
@@ -304,7 +304,7 @@ export function registerAdminOps(admin: Admin): void {
   });
 
   admin.get("/admin/data/export.json", async (c) => {
-    const [products, orders, customers, coupons, policies, settingsRows, testimonials, countdowns, pages, customPixels, productImages] =
+    const [products, orders, customers, coupons, policies, settingsRows, testimonials, countdowns, pages, customPixels, productImages, geoRules, exchangeRates] =
       await Promise.all([
         c.env.DB.prepare("SELECT * FROM products ORDER BY created_at").all<Record<string, unknown>>(),
         c.env.DB.prepare("SELECT * FROM orders ORDER BY created_at").all<Record<string, unknown>>(),
@@ -317,6 +317,8 @@ export function registerAdminOps(admin: Admin): void {
         c.env.DB.prepare("SELECT * FROM pages ORDER BY sort_order, title").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
         c.env.DB.prepare("SELECT * FROM custom_pixels ORDER BY created_at").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
         c.env.DB.prepare("SELECT * FROM product_images ORDER BY product_id, sort_order").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
+        c.env.DB.prepare("SELECT * FROM geo_pricing_rules ORDER BY created_at").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
+        c.env.DB.prepare("SELECT * FROM exchange_rates ORDER BY from_currency, to_currency").all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
       ]);
     const slugById = new Map(products.results.map((p) => [String(p.id), String(p.slug)]));
     const settings: Record<string, string> = {};
@@ -382,8 +384,13 @@ export function registerAdminOps(admin: Admin): void {
         ...img,
         product_slug: slugById.get(String(img.product_id)) ?? null,
       })),
+      geo_pricing_rules: geoRules.results.map((r) => ({
+        ...r,
+        product_slug: r.product_id ? (slugById.get(String(r.product_id)) ?? null) : null,
+      })),
+      exchange_rates: exchangeRates.results,
       settings,
-      note: "Secrets (gateway/email/Turnstile credentials, GA4 API secret, Meta CAPI token, 2FA) are intentionally excluded. Import restores products, coupons, testimonials, countdowns, custom pages and custom pixels. Product image files live in R2 and are not imported.",
+      note: "Secrets (gateway/email/Turnstile credentials, GA4 API secret, Meta CAPI token, 2FA) and license keys (encrypted at rest, credential-like) are intentionally excluded. Import restores products, coupons, testimonials, countdowns, custom pages, custom pixels, geo pricing rules and exchange rates. Product image files live in R2 and are not imported.",
     };
     await audit(c.env, actor(c), "backup_export", `${products.results.length} products, ${orders.results.length} orders`);
     c.header(
@@ -458,6 +465,8 @@ export function registerAdminOps(admin: Admin): void {
       countdownsUpserted: 0, countdownsSkipped: 0,
       pagesUpserted: 0, pagesSkipped: 0,
       customPixelsCreated: 0, customPixelsSkipped: 0,
+      geoRulesUpserted: 0, geoRulesSkipped: 0,
+      exchangeRatesUpserted: 0, exchangeRatesSkipped: 0,
     };
     const str = (v: unknown, max = 10000) => String(v ?? "").slice(0, max);
     const int = (v: unknown) => {
@@ -504,6 +513,11 @@ export function registerAdminOps(admin: Admin): void {
         str(p.meta_title, 200),
         str(p.meta_description, 300),
         str(p.availability_text, 200),
+        p.license_enabled === 1 || p.license_enabled === true ? 1 : 0,
+        (() => { const n = int(p.license_seats); return n !== null && n >= 0 && n <= 1000 ? n : 1; })(),
+        p.license_expiry_days === null || p.license_expiry_days === undefined ? null : int(p.license_expiry_days),
+        str(p.license_prefix, 8).toUpperCase().replace(/[^A-Z0-9]/g, ""),
+        p.license_auto_generate === 0 || p.license_auto_generate === false ? 0 : 1,
       ];
       const existing = await c.env.DB.prepare("SELECT id FROM products WHERE slug = ?")
         .bind(slug).first<{ id: string }>();
@@ -519,7 +533,8 @@ export function registerAdminOps(admin: Admin): void {
              ab_enabled=?, ab_headline=?, ab_price_minor=?,
              template=?, show_benefits=?, show_faq=?, show_guarantee=?,
              show_testimonials=?, meta_title=?, meta_description=?,
-             availability_text=?,
+             availability_text=?, license_enabled=?, license_seats=?,
+             license_expiry_days=?, license_prefix=?, license_auto_generate=?,
              updated_at=datetime('now') WHERE slug=?`,
         ).bind(...fields, slug).run();
         counts.productsUpdated++;
@@ -531,8 +546,11 @@ export function registerAdminOps(admin: Admin): void {
              upsell_price_minor, upsell_headline, downsell_price_minor,
              downsell_headline, upsell2_price_minor, upsell2_headline,
              cross_sell_price_minor, cross_sell_headline, ab_enabled,
-             ab_headline, ab_price_minor)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ab_headline, ab_price_minor, template, show_benefits, show_faq,
+             show_guarantee, show_testimonials, meta_title, meta_description,
+             availability_text, license_enabled, license_seats,
+             license_expiry_days, license_prefix, license_auto_generate)
+           VALUES (${Array(39).fill("?").join(", ")})`,
         ).bind(crypto.randomUUID(), slug, ...fields).run();
         counts.productsCreated++;
       }
@@ -822,13 +840,85 @@ export function registerAdminOps(admin: Admin): void {
         .catch(() => undefined);
       counts.customPixelsCreated++;
     }
+    // Geo pricing rules (optional in older backups): upserted by
+    // (scope, group, currency); product scope resolves by slug.
+    const importGeoRules = Array.isArray((data as { geo_pricing_rules?: unknown }).geo_pricing_rules)
+      ? ((data as { geo_pricing_rules: Array<Record<string, unknown>> }).geo_pricing_rules)
+      : [];
+    for (const rule of importGeoRules.slice(0, 1000)) {
+      const group = str(rule.country_group, 10);
+      const currency = str(rule.currency, 3).toUpperCase();
+      const mode = str(rule.mode, 10);
+      const charm = ["none", "charm_99", "charm_95", "whole", "nearest_10", "nearest_100"].includes(str(rule.charm_rounding))
+        ? str(rule.charm_rounding)
+        : "none";
+      const priceMinor = rule.price_minor === null || rule.price_minor === undefined ? null : int(rule.price_minor);
+      const percentOff = rule.percent_off === null || rule.percent_off === undefined
+        ? null
+        : Number(rule.percent_off);
+      const productId = rule.product_slug ? await idBySlug(rule.product_slug) : null;
+      if (
+        !["IN", "US", "EU", "REST"].includes(group) ||
+        !/^[A-Z]{3}$/.test(currency) ||
+        (mode === "explicit" && (priceMinor === null || priceMinor <= 0)) ||
+        (mode === "percent" && (percentOff === null || !Number.isFinite(percentOff) || percentOff < 1 || percentOff > 95)) ||
+        (mode !== "explicit" && mode !== "percent") ||
+        (rule.product_slug && !productId)
+      ) {
+        counts.geoRulesSkipped++;
+        continue;
+      }
+      const existingRule = productId
+        ? await c.env.DB.prepare(
+            "SELECT id FROM geo_pricing_rules WHERE product_id = ? AND country_group = ? AND currency = ?",
+          ).bind(productId, group, currency).first<{ id: string }>().catch(() => null)
+        : await c.env.DB.prepare(
+            "SELECT id FROM geo_pricing_rules WHERE product_id IS NULL AND country_group = ? AND currency = ?",
+          ).bind(group, currency).first<{ id: string }>().catch(() => null);
+      const active = rule.active === 0 || rule.active === false ? 0 : 1;
+      if (existingRule) {
+        await c.env.DB.prepare(
+          `UPDATE geo_pricing_rules SET mode = ?, price_minor = ?, percent_off = ?,
+             charm_rounding = ?, active = ?, updated_at = datetime('now') WHERE id = ?`,
+        ).bind(mode, priceMinor, percentOff, charm, active, existingRule.id).run().catch(() => undefined);
+      } else {
+        await c.env.DB.prepare(
+          `INSERT INTO geo_pricing_rules
+             (id, product_id, country_group, currency, mode, price_minor, percent_off, charm_rounding, active)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(crypto.randomUUID(), productId, group, currency, mode, priceMinor, percentOff, charm, active)
+          .run().catch(() => undefined);
+      }
+      counts.geoRulesUpserted++;
+    }
+    const importRates = Array.isArray((data as { exchange_rates?: unknown }).exchange_rates)
+      ? ((data as { exchange_rates: Array<Record<string, unknown>> }).exchange_rates)
+      : [];
+    for (const rateRow of importRates.slice(0, 500)) {
+      const from = str(rateRow.from_currency, 3).toUpperCase();
+      const to = str(rateRow.to_currency, 3).toUpperCase();
+      const rate = Number(rateRow.rate);
+      if (!/^[A-Z]{3}$/.test(from) || !/^[A-Z]{3}$/.test(to) || from === to || !Number.isFinite(rate) || rate <= 0) {
+        counts.exchangeRatesSkipped++;
+        continue;
+      }
+      await c.env.DB.prepare(
+        `INSERT INTO exchange_rates (from_currency, to_currency, rate, updated_at)
+         VALUES (?, ?, ?, datetime('now'))
+         ON CONFLICT(from_currency, to_currency)
+         DO UPDATE SET rate = excluded.rate, updated_at = datetime('now')`,
+      ).bind(from, to, rate).run().catch(() => undefined);
+      counts.exchangeRatesUpserted++;
+    }
     const summary =
       `products ${counts.productsCreated} created, ${counts.productsUpdated} updated, ${counts.productsSkipped} skipped; ` +
       `coupons ${counts.couponsCreated} created, ${counts.couponsUpdated} updated, ${counts.couponsSkipped} skipped; ` +
       `testimonials ${counts.testimonialsCreated} created, ${counts.testimonialsSkipped} skipped; ` +
       `countdowns ${counts.countdownsUpserted} upserted, ${counts.countdownsSkipped} skipped; ` +
       `pages ${counts.pagesUpserted} upserted, ${counts.pagesSkipped} skipped; ` +
-      `custom pixels ${counts.customPixelsCreated} created, ${counts.customPixelsSkipped} skipped`;
+      `custom pixels ${counts.customPixelsCreated} created, ${counts.customPixelsSkipped} skipped; ` +
+      `geo rules ${counts.geoRulesUpserted} upserted, ${counts.geoRulesSkipped} skipped; ` +
+      `exchange rates ${counts.exchangeRatesUpserted} upserted, ${counts.exchangeRatesSkipped} skipped`;
     await audit(c.env, actor(c), "backup_import", summary);
     await bumpCacheVersion(c.env);
     if ((c.req.header("accept") ?? "").includes("application/json")) {

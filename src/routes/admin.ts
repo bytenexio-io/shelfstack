@@ -62,6 +62,8 @@ import { registerAdminOps } from "./admin_ops";
 import { registerAdminCustomize } from "./admin_customize";
 import { registerAdminIntegrations } from "./admin_integrations";
 import { registerAdminContent } from "./admin_content";
+import { registerAdminPricingLicenses } from "./admin_pricing_licenses";
+import { listOrderLicenseKeys, revokeOrderLicenses } from "../lib/licenses";
 import { cleanRichTextForSave, richTextField } from "../lib/richtext";
 import {
   listProductImages,
@@ -426,6 +428,11 @@ interface ProductRow {
   meta_title: string;
   meta_description: string;
   availability_text: string;
+  license_enabled: number;
+  license_seats: number;
+  license_expiry_days: number | null;
+  license_prefix: string;
+  license_auto_generate: number;
 }
 
 admin.get("/admin/products", async (c) => {
@@ -546,7 +553,7 @@ async function productForm(
         <div><label for="price">Price</label><input id="price" name="price" required value="${p ? (p.price_minor! / 100).toFixed(2) : ""}" placeholder="14.99"></div>
         <div><label for="compare_at">Compare-at price (optional)</label><input id="compare_at" name="compare_at" value="${p?.compare_at_minor ? (p.compare_at_minor / 100).toFixed(2) : ""}" placeholder="19.99"></div>
         <div><label for="currency">Currency</label><select id="currency" name="currency">
-          ${["USD", "INR", "EUR", "GBP"].map((cur) => `<option value="${cur}" ${p?.currency === cur ? "selected" : ""}>${cur}</option>`).join("")}
+          ${[...new Set([p?.currency ?? "USD", "USD", "INR", "EUR", "GBP", "AUD", "CAD", "SGD", "AED", "JPY", "CHF", "NZD", "ZAR", "BRL", "MXN", "PLN", "SEK", "NOK", "DKK", "HKD", "KRW"])].map((cur) => `<option value="${cur}" ${p?.currency === cur ? "selected" : ""}>${cur}</option>`).join("")}
         </select></div>
         <div><label for="status">Status</label><select id="status" name="status">
           ${["draft", "active", "archived"].map((s) => `<option value="${s}" ${p?.status === s ? "selected" : ""}>${s}</option>`).join("")}
@@ -582,7 +589,7 @@ async function productForm(
     </div>
     <div class="card" style="margin-top:18px">
       <h2 style="margin-top:0">Post-purchase funnel</h2>
-      <p class="muted">After payment, buyers see the upsell (one-click where the gateway saved their payment method), then the downsell if they decline, then the second upsell, then a cross-sell on the thank-you page. Offer products must be in the same currency as this product.</p>
+      <p class="muted">After payment, buyers see the upsell (one-click where the gateway saved their payment method), then the downsell if they decline, then the second upsell, then a cross-sell on the thank-you page. Offer prices follow geo/PPP pricing in the order currency (Admin - Geo pricing); offers that cannot be priced in that currency are hidden.</p>
       ${offerSelect("upsell", "Upsell", p?.upsell_product_id, p?.upsell_price_minor, p?.upsell_headline)}
       ${offerSelect("downsell", "Downsell (shown when upsell is declined)", p?.downsell_product_id, p?.downsell_price_minor, p?.downsell_headline)}
       ${offerSelect("upsell2", "Second upsell", p?.upsell2_product_id, p?.upsell2_price_minor, p?.upsell2_headline)}
@@ -622,6 +629,22 @@ async function productForm(
       <input id="meta_title" name="meta_title" value="${esc(p?.meta_title ?? "")}" maxlength="200">
       <label for="meta_description">SEO meta description (blank = start of description)</label>
       <textarea id="meta_description" name="meta_description" rows="2" maxlength="300">${esc(p?.meta_description ?? "")}</textarea>
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h2 style="margin-top:0">License keys</h2>
+      <p class="muted">When enabled, every paid order gets one license key per unit, delivered in the email and on the thank-you page. Keys come from the pool in <a href="/admin/licenses">Admin → Licenses</a> (generate/import there), or are minted automatically at purchase when auto-generate is on. Buyers activate devices via the public license API; the seat limit caps simultaneous devices. Bundles license their included license-enabled products too.</p>
+      <div style="margin:14px 0"><input type="hidden" name="_license_marker" value="1"><input type="checkbox" id="license_enabled" name="license_enabled" value="1" ${p?.license_enabled ? "checked" : ""} style="width:auto">
+      <label for="license_enabled" style="display:inline;font-weight:500;margin:0">Deliver a license key with this product</label></div>
+      <div class="grid cols2">
+        <div><label for="license_seats">Device seats per key (0 = unlimited)</label>
+        <input id="license_seats" name="license_seats" type="number" min="0" max="1000" step="1" value="${p?.license_seats ?? 1}"></div>
+        <div><label for="license_expiry_days">Key expiry in days from purchase (blank = never)</label>
+        <input id="license_expiry_days" name="license_expiry_days" type="number" min="1" step="1" value="${p?.license_expiry_days ?? ""}" placeholder="365"></div>
+        <div><label for="license_prefix">Key prefix (optional, up to 8 letters/digits)</label>
+        <input id="license_prefix" name="license_prefix" value="${esc(p?.license_prefix ?? "")}" placeholder="PRO" maxlength="12"></div>
+        <div style="align-self:end"><input type="checkbox" id="license_auto_generate" name="license_auto_generate" value="1" ${!p || p.license_auto_generate !== 0 ? "checked" : ""} style="width:auto">
+        <label for="license_auto_generate" style="display:inline;font-weight:500;margin:0">Auto-generate when pool is empty</label></div>
+      </div>
     </div>
     <div class="card" style="margin-top:18px">
       <h2 style="margin-top:0">Deliverable files</h2>
@@ -787,6 +810,20 @@ function productFieldsFromForm(form: FormData) {
     meta_title: String(form.get("meta_title") ?? "").trim().slice(0, 200),
     meta_description: String(form.get("meta_description") ?? "").trim().slice(0, 300),
     availability_text: String(form.get("availability_text") ?? "").trim().slice(0, 200),
+    // License fields default to off/1 seat when the marker is absent
+    // (older forms / programmatic creation), like section toggles.
+    license_enabled: form.has("_license_marker") && form.get("license_enabled") === "1" ? 1 : 0,
+    license_seats: (() => {
+      const n = Math.floor(Number(form.get("license_seats") ?? 1));
+      return Number.isFinite(n) && n >= 0 && n <= 1000 ? n : 1;
+    })(),
+    license_expiry_days: (() => {
+      const raw = String(form.get("license_expiry_days") ?? "").trim();
+      const n = Math.floor(Number(raw));
+      return raw && Number.isFinite(n) && n > 0 ? n : null;
+    })(),
+    license_prefix: String(form.get("license_prefix") ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8),
+    license_auto_generate: !form.has("_license_marker") || form.get("license_auto_generate") === "1" ? 1 : 0,
   };
 }
 
@@ -856,8 +893,9 @@ admin.post("/admin/products", async (c) => {
          cross_sell_product_id, cross_sell_price_minor, cross_sell_headline,
          ab_enabled, ab_headline, ab_price_minor, ab_started_at,
          template, show_benefits, show_faq, show_guarantee, show_testimonials,
-         meta_title, meta_description, availability_text)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         meta_title, meta_description, availability_text,
+         license_enabled, license_seats, license_expiry_days, license_prefix, license_auto_generate)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(id, f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
@@ -869,7 +907,8 @@ admin.post("/admin/products", async (c) => {
         f.cross_sell_product_id, f.cross_sell_price_minor, f.cross_sell_headline,
         f.ab_enabled, f.ab_headline, f.ab_price_minor, f.ab_enabled,
         f.template, f.show_benefits, f.show_faq, f.show_guarantee,
-        f.show_testimonials, f.meta_title, f.meta_description, f.availability_text)
+        f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
+        f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate)
       .run();
   } catch {
     return c.html(adminPage({ title: "New product", active: "products", body: "<p>That slug is already used by another product. Change the slug and try again.</p>" }), 400);
@@ -906,6 +945,8 @@ admin.post("/admin/products/:id", async (c) => {
          template = ?, show_benefits = ?, show_faq = ?, show_guarantee = ?,
          show_testimonials = ?, meta_title = ?, meta_description = ?,
          availability_text = ?,
+         license_enabled = ?, license_seats = ?, license_expiry_days = ?,
+         license_prefix = ?, license_auto_generate = ?,
          updated_at = datetime('now')
        WHERE id = ?`,
     )
@@ -919,7 +960,8 @@ admin.post("/admin/products/:id", async (c) => {
         f.cross_sell_product_id, f.cross_sell_price_minor, f.cross_sell_headline,
         f.ab_enabled, f.ab_headline, f.ab_price_minor, f.ab_enabled,
         f.template, f.show_benefits, f.show_faq, f.show_guarantee,
-        f.show_testimonials, f.meta_title, f.meta_description, f.availability_text, id)
+        f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
+        f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate, id)
       .run();
   } catch {
     return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>That slug is already used by another product.</p>" }), 400);
@@ -995,6 +1037,7 @@ admin.get("/admin/orders/:id", async (c) => {
   )
     .bind(order.id)
     .all<{ gateway: string; gateway_refund_id: string; amount_minor: number; currency: string; status: string; actor: string; created_at: string }>();
+  const orderLicenses = await listOrderLicenseKeys(c.env, order.id).catch(() => []);
   const refundedMinor = order.refunded_minor ?? 0;
   const refundable = order.total_minor - refundedMinor;
   const refundError = c.req.query("refund_error");
@@ -1015,6 +1058,8 @@ admin.get("/admin/orders/:id", async (c) => {
         <strong>Total:</strong> ${fmtMoney(order.total_minor, order.currency)}
         ${order.discount_minor ? `(discount ${fmtMoney(order.discount_minor, order.currency)}${order.coupon_code ? `, coupon ${esc(order.coupon_code)}` : ""})` : ""}</p>
         <p class="muted">${order.tax_minor ? `${esc(order.tax_label || "Tax")} (${order.tax_rate_percent}%${order.prices_include_tax ? ", included in prices" : ", added at checkout"}): ${fmtMoney(order.tax_minor, order.currency)} · ` : ""}Terms: ${order.terms_accepted_at ? `accepted ${esc(order.terms_accepted_at)} UTC (policy v${order.terms_policy_version ?? "?"}, hash ${esc((order.terms_policy_hash || "").slice(0, 12))}…)` : "not recorded (legacy order)"} · Analytics consent: ${order.consent_given === 1 ? "accepted" : order.consent_given === 0 ? "declined" : "unknown"}</p>
+        <p class="muted">Buyer country: ${esc(order.buyer_country || "unknown")}${order.country_group ? ` (${esc(order.country_group)})` : ""} · Pricing: ${esc(order.pricing_source || "base")}${order.pricing_rule_id ? ` · rule ${esc(order.pricing_rule_id.slice(0, 8))}…` : ""} · Currency: ${esc(order.currency)}</p>
+        ${orderLicenses.length ? `<p class="muted">License keys: ${orderLicenses.map((k) => `${esc(k.productTitle)} ••••${esc(k.last4 || "????")} (${esc(k.status)}${k.expiresAt ? `, expires ${esc(k.expiresAt.slice(0, 10))}` : ""})`).join(" · ")} — manage in <a href="/admin/licenses?q=${encodeURIComponent(order.order_number)}">Licenses</a></p>` : ""}
         <p class="muted">Gateway: ${esc(order.gateway)} · Ref: ${esc(order.ref || "—")} · UTM: ${esc([order.utm_source, order.utm_medium, order.utm_campaign].filter(Boolean).join(" / ") || "—")} · ${esc(order.created_at)}</p>
         ${order.parent_order_id ? `<p class="muted">Funnel add-on (${esc(order.funnel_step)}) of <a href="/admin/orders/${order.parent_order_id}">parent order</a>.</p>` : ""}
         ${order.variant ? `<p class="muted">A/B variant: <strong>${esc(order.variant)}</strong></p>` : ""}
@@ -1031,7 +1076,7 @@ admin.get("/admin/orders/:id", async (c) => {
         ${order.status === "paid" && refundable > 0 ? `
         <div style="margin-top:22px;border-top:1px solid #e7e5e4;padding-top:16px">
           <h2 style="font-size:17px;margin:0 0 8px">Refund via ${esc(order.gateway || "gateway")}</h2>
-          <p class="muted">Refundable remainder: <strong>${fmtMoney(refundable, order.currency)}</strong>. Leave the amount blank for a full refund. A full refund stops download links; a partial refund keeps them active.</p>
+          <p class="muted">Refundable remainder: <strong>${fmtMoney(refundable, order.currency)}</strong>. Leave the amount blank for a full refund. A full refund stops download links and revokes license keys; a partial refund keeps both active.</p>
           <form method="post" action="/admin/orders/${order.id}/refund" data-confirm="Issue this refund at the gateway? This moves real money and cannot be undone.">
             <label for="refund_amount">Refund amount (blank = full ${fmtMoney(refundable, order.currency)})</label>
             <div style="display:flex;gap:10px;max-width:480px">
@@ -1111,6 +1156,7 @@ admin.post("/admin/orders/:id/refund/mark-only", async (c) => {
       "UPDATE download_grants SET revoked_at = datetime('now') WHERE order_id = ? AND revoked_at IS NULL",
     ).bind(order.id),
   ]);
+  await revokeOrderLicenses(c.env, order.id, "order refunded (mark only)").catch(() => undefined);
   await audit(c.env, c.get("admin")?.email ?? "admin", "order_refunded_mark_only", order.order_number);
   return c.redirect(`/admin/orders/${order.id}`);
 });
@@ -1164,6 +1210,15 @@ async function customerExport(env: AppEnv["Bindings"], customerId: string, origi
   const emails = await env.DB.prepare(
     "SELECT id, to_email, subject, text_body, kind, status, provider, created_at, sent_at FROM email_outbox WHERE to_email = ? ORDER BY created_at",
   ).bind(email).all<Record<string, unknown>>();
+  const licenseAssignments = orderIds.length
+    ? await env.DB.prepare(
+        `SELECT a.product_id, a.unit_index, a.assigned_at, a.revoked_at,
+                k.key_last4, k.status, k.expires_at
+         FROM license_assignments a
+         LEFT JOIN license_keys k ON k.id = a.license_key_id
+         WHERE a.order_id IN (${orderIds.map(() => "?").join(",")})`,
+      ).bind(...orderIds).all<Record<string, unknown>>().catch(() => ({ results: [] }))
+    : { results: [] };
   const suppression = await env.DB.prepare(
     "SELECT * FROM suppressions WHERE email = ?",
   ).bind(email).first<Record<string, unknown>>();
@@ -1181,6 +1236,7 @@ async function customerExport(env: AppEnv["Bindings"], customerId: string, origi
     analytics_events_linked_to_orders: events.results,
     checkout_sessions: checkoutSessions.results,
     emails_sent: emails.results,
+    license_keys_last4_only: licenseAssignments.results,
     marketing_suppression: suppression ?? null,
     unsubscribe_url: email.endsWith("@anonymised.invalid")
       ? null
@@ -1207,6 +1263,7 @@ admin.post("/admin/customers/:id/anonymise", async (c) => {
     c.env.DB.prepare("UPDATE customers SET email = ?, name = '', stripe_customer_id = '', stripe_payment_method_id = '', paypal_vault_id = '', updated_at = datetime('now') WHERE id = ?").bind(scrubbed, customer.id),
     c.env.DB.prepare("UPDATE orders SET email = ?, stripe_customer_id = '', stripe_payment_method_id = '', paypal_vault_id = '', updated_at = datetime('now') WHERE customer_id = ? OR email = ?").bind(scrubbed, customer.id, customer.email),
     c.env.DB.prepare("UPDATE funnel_sessions SET email = ? WHERE email = ?").bind(scrubbed, customer.email),
+    c.env.DB.prepare("UPDATE license_assignments SET email = ? WHERE email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE checkout_sessions SET email = ?, updated_at = datetime('now') WHERE email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE email_outbox SET to_email = ?, subject = '[removed]', html_body = '[removed]', text_body = '[removed]' WHERE to_email = ?").bind(scrubbed, customer.email),
     c.env.DB.prepare("UPDATE email_events SET email = ?, detail_json = '{}' WHERE email = ?").bind(scrubbed, customer.email),
@@ -1232,7 +1289,7 @@ admin.get("/admin/coupons", async (c) => {
             <div><label for="code">Code</label><input id="code" name="code" required placeholder="SAVE10"></div>
             <div><label for="kind">Type</label><select id="kind" name="kind"><option value="percent">Percent off</option><option value="fixed">Fixed amount off</option></select></div>
             <div><label for="value">Value (percent, or amount like 5.00)</label><input id="value" name="value" required placeholder="10"></div>
-            <div><label for="currency">Currency (fixed only)</label><select id="currency" name="currency"><option>USD</option><option>INR</option><option>EUR</option><option>GBP</option></select></div>
+            <div><label for="currency">Currency (fixed only)</label><select id="currency" name="currency">${["USD", "INR", "EUR", "GBP", "AUD", "CAD", "SGD", "AED", "JPY", "CHF", "NZD", "ZAR", "BRL", "MXN", "PLN", "SEK", "NOK", "DKK", "HKD", "KRW"].map((cur) => `<option>${cur}</option>`).join("")}</select></div>
             <div><label for="max_redemptions">Max redemptions (blank = unlimited)</label><input id="max_redemptions" name="max_redemptions" type="number" min="1"></div>
             <div><label for="expires_at">Expires (YYYY-MM-DD, optional)</label><input id="expires_at" name="expires_at" placeholder="2027-01-31"></div>
           </div>
@@ -1337,6 +1394,17 @@ admin.get("/admin/analytics", async (c) => {
   )
     .bind(fromTs, toTs)
     .all<{ title: string; sales: number; revenue: number; currency: string }>();
+  const byCountry = await c.env.DB.prepare(
+    `SELECT COALESCE(NULLIF(buyer_country,''), '(unknown)') AS country,
+       COALESCE(NULLIF(country_group,''), 'UNKNOWN') AS country_group,
+       COUNT(*) AS orders, SUM(total_minor) AS revenue, currency
+     FROM orders WHERE status = 'paid'
+       AND COALESCE(paid_at, created_at) >= ? AND COALESCE(paid_at, created_at) <= ?
+     GROUP BY country, country_group, currency ORDER BY revenue DESC LIMIT 40`,
+  )
+    .bind(fromTs, toTs)
+    .all<{ country: string; country_group: string; orders: number; revenue: number; currency: string }>()
+    .catch(() => ({ results: [] as Array<{ country: string; country_group: string; orders: number; revenue: number; currency: string }> }));
   const bumpStats = await c.env.DB.prepare(
     `SELECT
        (SELECT COUNT(*) FROM events WHERE event_type = 'bump_shown' AND created_at >= ? AND created_at <= ?) AS shown,
@@ -1472,6 +1540,11 @@ admin.get("/admin/analytics", async (c) => {
         ${abRows.length ? `<table><tr><th scope="col">Product</th><th scope="col">Variant</th><th scope="col">Views</th><th scope="col">Checkouts</th><th scope="col">Purchases</th><th scope="col">Revenue</th><th scope="col">Conversion</th></tr>${abRows.join("")}</table>
         <p class="muted">Promote a winner or stop an experiment on the product edit page.</p>` : '<p class="muted">No A/B tests yet. Enable one on a product edit page.</p>'}
       </div>
+      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Revenue by country</h2>
+        <p class="muted">Buyer country recorded at checkout (Cloudflare geo). Orders before geo pricing, or with no geo signal, show as (unknown). Configure regional prices in <a href="/admin/pricing">Geo pricing</a>.</p>
+        <table><tr><th scope="col">Country</th><th scope="col">Group</th><th scope="col">Orders</th><th scope="col">Revenue</th></tr>
+        ${byCountry.results.map((r) => `<tr><td>${esc(r.country)}</td><td>${esc(r.country_group)}</td><td>${r.orders}</td><td>${fmtMoney(r.revenue, r.currency)}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">No paid orders in this range.</td></tr>'}
+        </table></div>
       <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Top products</h2>
         <table><tr><th scope="col">Product</th><th scope="col">Sales</th><th scope="col">Revenue</th></tr>
         ${topProducts.results.map((t) => `<tr><td>${esc(t.title)}</td><td>${t.sales}</td><td>${fmtMoney(t.revenue, t.currency)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">No sales yet.</td></tr>'}
@@ -1911,3 +1984,4 @@ registerAdminOps(admin);
 registerAdminCustomize(admin);
 registerAdminIntegrations(admin);
 registerAdminContent(admin);
+registerAdminPricingLicenses(admin);

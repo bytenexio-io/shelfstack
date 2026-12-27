@@ -12,8 +12,13 @@
 // charge in one click; the TEST gateway simulates it. Razorpay,
 // PhonePe, and saved-instrument misses fall back to a prefilled
 // second checkout for the child order, still linked to the parent.
-// Offers must be in the same currency as the parent order; mismatched
-// or inactive offers are skipped rather than charged wrong.
+// Offers are priced in the parent order's currency: the configured
+// offer price (in the offer product's base currency) goes through the
+// same geo resolution as a normal purchase, with the parent order's
+// country and currency forced, so a PPP buyer sees PPP funnel prices
+// and a currency switcher buyer sees converted ones. Offers that
+// cannot be priced in the order currency (no rule, no exchange rate)
+// or are inactive are skipped rather than charged wrong.
 
 import {
   Env,
@@ -31,6 +36,12 @@ import {
   stripeCreateCheckoutSession,
 } from "./stripe";
 import { phonepeCreatePayment } from "./phonepe";
+import {
+  CountryGroup,
+  GeoContext,
+  getGeoSettings,
+  resolvePrice,
+} from "./geo";
 
 export type FunnelStep = "upsell" | "downsell" | "upsell2" | "cross_sell";
 
@@ -63,6 +74,8 @@ export interface FunnelOffer {
   product: FunnelProduct;
   priceMinor: number;
   headline: string;
+  pricingRuleId?: string | null;
+  pricingSource?: string;
 }
 
 export interface FunnelSession {
@@ -100,6 +113,10 @@ export interface ParentOrder {
   stripe_customer_id: string;
   stripe_payment_method_id: string;
   paypal_vault_id: string;
+  buyer_country?: string;
+  country_group?: string;
+  pricing_rule_id?: string | null;
+  pricing_source?: string;
 }
 
 const STEP_COLUMNS: Record<FunnelStep, string> = {
@@ -139,7 +156,15 @@ export async function resolveOffers(
   env: Env,
   root: FunnelProduct,
   currency: string,
+  geo?: { country: string; group: CountryGroup },
 ): Promise<Partial<Record<FunnelStep, FunnelOffer>>> {
+  const settings = await getGeoSettings(env);
+  const geoCtx: GeoContext = {
+    country: geo?.country ?? "",
+    group: geo?.group ?? "UNKNOWN",
+    chosenCurrency: "",
+    source: geo?.country ? "cf" : "unknown",
+  };
   const defs: Array<{
     step: FunnelStep;
     productId: string | null;
@@ -156,12 +181,20 @@ export async function resolveOffers(
     if (!def.productId || def.productId === root.id) continue;
     const product = await loadProduct(env, def.productId);
     if (!product || product.status !== "active") continue;
-    if (product.currency !== currency) continue;
+    const configured = def.price ?? product.price_minor;
+    // Same-currency fast path keeps pre-geo behaviour byte-identical
+    // when no rule applies to this buyer; resolvePrice decides.
+    const resolved = await resolvePrice(env, settings, geoCtx, product, configured, {
+      forceCurrency: currency,
+    });
+    if (resolved.priceMinor < 0 || resolved.currency !== currency) continue;
     out[def.step] = {
       step: def.step,
       product,
-      priceMinor: def.price ?? product.price_minor,
+      priceMinor: resolved.priceMinor,
       headline: def.headline.trim(),
+      pricingRuleId: resolved.ruleId,
+      pricingSource: resolved.source,
     };
   }
   // A downsell only makes sense after an upsell decline.
@@ -272,7 +305,10 @@ export async function ensureFunnelSession(
   if (existing) return existing;
   const root = await rootProductForOrder(env, parent.id);
   if (!root) return null;
-  const offers = await resolveOffers(env, root, parent.currency);
+  const offers = await resolveOffers(env, root, parent.currency, {
+    country: parent.buyer_country ?? "",
+    group: (parent.country_group || "UNKNOWN") as CountryGroup,
+  });
   if (!hasFunnelOffers(offers)) return null;
   const hoursRaw = Number(await getSetting(env, "funnel_link_hours"));
   const hours = Number.isFinite(hoursRaw) && hoursRaw > 0 ? hoursRaw : 72;
@@ -317,7 +353,10 @@ export async function postPaymentUrl(
       ? await loadProduct(env, session.root_product_id)
       : null;
     if (root) {
-      const offers = await resolveOffers(env, root, order.currency);
+      const offers = await resolveOffers(env, root, order.currency, {
+        country: order.buyer_country ?? "",
+        group: (order.country_group || "UNKNOWN") as CountryGroup,
+      });
       if (nextStep(session, offers) !== "thank_you") {
         return funnelUrl(env, origin, session);
       }
@@ -441,8 +480,9 @@ export async function createChildOrder(
            prices_include_tax, terms_accepted_at, terms_policy_version,
            terms_policy_hash, consent_given, gateway, ref, utm_source, utm_medium,
            utm_campaign, parent_order_id, funnel_step,
-           stripe_customer_id, stripe_payment_method_id, paypal_vault_id)
-         VALUES (?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           stripe_customer_id, stripe_payment_method_id, paypal_vault_id,
+           buyer_country, country_group, pricing_rule_id, pricing_source)
+         VALUES (?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         orderId,
         orderNumber,
@@ -468,6 +508,10 @@ export async function createChildOrder(
         parent.stripe_customer_id ?? "",
         parent.stripe_payment_method_id ?? "",
         parent.paypal_vault_id ?? "",
+        parent.buyer_country ?? "",
+        parent.country_group ?? "",
+        offer.pricingRuleId ?? null,
+        offer.pricingSource ?? "base",
       ),
       env.DB.prepare(
         "INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump) VALUES (?, ?, ?, ?, ?, 0)",
