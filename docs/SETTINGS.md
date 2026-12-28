@@ -845,3 +845,87 @@ max 5 attempts; the delivery log shows status, HTTP code, attempts and
 error, with replay (same event id, fresh attempt budget) and a test
 ping that works while a subscription is disabled. Payloads never
 contain secrets, gateway payment IDs, download tokens or license keys.
+
+## Promotions (Admin → Promotions)
+
+One discount engine for automatic offers and codes. Templates:
+percent code, spend tiers, payment offer. The builder is
+When (conditions) / Then (discount) / Limits / Stacking.
+
+- Evaluation order is fixed and server-side: geo/PPP price, then
+  automatic rules, then the buyer's code, then gateway/payment
+  offers last. Inside a stage: priority (lower first), then more
+  specific rules, then id. Tax is computed on the discounted amount.
+- Stacking: **stackable** compounds on the remaining balance;
+  **exclusive** applies and blocks lower rules in its scope;
+  **best of** compares rules in its scope against the same starting
+  balance and applies only the largest. Scope is the stack group,
+  or the stage (automatic/code/gateway) when no group is named — so
+  a coupon does not block a payment offer unless you group them.
+- Conditions: products, exclude bump, minimum eligible subtotal
+  (pre-discount, per currency), currency, country / country group,
+  gateway, payment instrument, first paid order, new/returning
+  customer, email domain. Schedule start/end are UTC.
+- Actions: percent off, fixed amount per currency (never
+  FX-converted — configure each currency you sell in), spend tiers
+  (`USD 50 10%`, `USD 100 fixed 15` per line; highest qualifying
+  tier wins), maximum discount cap, minimum remaining payable.
+- Limits: total and per-email redemptions are reserved atomically
+  at checkout for 30 minutes, so concurrent buyers cannot oversell
+  a limited offer. Reservations release on failure/abandonment/
+  expiry and redeem on payment. TEST orders never consume limits.
+- Payment offers: gateway-level rules (for example 5% via
+  Razorpay) work because the order is bound to that gateway.
+  Instrument rules (UPI vs card inside one gateway) cannot be
+  enforced yet — the gateway session is not restricted to one
+  instrument — so they save with a warning and do not apply. Do not
+  advertise an instrument discount until enforcement exists.
+- Quotes carry a signed fingerprint; if prices or rules change
+  between quote and checkout, the buyer is asked to review the new
+  total instead of being silently charged a different amount.
+  Invalid codes always show one generic error, and repeated failed
+  code attempts are throttled.
+- Legacy coupons (Admin → Coupons, REST API, backup import,
+  exit-intent, demo `DEMO10`) are exclusive code promotions in this
+  engine and keep working unchanged. Applied discounts snapshot
+  onto the order (Admin → Orders → order detail).
+- The simulator (Admin → Promotions → Simulator) runs the exact
+  checkout pipeline for a product/code/gateway/country/email and
+  explains every applied and rejected rule. Use it before
+  activating a rule; 100%-off and exclusive-conflict warnings also
+  show on the promotions list.
+
+## Light inventory (Admin → Inventory, per product)
+
+Opt-in per product (Products → edit → Inventory). No locations,
+variants, purchase orders or POS.
+
+- Fields: SKU (unique, case-insensitive), GTIN/UPC/EAN (8/12/13/14
+  digits with a valid check digit, unique), track stock, stock on
+  hand, low-stock threshold, allow backorders, show available count
+  on the product page (off by default; the count is only shown when
+  you enable it).
+- Available = on hand − reserved. Checkout reserves tracked stock
+  for 30 minutes before the gateway session; if any item cannot be
+  reserved the buyer gets a sold-out answer and no payment is
+  created. Payment commits the reservation (on hand and reserved
+  both drop); failure, cancellation or expiry releases it (cron +
+  lazy sweep on quote). A late payment after expiry re-reserves if
+  stock allows, otherwise the order is flagged
+  `paid_needs_attention` in Admin → Ops instead of silently
+  fulfilling. Bumps and funnel offers reserve independently.
+  Bundles reserve the bundle product itself in v1.
+- Every stock change appends to the movement ledger (Admin →
+  Inventory → Recent stock movements) with a reason; manual
+  adjustments there (or in the product editor) write a movement too.
+- Low stock: when available crosses down to the threshold you get
+  one dashboard alert and one email; restocking above the threshold
+  re-arms the alert for the next crossing.
+- Sold out (tracked, zero available, no backorders): the product
+  page disables purchase, shows "Sold out", and structured data
+  reports `OutOfStock` with SKU/GTIN. Backorder products keep
+  selling at zero available.
+- Refunds do not release a promotion redemption (a refunded buyer
+  cannot reuse a limited code) and do not auto-restock inventory;
+  restock manually in Admin → Inventory with a reason when the item
+  is back and resellable, which writes the movement ledger entry.

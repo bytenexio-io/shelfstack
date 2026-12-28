@@ -40,6 +40,8 @@ import { runAbandonedRecovery } from "./lib/abandoned";
 import { runLeadSequences } from "./lib/leads";
 import { getIntegrations, integrationCspExtras } from "./lib/integrations";
 import { runAnalyticsRollup } from "./lib/analytics";
+import { expirePromotionReservations } from "./lib/promotions";
+import { expireStockReservations } from "./lib/inventory";
 import { store } from "./routes/store";
 import { admin } from "./routes/admin";
 import { apiV1 } from "./routes/api_v1";
@@ -850,6 +852,11 @@ export default {
       await runLeadSequences(env, "").catch(() => undefined);
       await runAnalyticsRollup(env).catch(() => undefined);
       await runWatermarkSweep(env).catch(() => undefined);
+      // Discount/inventory reservation expiry (also swept lazily on
+      // quote): release limited-promotion slots and tracked stock
+      // held by orders that never paid within the 30-minute TTL.
+      await expirePromotionReservations(env).catch(() => undefined);
+      await expireStockReservations(env).catch(() => undefined);
       // Update check: KV-cached, so this hits GitHub at most daily.
       await checkForUpdate(env).catch(() => undefined);
     } catch (err) {

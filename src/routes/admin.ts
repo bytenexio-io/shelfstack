@@ -70,6 +70,9 @@ import { registerAdminPricingLicenses } from "./admin_pricing_licenses";
 import { registerAdminLeads } from "./admin_leads";
 import { registerAdminWatermarkUpdates } from "./admin_watermark";
 import { registerAdminDeveloper } from "./admin_developer";
+import { registerAdminPromotions } from "./admin_promotions";
+import { syncCouponPromotion } from "../lib/promotions";
+import { lowStockProducts, validGtin, normaliseSku, adjustStock } from "../lib/inventory";
 import { emitOrderRefunded } from "../lib/outbound";
 import {
   DEFAULT_WATERMARK_TEMPLATE,
@@ -918,7 +921,9 @@ admin.get("/admin", async (c) => {
 
   const allTimeTotal = revenue.results.find((r) => r.currency === currency)?.total ?? 0;
   const keptEstimate = Math.round(allTimeTotal * 0.05);
+  const lowStock = await lowStockProducts(c.env).catch(() => []);
   const exceptions = [
+    lowStock.length ? `<div class="exception-banner" role="alert">${icon("alert", 20)}<div><strong>Low stock:</strong> ${lowStock.map((prod) => `${esc(prod.title)} (${prod.available} available)`).join(", ")}. <a href="/admin/inventory">Manage inventory</a>.</div></div>` : "",
     testMode ? `<div class="exception-banner" role="note">${icon("alert", 20)}<div><strong>TEST MODE is on.</strong> Checkout uses the simulated TEST gateway — no real money moves. Turn it off in <a href="/admin/settings#store">Settings → Store</a> before selling for real.</div></div>` : "",
     !anyGateway && !testMode ? `<div class="exception-banner" role="note">${icon("alert", 20)}<div><strong>No payment gateway is configured.</strong> Buyers cannot pay yet. <a href="/admin/settings#payments">Connect PayPal, Razorpay, Stripe or PhonePe</a>.</div></div>` : "",
     !emailOk ? `<div class="exception-banner" role="note">${icon("mail", 20)}<div><strong>Email delivery is not set up.</strong> Buyers receive download links by email. <a href="/admin/settings#email">Connect ZeptoMail or SMTP</a>.</div></div>` : "",
@@ -1104,6 +1109,14 @@ interface ProductRow {
   lead_stop_mode: string;
   lead_related_product_id: string | null;
   pdf_watermark_enabled: number;
+  sku: string | null;
+  gtin: string | null;
+  track_stock: number;
+  stock_on_hand: number;
+  stock_reserved: number;
+  low_stock_threshold: number | null;
+  allow_backorder: number;
+  show_available_stock: number;
 }
 
 admin.get("/admin/products", async (c) => {
@@ -1269,6 +1282,27 @@ async function productForm(
         </select></div>
       </div>
     </div>
+    <details class="adv" ${p?.track_stock ? "open" : ""}><summary>Inventory ${p?.track_stock ? `<span class="badge">${Math.max(0, (p.stock_on_hand ?? 0) - (p.stock_reserved ?? 0))} available</span>` : `<span class="badge grey">Untracked</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+      <p class="muted">Opt-in light inventory: no locations or variants. Checkout reserves tracked stock for 30 minutes before payment; payment commits it, failure or expiry releases it. Sold-out products disable purchase and show OutOfStock in structured data. Manage levels and see the movement ledger in <a href="/admin/inventory">Admin → Inventory</a>.</p>
+      <div style="margin:14px 0"><input type="hidden" name="_inventory_marker" value="1"><input type="checkbox" id="track_stock" name="track_stock" value="1" ${p?.track_stock ? "checked" : ""} style="width:auto">
+      <label for="track_stock" style="display:inline;font-weight:500;margin:0">Track stock for this product</label></div>
+      <div class="grid cols2">
+        <div><label for="sku">SKU (unique, optional)</label>
+        <input id="sku" name="sku" value="${esc(p?.sku ?? "")}" placeholder="BOOK-001" maxlength="64"></div>
+        <div><label for="gtin">GTIN / UPC / EAN (8/12/13/14 digits, optional)</label>
+        <input id="gtin" name="gtin" value="${esc(p?.gtin ?? "")}" placeholder="9781234567897" inputmode="numeric" maxlength="14"></div>
+        <div><label for="stock_on_hand">Stock on hand</label>
+        <input id="stock_on_hand" name="stock_on_hand" type="number" step="1" value="${p?.stock_on_hand ?? 0}">
+        <p class="field-hint">Reserved now: ${p?.stock_reserved ?? 0}. Changing on hand writes a stock movement.</p></div>
+        <div><label for="low_stock_threshold">Low-stock threshold (blank = no alert)</label>
+        <input id="low_stock_threshold" name="low_stock_threshold" type="number" min="0" step="1" value="${p?.low_stock_threshold ?? ""}" placeholder="5"></div>
+      </div>
+      <div style="margin:10px 0"><input type="checkbox" id="allow_backorder" name="allow_backorder" value="1" ${p?.allow_backorder ? "checked" : ""} style="width:auto">
+      <label for="allow_backorder" style="display:inline;font-weight:500;margin:0">Allow backorders (keep selling at zero available)</label></div>
+      <div style="margin:10px 0"><input type="checkbox" id="show_available_stock" name="show_available_stock" value="1" ${p?.show_available_stock ? "checked" : ""} style="width:auto">
+      <label for="show_available_stock" style="display:inline;font-weight:500;margin:0">Show available count on the product page</label></div>
+    </div>
+    </details>
     <div class="card" style="margin-top:18px">
       <div class="card-head"><h2>Media</h2><span class="badge grey">${galleryImages.length} image${galleryImages.length === 1 ? "" : "s"}</span></div>
       <label for="image">Product images (upload one or more; compressed and resized in your browser, responsive variants generated)</label>
@@ -1616,6 +1650,22 @@ function productFieldsFromForm(form: FormData) {
     license_prefix: String(form.get("license_prefix") ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8),
     license_auto_generate: !form.has("_license_marker") || form.get("license_auto_generate") === "1" ? 1 : 0,
     pdf_watermark_enabled: form.has("_watermark_marker") && form.get("pdf_watermark_enabled") === "1" ? 1 : 0,
+    // Inventory defaults to untracked when the marker is absent
+    // (older forms / programmatic creation).
+    sku: normaliseSku(String(form.get("sku") ?? "")) || null,
+    gtin: String(form.get("gtin") ?? "").trim() || null,
+    track_stock: form.has("_inventory_marker") && form.get("track_stock") === "1" ? 1 : 0,
+    stock_on_hand: (() => {
+      const n = Math.floor(Number(form.get("stock_on_hand") ?? 0));
+      return Number.isFinite(n) ? n : 0;
+    })(),
+    low_stock_threshold: (() => {
+      const raw = String(form.get("low_stock_threshold") ?? "").trim();
+      const n = Math.floor(Number(raw));
+      return raw && Number.isFinite(n) && n >= 0 ? n : null;
+    })(),
+    allow_backorder: form.has("_inventory_marker") && form.get("allow_backorder") === "1" ? 1 : 0,
+    show_available_stock: form.has("_inventory_marker") && form.get("show_available_stock") === "1" ? 1 : 0,
   };
 }
 
@@ -1663,6 +1713,31 @@ async function validateBundle(
   return null;
 }
 
+// SKU (case-insensitive) and GTIN (check digit) validation for the
+// product editor; uniqueness is also enforced by partial indexes.
+async function validateInventoryFields(
+  env: AppEnv["Bindings"],
+  productId: string | null,
+  f: { sku: string | null; gtin: string | null },
+): Promise<string | null> {
+  if (f.gtin && !validGtin(f.gtin)) {
+    return "GTIN must be 8, 12, 13 or 14 digits with a valid check digit.";
+  }
+  if (f.sku) {
+    const clash = await env.DB.prepare(
+      "SELECT title FROM products WHERE LOWER(sku) = LOWER(?) AND id != ?",
+    ).bind(f.sku, productId ?? "").first<{ title: string }>().catch(() => null);
+    if (clash) return `SKU "${f.sku}" is already used by "${clash.title}".`;
+  }
+  if (f.gtin) {
+    const clash = await env.DB.prepare(
+      "SELECT title FROM products WHERE gtin = ? AND id != ?",
+    ).bind(f.gtin, productId ?? "").first<{ title: string }>().catch(() => null);
+    if (clash) return `GTIN ${f.gtin} is already used by "${clash.title}".`;
+  }
+  return null;
+}
+
 admin.post("/admin/products", async (c) => {
   const form = await c.req.formData();
   const f = productFieldsFromForm(form);
@@ -1672,6 +1747,10 @@ admin.post("/admin/products", async (c) => {
   const bundleError = await validateBundle(c.env, null, f.product_type, f.bundle_product_ids);
   if (bundleError) {
     return c.html(adminPage({ title: "New product", active: "products", body: `<p role="alert">${esc(bundleError)}</p><p><a class="btn" href="/admin/products/new">Back</a></p>` }), 400);
+  }
+  const inventoryError = await validateInventoryFields(c.env, null, f);
+  if (inventoryError) {
+    return c.html(adminPage({ title: "New product", active: "products", body: `<p role="alert">${esc(inventoryError)}</p><p><a class="btn" href="/admin/products/new">Back</a></p>` }), 400);
   }
   const id = crypto.randomUUID();
   try {
@@ -1688,8 +1767,9 @@ admin.post("/admin/products", async (c) => {
          meta_title, meta_description, availability_text,
          license_enabled, license_seats, license_expiry_days, license_prefix, license_auto_generate,
          lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode, lead_related_product_id,
-         pdf_watermark_enabled)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         pdf_watermark_enabled,
+         sku, gtin, track_stock, stock_on_hand, low_stock_threshold, allow_backorder, show_available_stock)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(id, f.slug, f.title, f.description, f.benefits, f.faq_json, f.guarantee_text,
         f.price_minor, f.compare_at_minor, f.currency, f.status, f.bump_product_id,
@@ -1704,10 +1784,18 @@ admin.post("/admin/products", async (c) => {
         f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
         f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate,
         f.product_type === "lead_magnet" ? 1 : 0, f.lead_headline, f.lead_button_text,
-        f.lead_stop_mode, f.lead_related_product_id, f.pdf_watermark_enabled)
+        f.lead_stop_mode, f.lead_related_product_id, f.pdf_watermark_enabled,
+        f.sku, f.gtin, f.track_stock, f.stock_on_hand, f.low_stock_threshold,
+        f.allow_backorder, f.show_available_stock)
       .run();
   } catch {
-    return c.html(adminPage({ title: "New product", active: "products", body: "<p>That slug is already used by another product. Change the slug and try again.</p>" }), 400);
+    return c.html(adminPage({ title: "New product", active: "products", body: "<p>That slug, SKU or GTIN is already used by another product. Change it and try again.</p>" }), 400);
+  }
+  if (f.track_stock) {
+    await adjustStock(c.env, id, {
+      setOnHand: f.stock_on_hand, reason: "initial stock",
+      actor: c.get("admin")?.email ?? "admin",
+    }).catch(() => undefined);
   }
   await saveProductUploads(c.env, id, form);
   await audit(c.env, c.get("admin")?.email ?? "admin", "product_created", f.slug);
@@ -1726,6 +1814,13 @@ admin.post("/admin/products/:id", async (c) => {
   if (bundleError) {
     return c.html(adminPage({ title: "Edit product", active: "products", body: `<p role="alert">${esc(bundleError)}</p><p><a class="btn" href="/admin/products/${id}">Back</a></p>` }), 400);
   }
+  const inventoryError = await validateInventoryFields(c.env, id, f);
+  if (inventoryError) {
+    return c.html(adminPage({ title: "Edit product", active: "products", body: `<p role="alert">${esc(inventoryError)}</p><p><a class="btn" href="/admin/products/${id}">Back</a></p>` }), 400);
+  }
+  const beforeStock = await c.env.DB.prepare(
+    "SELECT stock_on_hand FROM products WHERE id = ?",
+  ).bind(id).first<{ stock_on_hand: number }>().catch(() => null);
   try {
     await c.env.DB.prepare(
       `UPDATE products SET slug = ?, title = ?, description = ?, benefits = ?, faq_json = ?,
@@ -1746,6 +1841,8 @@ admin.post("/admin/products/:id", async (c) => {
          lead_magnet_enabled = ?, lead_headline = ?, lead_button_text = ?,
          lead_stop_mode = ?, lead_related_product_id = ?,
          pdf_watermark_enabled = ?,
+         sku = ?, gtin = ?, track_stock = ?, low_stock_threshold = ?,
+         allow_backorder = ?, show_available_stock = ?,
          updated_at = datetime('now')
        WHERE id = ?`,
     )
@@ -1762,10 +1859,23 @@ admin.post("/admin/products/:id", async (c) => {
         f.show_testimonials, f.meta_title, f.meta_description, f.availability_text,
         f.license_enabled, f.license_seats, f.license_expiry_days, f.license_prefix, f.license_auto_generate,
         f.product_type === "lead_magnet" ? 1 : 0, f.lead_headline, f.lead_button_text,
-        f.lead_stop_mode, f.lead_related_product_id, f.pdf_watermark_enabled, id)
+        f.lead_stop_mode, f.lead_related_product_id, f.pdf_watermark_enabled,
+        f.sku, f.gtin, f.track_stock, f.low_stock_threshold,
+        f.allow_backorder, f.show_available_stock, id)
       .run();
   } catch {
-    return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>That slug is already used by another product.</p>" }), 400);
+    return c.html(adminPage({ title: "Edit product", active: "products", body: "<p>That slug, SKU or GTIN is already used by another product.</p>" }), 400);
+  }
+  if (beforeStock && beforeStock.stock_on_hand !== f.stock_on_hand) {
+    await adjustStock(c.env, id, {
+      setOnHand: f.stock_on_hand, reason: "product editor",
+      actor: c.get("admin")?.email ?? "admin",
+    }).catch(() => undefined);
+    if (!f.track_stock) {
+      // adjustStock opts the product in; respect the editor toggle.
+      await c.env.DB.prepare("UPDATE products SET track_stock = 0 WHERE id = ?")
+        .bind(id).run().catch(() => undefined);
+    }
   }
   await saveProductUploads(c.env, id, form);
   await audit(c.env, c.get("admin")?.email ?? "admin", "product_updated", f.slug);
@@ -1873,6 +1983,10 @@ admin.get("/admin/orders/:id", async (c) => {
   )
     .bind(order.id)
     .all<{ gateway: string; gateway_refund_id: string; amount_minor: number; currency: string; status: string; actor: string; created_at: string }>();
+  const orderDiscounts = await c.env.DB.prepare(
+    "SELECT name_snapshot, code_snapshot, stage, amount_minor, currency FROM order_discounts WHERE order_id = ? ORDER BY created_at, rowid",
+  ).bind(order.id).all<{ name_snapshot: string; code_snapshot: string; stage: string; amount_minor: number; currency: string }>()
+    .catch(() => ({ results: [] as never[] }));
   const orderLicenses = await listOrderLicenseKeys(c.env, order.id).catch(() => []);
   const orderWatermarks = await listOrderWatermarks(c.env, order.id).catch(() => []);
   const refundedMinor = order.refunded_minor ?? 0;
@@ -1897,6 +2011,7 @@ admin.get("/admin/orders/:id", async (c) => {
         <p class="muted">${order.tax_minor ? `${esc(order.tax_label || "Tax")} (${order.tax_rate_percent}%${order.prices_include_tax ? ", included in prices" : ", added at checkout"}): ${fmtMoney(order.tax_minor, order.currency)} · ` : ""}Terms: ${order.terms_accepted_at ? `accepted ${esc(order.terms_accepted_at)} UTC (policy v${order.terms_policy_version ?? "?"}, hash ${esc((order.terms_policy_hash || "").slice(0, 12))}…)` : "not recorded (legacy order)"} · Analytics consent: ${order.consent_given === 1 ? "accepted" : order.consent_given === 0 ? "declined" : "unknown"}</p>
         <p class="muted">Buyer country: ${esc(order.buyer_country || "unknown")}${order.country_group ? ` (${esc(order.country_group)})` : ""} · Pricing: ${esc(order.pricing_source || "base")}${order.pricing_rule_id ? ` · rule ${esc(order.pricing_rule_id.slice(0, 8))}…` : ""} · Currency: ${esc(order.currency)}</p>
         ${orderLicenses.length ? `<p class="muted">License keys: ${orderLicenses.map((k) => `${esc(k.productTitle)} ••••${esc(k.last4 || "????")} (${esc(k.status)}${k.expiresAt ? `, expires ${esc(k.expiresAt.slice(0, 10))}` : ""})`).join(" · ")} — manage in <a href="/admin/licenses?q=${encodeURIComponent(order.order_number)}">Licenses</a></p>` : ""}
+        ${orderDiscounts.results.length ? `<p class="muted">Discounts applied: ${orderDiscounts.results.map((d) => `${esc(d.name_snapshot)}${d.code_snapshot ? ` (${esc(d.code_snapshot)})` : ""} [${esc(d.stage)}] -${fmtMoney(d.amount_minor, d.currency)}`).join(" · ")}</p>` : ""}
         ${order.needs_attention ? `<p class="flash error" role="alert">Needs attention: ${esc(order.needs_attention_reason || "flagged by the system")}</p>` : ""}
         <p class="muted">Gateway: ${order.gateway === "test" ? "TEST (simulated, excluded from revenue)" : esc(order.gateway)} · Ref: ${esc(order.ref || "—")} · UTM: ${esc([order.utm_source, order.utm_medium, order.utm_campaign].filter(Boolean).join(" / ") || "—")} · ${esc(order.created_at)}</p>
         ${order.parent_order_id ? `<p class="muted">Funnel add-on (${esc(order.funnel_step)}) of <a href="/admin/orders/${order.parent_order_id}">parent order</a>.</p>` : ""}
@@ -2163,7 +2278,7 @@ admin.get("/admin/coupons", async (c) => {
     adminPage({
       title: "Coupons",
       active: "coupons",
-      body: `<div class="card"><h2 style="margin-top:0">New coupon</h2>
+      body: `<p class="muted">Coupons are exclusive discount-code rules in the <a href="/admin/promotions">Promotions</a> engine — automatic offers, spend tiers, payment offers, stacking and limits live there.</p><div class="card"><h2 style="margin-top:0">New coupon</h2>
         <form method="post" action="/admin/coupons">
           <div class="grid cols2">
             <div><label for="code">Code</label><input id="code" name="code" required placeholder="SAVE10"></div>
@@ -2194,12 +2309,13 @@ admin.post("/admin/coupons", async (c) => {
   const maxRaw = String(form.get("max_redemptions") ?? "").trim();
   const expiresRaw = String(form.get("expires_at") ?? "").trim();
   if (!code || !value || value <= 0) return c.redirect("/admin/coupons");
+  const couponId = crypto.randomUUID();
   await c.env.DB.prepare(
     `INSERT OR IGNORE INTO coupons (id, code, kind, value, currency, max_redemptions, expires_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
-      crypto.randomUUID(),
+      couponId,
       code,
       kind,
       value,
@@ -2990,3 +3106,4 @@ registerAdminPricingLicenses(admin);
 registerAdminLeads(admin);
 registerAdminWatermarkUpdates(admin);
 registerAdminDeveloper(admin);
+registerAdminPromotions(admin);

@@ -34,6 +34,8 @@ import {
 import { convertLeadsForOrder } from "./leads";
 import { ensureWatermarkJobs } from "./watermark";
 import { emitOrderEvent } from "./outbound";
+import { redeemOrderPromotions } from "./promotions";
+import { commitStock } from "./inventory";
 import {
   ensureFunnelSession,
   funnelUrl,
@@ -682,6 +684,26 @@ export async function completeOrder(
     return { alreadyPaid: false, order: fresh ?? order, mismatch: reason };
   }
 
+  // Discount + inventory settlement (v0.13.0): redeem reserved
+  // promotions (TEST orders release instead, never consuming
+  // limits) and commit reserved stock. Late payment after a
+  // reservation expired re-claims when possible; when limits/stock
+  // are gone the order is flagged paid_needs_attention for the
+  // owner instead of silently fulfilling.
+  const promoSettlement = await redeemOrderPromotions(env, order.id, {
+    isTestOrder: gateway === "test",
+  }).catch(() => ({ needsAttention: "" }));
+  const stockSettlement = await commitStock(env, order.id).catch(
+    () => ({ needsAttention: "" }),
+  );
+  const settlementAttention =
+    promoSettlement.needsAttention || stockSettlement.needsAttention;
+  if (settlementAttention) {
+    await flagNeedsAttention(env, order.id, settlementAttention).catch(
+      () => undefined,
+    );
+  }
+
   // Customer upsert + totals. TEST-gateway orders are segregated:
   // they never touch customer spend totals, coupon redemptions,
   // purchase analytics or server-side ad events.
@@ -717,11 +739,24 @@ export async function completeOrder(
   await saveInstrumentIds(env, order, saved);
 
   if (order.coupon_code && !isTestOrder) {
-    await env.DB.prepare(
-      "UPDATE coupons SET redemptions = redemptions + 1 WHERE code = ?",
+    // Migrated coupons are counted by redeemOrderPromotions (which
+    // mirrors into coupons.redemptions). This fallback covers
+    // orders created before migration 0013 that have no redemption
+    // rows, so their coupon still counts exactly once.
+    const redemptionRows = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM promotion_redemptions WHERE order_id = ?",
     )
-      .bind(order.coupon_code)
-      .run();
+      .bind(order.id)
+      .first<{ n: number }>()
+      .catch(() => null);
+    if (!redemptionRows || redemptionRows.n === 0) {
+      await env.DB.prepare(
+        "UPDATE coupons SET redemptions = redemptions + 1 WHERE code = ?",
+      )
+        .bind(order.coupon_code)
+        .run()
+        .catch(() => undefined);
+    }
   }
   if (order.checkout_session_id) {
     await env.DB.prepare(

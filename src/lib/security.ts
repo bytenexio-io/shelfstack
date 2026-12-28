@@ -147,6 +147,9 @@ export const RATE_LIMITS = {
   login: { limit: 30, windowSeconds: 900 },
   checkoutCreate: { limit: 20, windowSeconds: 600 },
   checkoutQuote: { limit: 120, windowSeconds: 600 },
+  // Failed discount-code attempts only (counted on rejection), so
+  // guessing codes throttles fast without punishing normal quotes.
+  couponAttempt: { limit: 10, windowSeconds: 600 },
   events: { limit: 120, windowSeconds: 60 },
   download: { limit: 60, windowSeconds: 3600 },
   unsubscribe: { limit: 20, windowSeconds: 3600 },

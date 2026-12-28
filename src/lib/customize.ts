@@ -858,6 +858,8 @@ export function productJsonLd(opts: {
   url: string;
   imageUrl?: string;
   sku: string;
+  gtin?: string;
+  availability?: "InStock" | "OutOfStock" | "PreOrder";
   priceMinor: number;
   currency: string;
   rating: RatingSummary;
@@ -875,10 +877,15 @@ export function productJsonLd(opts: {
       url: opts.url,
       priceCurrency: opts.currency,
       price: (opts.priceMinor / 100).toFixed(2),
-      availability: "https://schema.org/InStock",
+      availability: "https://schema.org/" + (opts.availability ?? "InStock"),
     },
   };
   if (opts.imageUrl) data.image = opts.imageUrl;
+  if (opts.gtin) {
+    // schema.org GTIN property by length: 8/12/13/14.
+    const key = ({ 8: "gtin8", 12: "gtin12", 13: "gtin13", 14: "gtin14" } as Record<number, string>)[opts.gtin.length];
+    if (key) data[key] = opts.gtin;
+  }
   if (opts.aggregateRatingEnabled && opts.rating.count > 0) {
     data.aggregateRating = {
       "@type": "AggregateRating",

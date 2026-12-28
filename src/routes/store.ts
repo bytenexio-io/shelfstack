@@ -152,6 +152,28 @@ import {
   validCurrency,
 } from "../lib/geo";
 import {
+  GENERIC_CODE_ERROR,
+  PromoLine,
+  evaluatePromotions,
+  expirePromotionReservations,
+  loadPromotions,
+  normaliseCode,
+  paidOrderCountForEmail,
+  promotionUsage,
+  releaseOrderPromotions,
+  reservePromotions,
+  signQuote,
+  snapshotOrderDiscounts,
+  verifyQuote,
+} from "../lib/promotions";
+import {
+  availableStock,
+  expireStockReservations,
+  isSoldOut,
+  releaseStock,
+  reserveStock,
+} from "../lib/inventory";
+import {
   activeActivationCount,
   deviceFingerprintHash,
   ensureLicenseAssignments,
@@ -199,6 +221,14 @@ interface ProductRow {
   lead_button_text: string;
   lead_stop_mode: string;
   lead_related_product_id: string | null;
+  sku: string | null;
+  gtin: string | null;
+  track_stock: number;
+  stock_on_hand: number;
+  stock_reserved: number;
+  low_stock_threshold: number | null;
+  allow_backorder: number;
+  show_available_stock: number;
   updated_at: string;
 }
 
@@ -920,16 +950,29 @@ store.get("/p/:slug", async (c) => {
       const guaranteeLine = p.show_guarantee && p.guarantee_text
         ? `<p class="guarantee-line">${ICON_SHIELD}<span>${esc(p.guarantee_text.split(/(?<=[.!?])\s/)[0])} <a href="#pdp-guarantee">Read the guarantee</a></span></p>`
         : "";
+      const soldOut = isSoldOut(p);
+      const available = availableStock(p);
+      const stockLine = soldOut
+        ? `<p class="flash warn" role="alert" style="margin:14px 0 0"><strong>Sold out.</strong> This product is currently out of stock.</p>`
+        : p.track_stock && p.show_available_stock && available !== null
+          ? `<p class="muted" style="margin:14px 0 0" data-available-stock>${available} available</p>`
+          : p.track_stock && p.allow_backorder && available !== null && available <= 0
+            ? `<p class="muted" style="margin:14px 0 0">Available on backorder.</p>`
+            : "";
       const specRows = `<div class="spec-rows" aria-label="Product details">
         <div class="spec-row"><span class="k">Delivery</span><span class="v">Instant download by email</span></div>
         ${p.license_enabled ? `<div class="spec-row"><span class="k">License key</span><span class="v">Included${p.license_seats > 0 ? ` · ${p.license_seats} device${p.license_seats === 1 ? "" : "s"}` : ""}</span></div>` : ""}
-        ${p.availability_text ? `<div class="spec-row"><span class="k">Availability</span><span class="v">${esc(p.availability_text)}</span></div>` : ""}
+        ${p.sku ? `<div class="spec-row"><span class="k">SKU</span><span class="v">${esc(p.sku)}</span></div>` : ""}
+        ${p.availability_text ? `<div class="spec-row"><span class="k">Availability</span><span class="v">${esc(p.availability_text)}</span></div>` : soldOut ? `<div class="spec-row"><span class="k">Availability</span><span class="v">Sold out</span></div>` : ""}
         <div class="spec-row"><span class="k">Checkout</span><span class="v">Secure · no account needed</span></div>
       </div>`;
       const buyBlock = `
         ${countdown ? countdownHtml(countdown, "pdp") : ""}
         ${guaranteeLine}
-        <p style="margin:18px 0 0"><a class="btn" data-pdp-cta style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access — ${fmtMoney(geoResolved.priceMinor, displayCurrency)}</a></p>
+        ${stockLine}
+        <p style="margin:18px 0 0">${soldOut
+          ? `<button class="btn" data-pdp-cta style="width:100%;font-size:18px;padding:16px" disabled aria-disabled="true">Sold out</button>`
+          : `<a class="btn" data-pdp-cta style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access — ${fmtMoney(geoResolved.priceMinor, displayCurrency)}</a>`}</p>
         ${trustBadgesHtml(gateways)}
         ${specRows}
         ${await socialProofHtml(c.env, theme, p.id)}`;
@@ -955,7 +998,9 @@ store.get("/p/:slug", async (c) => {
         <h2 class="display" style="margin:0 0 8px;font-size:27px">${esc(displayHeadline)}</h2>
         ${ratingHtml(rating)}
         <div style="margin:12px 0">${priceHtml(p, geoResolved.priceMinor, compare, displayCurrency)}${taxNote(compliance)}</div>
-        <p style="margin:16px 0 0"><a class="btn" style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access</a></p>
+        <p style="margin:16px 0 0">${soldOut
+          ? `<button class="btn" style="width:100%;font-size:18px;padding:16px" disabled aria-disabled="true">Sold out</button>`
+          : `<a class="btn" style="width:100%;font-size:18px;padding:16px" href="${checkoutUrl}">Get instant access</a>`}</p>
         ${trustBadgesHtml(gateways)}
       </section>`;
       const priceBlock = `<div aria-label="Price" style="margin:10px 0">${priceHtml(p, geoResolved.priceMinor, compare, displayCurrency)}${taxNote(compliance)}</div>`;
@@ -1070,7 +1115,7 @@ store.get("/p/:slug", async (c) => {
       <div class="stickybar" data-sticky-buy role="region" aria-label="Buy ${esc(displayHeadline)}">
         <div class="wrap" style="display:flex;justify-content:space-between;align-items:center;gap:16px">
           <div style="min-width:0"><strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(displayHeadline)}</strong><div>${fmtMoney(geoResolved.priceMinor, displayCurrency)}${compare && compare > geoResolved.priceMinor ? ` <span class="compare" style="font-size:15px;margin-left:4px">${fmtMoney(compare, displayCurrency)}</span>` : ""}</div></div>
-          <a class="btn" style="flex:none" href="${checkoutUrl}">Get instant access</a>
+          ${soldOut ? `<button class="btn" style="flex:none" disabled aria-disabled="true">Sold out</button>` : `<a class="btn" style="flex:none" href="${checkoutUrl}">Get instant access</a>`}
         </div>
       </div>
       <div aria-hidden="true" style="height:calc(72px + env(safe-area-inset-bottom))"></div>
@@ -1191,7 +1236,9 @@ store.get("/p/:slug", async (c) => {
               description: metaDescription,
               url: canonical,
               imageUrl,
-              sku: p.slug,
+              sku: p.sku || p.slug,
+              gtin: p.gtin || undefined,
+              availability: soldOut ? "OutOfStock" : p.track_stock && p.allow_backorder && (available ?? 1) <= 0 ? "PreOrder" : "InStock",
               priceMinor: geoResolved.priceMinor,
               currency: displayCurrency,
               rating,
@@ -1236,6 +1283,24 @@ interface Quote {
   mainPrice: number;
   bumpPrice: number;
   bumpAvailable: boolean;
+  // Discount engine v1: applied rules (automatic, code, gateway),
+  // per-line allocation, and the signed quote fingerprint checkout
+  // verifies so a price change becomes a review, not a silent
+  // requote.
+  discounts: Array<{
+    promotionId: string; name: string; code: string; stage: string;
+    triggerType: string; stackingPolicy: string;
+    amountMinor: number; explanation: string;
+  }>;
+  lineDiscounts: number[];
+  quoteFingerprint: string;
+  soldOut: boolean;
+  bumpSoldOut: boolean;
+}
+
+interface QuoteOptions {
+  gateway?: string;
+  email?: string;
 }
 
 // Server-side quote: geo/PPP resolution happens here (and again at
@@ -1243,7 +1308,9 @@ interface Quote {
 // the same geo resolution as its own product, forced into the main
 // product's resolved currency; a bump that cannot be priced in that
 // currency (no rule, no exchange rate) is excluded, never charged in
-// a mismatched currency.
+// a mismatched currency. Discounts then run the deterministic
+// promotion pipeline (automatic -> code -> gateway) on the
+// geo-resolved lines; tax is computed on the discounted amount.
 async function computeQuote(
   env: Env,
   p: ProductRow,
@@ -1252,6 +1319,7 @@ async function computeQuote(
   effectiveBaseMinor: number,
   geo: GeoContext,
   geoSettings: GeoSettings,
+  opts: QuoteOptions = {},
 ): Promise<Quote> {
   const main = await resolvePrice(env, geoSettings, geo, p, effectiveBaseMinor);
   const bump = bumpTaken ? await bumpProduct(env, p) : null;
@@ -1267,33 +1335,33 @@ async function computeQuote(
       bumpAvailable = true;
     }
   }
-  const subtotal = main.priceMinor + bumpPrice;
-  let discount = 0;
-  let couponError: string | undefined;
-  if (couponCode) {
-    const coupon = await env.DB.prepare(
-      "SELECT * FROM coupons WHERE code = ? AND active = 1",
-    )
-      .bind(couponCode.toUpperCase())
-      .first<{
-        kind: string;
-        value: number;
-        currency: string;
-        max_redemptions: number | null;
-        redemptions: number;
-        expires_at: string | null;
-      }>();
-    if (!coupon) couponError = "That coupon code is not valid.";
-    else if (coupon.expires_at && coupon.expires_at < new Date().toISOString().slice(0, 19).replace("T", " "))
-      couponError = "That coupon has expired.";
-    else if (coupon.max_redemptions !== null && coupon.redemptions >= coupon.max_redemptions)
-      couponError = "That coupon has been fully redeemed.";
-    else if (coupon.kind === "fixed" && coupon.currency !== main.currency)
-      couponError = "That coupon is for a different currency.";
-    else if (coupon.kind === "percent")
-      discount = Math.round((subtotal * Math.min(coupon.value, 100)) / 100);
-    else discount = Math.min(coupon.value, subtotal);
+  const lines: PromoLine[] = [
+    { productId: p.id, title: p.title, priceMinor: main.priceMinor, quantity: 1, isBump: false },
+  ];
+  if (bump && bumpAvailable) {
+    lines.push({ productId: bump.id, title: bump.title, priceMinor: bumpPrice, quantity: 1, isBump: true });
   }
+  const subtotal = lines.reduce((sum, l) => sum + l.priceMinor * l.quantity, 0);
+  const code = normaliseCode(couponCode);
+  // Lazy expiry sweep keeps limited-promotion slots and stock
+  // honest between cron runs.
+  await expirePromotionReservations(env).catch(() => undefined);
+  await expireStockReservations(env).catch(() => undefined);
+  const promotions = await loadPromotions(env);
+  const email = (opts.email ?? "").trim().toLowerCase();
+  const evaluation = evaluatePromotions(promotions, lines, {
+    currency: main.currency,
+    country: geo.country,
+    countryGroup: geo.group,
+    gateway: opts.gateway ?? "",
+    email,
+    paidOrderCount: email ? await paidOrderCountForEmail(env, email) : undefined,
+    code,
+  }, await promotionUsage(env, promotions, email));
+  const discount = evaluation.totalDiscountMinor;
+  // One generic error for every code failure (unknown, expired,
+  // limited, wrong currency...): never reveal which check failed.
+  const couponError = evaluation.codeRejected ? GENERIC_CODE_ERROR : undefined;
   const compliance = await getComplianceSettings(env);
   const discounted = Math.max(0, subtotal - discount);
   const { taxMinor, totalMinor } = computeTax(
@@ -1301,6 +1369,26 @@ async function computeQuote(
     compliance.taxRatePercent,
     compliance.taxPricesIncludeTax,
   );
+  const lineDiscounts = lines.map((_, i) =>
+    evaluation.applied.reduce((sum, a) => sum + (a.lineAllocations[i] ?? 0), 0),
+  );
+  const quoteFingerprint = await signQuote(env, {
+    lines: lines.map((l) => ({
+      productId: l.productId, priceMinor: l.priceMinor,
+      quantity: l.quantity, isBump: l.isBump,
+    })),
+    gateway: opts.gateway ?? "",
+    code,
+    currency: main.currency,
+    country: geo.country,
+    subtotalMinor: subtotal,
+    discountMinor: discount,
+    taxMinor,
+    totalMinor,
+    applied: evaluation.applied.map((a) => ({
+      promotionId: a.promotionId, amountMinor: a.amountMinor,
+    })),
+  });
   return {
     subtotal,
     discount,
@@ -1318,6 +1406,16 @@ async function computeQuote(
     mainPrice: main.priceMinor,
     bumpPrice,
     bumpAvailable,
+    discounts: evaluation.applied.map((a) => ({
+      promotionId: a.promotionId, name: a.name, code: a.code,
+      stage: a.stage, triggerType: a.triggerType,
+      stackingPolicy: a.stackingPolicy, amountMinor: a.amountMinor,
+      explanation: a.explanation,
+    })),
+    lineDiscounts,
+    quoteFingerprint,
+    soldOut: isSoldOut(p),
+    bumpSoldOut: bump ? isSoldOut(bump) : false,
   };
 }
 
@@ -1400,10 +1498,10 @@ store.get("/checkout/:slug", async (c) => {
     nextPath: `/checkout/${p.slug}${geo.source === "test_override" && geo.country ? `?country=${geo.country}` : ""}`,
   });
 
-  const initialQuote = await computeQuote(c.env, p, false, couponPrefill, displayPrice, geo, geoSettings);
+  const initialQuote = await computeQuote(c.env, p, false, couponPrefill, displayPrice, geo, geoSettings, { gateway: gateways[0]?.id ?? "" });
   const totalsHtml = (q: Quote) => `
       <div class="summary-row"><span>Subtotal</span><strong>${fmtMoney(q.subtotal, q.currency)}</strong></div>
-      ${q.discount ? `<div class="summary-row"><span>Discount</span><strong>-${fmtMoney(q.discount, q.currency)}</strong></div>` : ""}
+      ${q.discounts.map((d) => `<div class="summary-row"><span>${esc(d.name)}${d.code ? ` (${esc(d.code)})` : ""}</span><strong>-${fmtMoney(d.amountMinor, q.currency)}</strong></div>`).join("")}
       ${q.tax ? `<div class="summary-row"><span>${esc(q.taxLabel)} (${q.taxRatePercent}%${q.pricesIncludeTax ? ", included" : ""})</span><strong>${fmtMoney(q.tax, q.currency)}</strong></div>` : ""}
       ${q.couponError ? `<p class="field-error" role="alert">${esc(q.couponError)}</p>` : ""}
       <div class="summary-row total"><span>Total due</span><span data-total-due>${fmtMoney(q.total, q.currency)}</span></div>`;
@@ -1430,6 +1528,7 @@ store.get("/checkout/:slug", async (c) => {
     ${recovery ? `<div class="flash success">Welcome back — we saved your checkout. Your email is filled in below.</div>` : ""}
     ${reorderEmail ? `<div class="flash success">Welcome back — reordering is one step: confirm payment below. Your email is filled in.</div>` : ""}
     ${countdown ? countdownHtml(countdown, "checkout") : ""}
+    ${initialQuote.soldOut ? `<div class="flash warn" role="alert"><strong>Sold out.</strong> This product is currently out of stock, so checkout is disabled. Please check back later.</div>` : ""}
     ${testMode ? `<div class="flash warn"><strong>TEST MODE is on.</strong> The TEST gateway simulates payment. No real money moves. Turn test mode off in admin settings before selling for real.</div>` : ""}
     <div class="mobile-summary">
       <details>
@@ -1450,8 +1549,8 @@ store.get("/checkout/:slug", async (c) => {
       </fieldset>
       <fieldset>
         <legend>Extras and coupon</legend>
-        ${bump ? `<div class="checkline" style="margin-top:4px"><input type="checkbox" id="bump"><div>
-          <label for="bump" style="margin:0">${esc(p.bump_headline || `Add ${bump.title}`)} — ${fmtMoney(bumpPrice, displayCurrency)}</label>
+        ${bump ? `<div class="checkline" style="margin-top:4px"><input type="checkbox" id="bump" ${bumpQuote.bumpSoldOut ? "disabled" : ""}><div>
+          <label for="bump" style="margin:0">${esc(p.bump_headline || `Add ${bump.title}`)} — ${fmtMoney(bumpPrice, displayCurrency)}${bumpQuote.bumpSoldOut ? " (sold out)" : ""}</label>
           <div class="muted">${esc(richTextPlain(bump.description, 160))}</div>
         </div></div>` : ""}
         <details class="coupon-box" ${couponPrefill ? "open" : ""}>
@@ -1471,7 +1570,7 @@ store.get("/checkout/:slug", async (c) => {
       </div>
       ${turnstileWidgetHtml(turnstile)}
       <div class="err" id="err" role="alert" aria-live="assertive" tabindex="-1"></div>
-      <button class="btn" id="pay" type="submit" aria-describedby="secure-note" style="width:100%;margin-top:22px;font-size:18px;padding:16px" ${gateways.length ? "" : "disabled"}>${gateways.length ? `${esc(gatewayCta[gateways[0].id] ?? "Pay")} · ${fmtMoney(initialQuote.total, displayCurrency)}` : "Pay now"}</button>
+      <button class="btn" id="pay" type="submit" aria-describedby="secure-note" style="width:100%;margin-top:22px;font-size:18px;padding:16px" ${gateways.length && !initialQuote.soldOut ? "" : "disabled"}>${initialQuote.soldOut ? "Sold out" : gateways.length ? `${esc(gatewayCta[gateways[0].id] ?? "Pay")} · ${fmtMoney(initialQuote.total, displayCurrency)}` : "Pay now"}</button>
       <div class="trust-stack" id="secure-note">
         <span class="row">${ICON_LOCK}Payments are processed securely by the gateway — we never see your card details.</span>
         <span class="row">${ICON_BOLT}Instant delivery by email after payment.</span>
@@ -1491,13 +1590,14 @@ store.get("/checkout/:slug", async (c) => {
     </div>
     <div class="checkout-sticky-pay" aria-label="Total and pay">
       <div><div class="muted" style="font-size:12px">Total due</div><div class="total" data-total-due>${fmtMoney(initialQuote.total, displayCurrency)}</div></div>
-      <button class="btn" type="submit" form="checkout-form" data-sticky-pay ${gateways.length ? "" : "disabled"}>Pay ${fmtMoney(initialQuote.total, displayCurrency)}</button>
+      <button class="btn" type="submit" form="checkout-form" data-sticky-pay ${gateways.length && !initialQuote.soldOut ? "" : "disabled"}>${initialQuote.soldOut ? "Sold out" : `Pay ${fmtMoney(initialQuote.total, displayCurrency)}`}</button>
     </div>
   </main>
   <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
   ${countdown && (countdownHtml(countdown, "checkout") || countdownHtml(countdown, "announcement")) ? COUNTDOWN_SCRIPT : ""}
   <script>
     var slug = ${JSON.stringify(p.slug)};
+    var quoteFingerprint = ${JSON.stringify(initialQuote.quoteFingerprint)};
     var productId = ${JSON.stringify(p.id)};
     // One idempotency key per checkout page load: double-clicks and
     // network retries return the same order instead of duplicating it.
@@ -1516,16 +1616,18 @@ store.get("/checkout/:slug", async (c) => {
     function showErr(msg){ var e=document.getElementById('err'); e.textContent=msg; e.style.display='block'; e.focus(); }
     async function quote(){
       var bumpEl = document.getElementById('bump');
+      var gwEl = document.querySelector('input[name=gateway]:checked');
       var res = await fetch('/api/checkout/quote' + countryQs, {method:'POST', headers:{'content-type':'application/json'},
-        body: JSON.stringify({slug: slug, bump: !!(bumpEl && bumpEl.checked), coupon: document.getElementById('coupon').value.trim()})});
+        body: JSON.stringify({slug: slug, bump: !!(bumpEl && bumpEl.checked), coupon: document.getElementById('coupon').value.trim(), gateway: gwEl ? gwEl.value : '', email: document.getElementById('email').value.trim()})});
       var q = await res.json();
       var fmt = function(m){ return new Intl.NumberFormat('en-US',{style:'currency',currency:q.currency}).format(m/100); };
       var totalsHtml =
         '<div class="summary-row"><span>Subtotal</span><strong>' + fmt(q.subtotal) + '</strong></div>' +
-        (q.discount ? '<div class="summary-row"><span>Discount</span><strong>-' + fmt(q.discount) + '</strong></div>' : '') +
+        (q.discounts || []).map(function(d){ var name = String(d.name || 'Discount').replace(/[<>&"]/g, ''); return '<div class="summary-row"><span>' + name + (d.code ? ' (' + String(d.code).replace(/[<>&"]/g,'') + ')' : '') + '</span><strong>-' + fmt(d.amountMinor) + '</strong></div>'; }).join('') +
         (q.tax ? '<div class="summary-row"><span>' + q.taxLabel + ' (' + q.taxRatePercent + '%' + (q.pricesIncludeTax ? ', included' : '') + ')</span><strong>' + fmt(q.tax) + '</strong></div>' : '') +
         (q.couponError ? '<p class="field-error" role="alert">' + q.couponError + '</p>' : '') +
         '<div class="summary-row total"><span>Total due</span><span data-total-due>' + fmt(q.total) + '</span></div>';
+      if (q.quoteFingerprint) quoteFingerprint = q.quoteFingerprint;
       document.querySelectorAll('[data-totals]').forEach(function(el){ el.innerHTML = totalsHtml; });
       document.querySelectorAll('[data-total-due]').forEach(function(el){ el.textContent = fmt(q.total); });
       var gw = document.querySelector('input[name=gateway]:checked');
@@ -1556,7 +1658,11 @@ store.get("/checkout/:slug", async (c) => {
       }
       return !msg || msg.indexOf('Did you mean') === 0;
     }
-    emailEl.addEventListener('blur', function(){ validateEmail(true); });
+    emailEl.addEventListener('blur', function(){ validateEmail(true);
+      // First-order / per-email rules depend on the email: re-quote so a
+      // code entered before the email revalidates instead of staying
+      // stuck on the generic invalid message.
+      if (document.getElementById('coupon').value.trim()) quote(); });
     emailEl.addEventListener('input', function(){ if (!emailErr.hidden) validateEmail(true); });
     document.querySelectorAll('input[name=gateway]').forEach(function(r){
       r.addEventListener('change', quote);
@@ -1581,10 +1687,22 @@ store.get("/checkout/:slug", async (c) => {
         var res = await fetch('/api/checkout/create' + countryQs, {method:'POST', headers:{'content-type':'application/json','idempotency-key':idempotencyKey},
           body: JSON.stringify({slug: slug, email: email, bump: !!(bumpEl2 && bumpEl2.checked),
             coupon: document.getElementById('coupon').value.trim(), gateway: gw.value, attribution: attr(),
+            quoteFingerprint: quoteFingerprint,
             recovery: ${JSON.stringify(recovery)},
             idempotencyKey: idempotencyKey, turnstileToken: tsEl ? tsEl.value : '',
             termsAccepted: true, gaClientId: gaClientId(), consent: window.__shelfstackConsent ? __shelfstackConsent() : null})});
         var data = await res.json();
+        if (res.status === 409 && data.review) {
+          // Price changed since the quote: show the new total and
+          // let the buyer confirm, never silently charge it.
+          if (data.quote) { var q2 = data.quote; quoteFingerprint = q2.quoteFingerprint || quoteFingerprint;
+            var fmt2 = function(m){ return new Intl.NumberFormat('en-US',{style:'currency',currency:q2.currency}).format(m/100); };
+            document.querySelectorAll('[data-total-due]').forEach(function(el){ el.textContent = fmt2(q2.total); }); }
+          btn.disabled = false; btn.removeAttribute('aria-busy'); btn.textContent = btn.dataset.label || 'Pay now';
+          showErr(data.error || 'The total changed. Please review the updated total and try again.');
+          quote();
+          return;
+        }
         if (!res.ok) throw new Error(data.error || 'Checkout failed.');
         if (data.redirectUrl) { location.href = data.redirectUrl; return; }
         if (data.razorpay) {
@@ -1638,6 +1756,8 @@ store.post("/api/checkout/quote", async (c) => {
     slug?: string;
     bump?: boolean;
     coupon?: string;
+    gateway?: string;
+    email?: string;
   };
   const p = await c.env.DB.prepare(
     "SELECT * FROM products WHERE slug = ? AND status = 'active'",
@@ -1665,7 +1785,16 @@ store.post("/api/checkout/quote", async (c) => {
     }),
     geo,
     geoSettings,
+    {
+      gateway: (body.gateway ?? "").trim().toLowerCase().slice(0, 20),
+      email: (body.email ?? "").trim().toLowerCase().slice(0, 254),
+    },
   );
+  // Failed code attempts throttle separately (generic error, then
+  // 429): guessing codes gets slow fast, normal quotes unaffected.
+  if (q.couponError && (await tooMany(c, "couponAttempt"))) {
+    return c.json({ error: "Too many code attempts. Please wait a few minutes and try again." }, 429);
+  }
   return c.json({ ...q, variant: assignment.variant });
 });
 
@@ -1683,6 +1812,7 @@ store.post("/api/checkout/create", async (c) => {
     turnstileToken?: string;
     attribution?: Partial<Attribution> & { session_id?: string };
     recovery?: { sessionId?: string; exp?: string; sig?: string } | null;
+    quoteFingerprint?: string;
   };
   if (await tooMany(c, "checkoutCreate")) {
     return c.json({ error: "Too many checkout attempts. Please wait a few minutes and try again." }, 429);
@@ -1720,7 +1850,7 @@ store.post("/api/checkout/create", async (c) => {
     productId: p.id,
   });
   const { geo, settings: geoSettings } = await geoContextFor(c.env, c.req.raw);
-  const q = await computeQuote(c.env, p, Boolean(body.bump), couponCode, effectivePrice, geo, geoSettings);
+  const q = await computeQuote(c.env, p, Boolean(body.bump), couponCode, effectivePrice, geo, geoSettings, { gateway, email });
   // Gateway currency constraints on the RESOLVED currency: Razorpay
   // and PhonePe settle INR only, whatever the product base currency.
   const gateways = await availableGateways(c.env, q.currency);
@@ -1756,7 +1886,18 @@ store.post("/api/checkout/create", async (c) => {
       }
     }
   }
-  if (couponCode && q.couponError) return c.json({ error: q.couponError }, 400);
+  if (couponCode && q.couponError) {
+    if (await tooMany(c, "couponAttempt")) {
+      return c.json({ error: "Too many code attempts. Please wait a few minutes and try again." }, 429);
+    }
+    return c.json({ error: q.couponError }, 400);
+  }
+  if (q.soldOut) {
+    return c.json({ error: "This product is sold out.", soldOut: true }, 409);
+  }
+  if (body.bump && q.bumpSoldOut) {
+    return c.json({ error: "The add-on is sold out. Uncheck it to continue.", soldOut: true }, 409);
+  }
 
   const turnstile = await verifyTurnstile(
     c.env, body.turnstileToken ?? "", c.req.raw.headers,
@@ -1810,6 +1951,49 @@ store.post("/api/checkout/create", async (c) => {
     return c.json(payload);
   };
 
+  // Signed quote check: when the buyer submits the fingerprint
+  // from their last quote, a price/rule/total change since then is
+  // a review response with the new quote, never a silent requote
+  // at a different total. Clients that send no fingerprint (older
+  // integrations) keep the previous behaviour.
+  if (body.quoteFingerprint) {
+    const verdict = await verifyQuote(c.env, body.quoteFingerprint, {
+      lines: [
+        { productId: p.id, priceMinor: q.mainPrice, quantity: 1, isBump: false },
+        ...(bump && q.bumpAvailable
+          ? [{ productId: bump.id, priceMinor: q.bumpPrice, quantity: 1, isBump: true }]
+          : []),
+      ],
+      gateway,
+      code: couponCode,
+      currency: q.currency,
+      country: q.country,
+      subtotalMinor: q.subtotal,
+      discountMinor: q.discount,
+      taxMinor: q.tax,
+      totalMinor: q.total,
+      applied: q.discounts.map((d) => ({
+        promotionId: d.promotionId, amountMinor: d.amountMinor,
+      })),
+    });
+    if (verdict !== "ok") {
+      if (keyHash) {
+        await c.env.DB.prepare("DELETE FROM checkout_idempotency WHERE key_hash = ?")
+          .bind(keyHash).run().catch(() => undefined);
+      }
+      return c.json(
+        {
+          error: verdict === "expired"
+            ? "Your quote expired. Please review the updated total and try again."
+            : "The total changed since your quote. Please review the updated total and try again.",
+          review: true,
+          quote: q,
+        },
+        409,
+      );
+    }
+  }
+
   const terms = await getPolicy(c.env, "terms");
   const termsHash = terms ? await policyHash(terms) : "";
   const consentGiven =
@@ -1824,6 +2008,8 @@ store.post("/api/checkout/create", async (c) => {
       ? (body.gaClientId as string)
       : "";
   const orderNumber = `SS-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
+  const mainItemId = crypto.randomUUID();
+  const bumpItemId = crypto.randomUUID();
   await c.env.DB.batch([
     c.env.DB.prepare(
       `INSERT INTO checkout_sessions (id, product_id, email, bump_taken, coupon_code, ref, utm_source, utm_medium, utm_campaign, consent_given, terms_accepted, variant, buyer_country, country_group, currency, pricing_rule_id)
@@ -1884,22 +2070,79 @@ store.post("/api/checkout/create", async (c) => {
       q.pricingSource,
     ),
     c.env.DB.prepare(
-      "INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump) VALUES (?, ?, ?, ?, ?, 0)",
-    ).bind(crypto.randomUUID(), orderId, p.id, p.title, q.mainPrice),
+      `INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump,
+         sku_snapshot, gtin_snapshot, discount_minor)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).bind(mainItemId, orderId, p.id, p.title, q.mainPrice, p.sku ?? "", p.gtin ?? "", q.lineDiscounts[0] ?? 0),
   ]);
   if (bump && q.bumpAvailable) {
     await c.env.DB.prepare(
-      "INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump) VALUES (?, ?, ?, ?, ?, 1)",
+      `INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump,
+         sku_snapshot, gtin_snapshot, discount_minor)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
     )
       .bind(
-        crypto.randomUUID(),
+        bumpItemId,
         orderId,
         bump.id,
         bump.title,
         q.bumpPrice,
+        bump.sku ?? "",
+        bump.gtin ?? "",
+        q.lineDiscounts[1] ?? 0,
       )
       .run();
   }
+
+  // Reserve limited promotions and tracked stock atomically,
+  // before any gateway session exists. Failure fails the pending
+  // order, releases whatever was claimed, frees the idempotency
+  // key, and answers sold-out / generic code error with no payment
+  // created. Bumps reserve independently as their own line.
+  const failReservation = async (error: string, status: 409) => {
+    await releaseOrderPromotions(c.env, orderId).catch(() => undefined);
+    await releaseStock(c.env, orderId).catch(() => undefined);
+    await c.env.DB.prepare(
+      "UPDATE orders SET status = 'failed', updated_at = datetime('now') WHERE id = ? AND status = 'pending'",
+    ).bind(orderId).run().catch(() => undefined);
+    if (keyHash) {
+      await c.env.DB.prepare("DELETE FROM checkout_idempotency WHERE key_hash = ?")
+        .bind(keyHash).run().catch(() => undefined);
+    }
+    return c.json({ error, soldOut: error.includes("sold out") }, status);
+  };
+  const promoReserve = await reservePromotions(
+    c.env, orderId, email, q.currency,
+    q.discounts.map((d) => ({
+      promotionId: d.promotionId, name: d.name, code: d.code,
+      triggerType: d.triggerType, stackingPolicy: d.stackingPolicy,
+      stage: d.stage as "automatic" | "code" | "gateway",
+      amountMinor: d.amountMinor, lineAllocations: [],
+      explanation: d.explanation,
+    })),
+  );
+  if (!promoReserve.ok) {
+    return failReservation(
+      couponCode ? GENERIC_CODE_ERROR : "This offer is no longer available. Please review your order and try again.",
+      409,
+    );
+  }
+  const stockReserve = await reserveStock(c.env, orderId, [
+    { orderItemId: mainItemId, productId: p.id, quantity: 1 },
+    ...(bump && q.bumpAvailable
+      ? [{ orderItemId: bumpItemId, productId: bump.id, quantity: 1 }]
+      : []),
+  ]);
+  if (!stockReserve.ok) {
+    return failReservation("This product just sold out.", 409);
+  }
+  await snapshotOrderDiscounts(c.env, orderId, q.currency, q.discounts.map((d) => ({
+    promotionId: d.promotionId, name: d.name, code: d.code,
+    triggerType: d.triggerType, stackingPolicy: d.stackingPolicy,
+    stage: d.stage as "automatic" | "code" | "gateway",
+    amountMinor: d.amountMinor, lineAllocations: q.lineDiscounts,
+    explanation: d.explanation,
+  })));
 
   const origin = new URL(c.req.url).origin;
   const order = (await getOrder(c.env, orderId))!;
@@ -1956,8 +2199,11 @@ store.post("/api/checkout/create", async (c) => {
       });
     }
   } catch (err) {
-    // Gateway failed before payment: fail the pending order and free
-    // the idempotency key so the buyer can retry cleanly.
+    // Gateway failed before payment: fail the pending order, release
+    // promotion/stock reservations and free the idempotency key so
+    // the buyer can retry cleanly.
+    await releaseOrderPromotions(c.env, orderId).catch(() => undefined);
+    await releaseStock(c.env, orderId).catch(() => undefined);
     await c.env.DB.prepare(
       "UPDATE orders SET status = 'failed', updated_at = datetime('now') WHERE id = ? AND status = 'pending'",
     ).bind(orderId).run().catch(() => undefined);
@@ -3522,7 +3768,18 @@ store.post("/funnel/:sessionId/accept", async (c) => {
   if (step !== current && !(step === "cross_sell" && current === "thank_you")) {
     return c.redirect(funnelBack);
   }
-  const child = await createChildOrder(c.env, ctx.parent, offer);
+  let child;
+  try {
+    child = await createChildOrder(c.env, ctx.parent, offer);
+  } catch (err) {
+    if (String(err).includes("sold out")) {
+      return c.html(
+        simplePage("Sold out", `<h1>This add-on is sold out</h1><p>No payment was taken for it. Your original order is unaffected.</p>`),
+        409,
+      );
+    }
+    throw err;
+  }
   try {
     const outcome = await chargeChildOrder(c.env, ctx.parent, child, offer, origin);
     if (outcome.kind === "paid") {
@@ -3595,6 +3852,9 @@ store.post("/funnel/:sessionId/accept", async (c) => {
       }),
     );
   } catch (err) {
+    // Charge failed before payment: release the stock reservation
+    // so the unit is sellable again (retry re-reserves).
+    await releaseStock(c.env, child.id).catch(() => undefined);
     return c.html(
       simplePage(
         "Payment issue",
@@ -3738,6 +3998,8 @@ store.post("/api/__test/gateway-helpers", async (c) => {
     const currency = String(body.payload?.currency ?? product.currency);
     const orderId = crypto.randomUUID();
     const orderNumber = `SS-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
+  const mainItemId = crypto.randomUUID();
+  const bumpItemId = crypto.randomUUID();
     await c.env.DB.batch([
       c.env.DB.prepare(
         `INSERT INTO orders (id, order_number, email, status, subtotal_minor,

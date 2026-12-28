@@ -3,6 +3,71 @@
 All notable changes to Shelfstack are documented here. The project is in
 early public development; versions are pre-1.0 and may change without notice.
 
+## 0.13.0 — Discount engine v1 + light inventory v1 (Phase Next core)
+
+Migration `0013_discount_inventory.sql`. Smoke suite extended
+to 589 checks (589/589).
+
+- **Promotions (Admin → Promotions)**: one model for automatic
+  offers and discount codes. When/Then/Limits/Stacking builder with
+  templates (percent code, spend tiers, payment offer), duplicate /
+  archive, conflict and 100%-off warnings, and a simulator that runs
+  the exact checkout pipeline and explains every applied and
+  rejected rule. Conditions: products, bump exclusion, minimum
+  eligible subtotal, currency, country/group, gateway, payment
+  instrument, first paid order, new/returning, email domain.
+  Actions: percent (basis points), fixed amount per currency, spend
+  tiers, max-discount cap, minimum remaining payable. Schedule
+  (UTC), priority, total + per-email limits.
+- **Deterministic evaluation, server-side only**: geo/PPP price →
+  automatic rules → manual code → gateway/payment rules last;
+  priority/specificity/id ordering; `stackable` compounds on the
+  remaining balance, `exclusive` blocks lower rules in its scope,
+  `best_of` compares against the same starting balance. Integer
+  minor units, round half-up once per rule, largest-remainder line
+  allocation, never negative, zero-decimal currencies quantised.
+  Applied rules snapshot into `order_discounts` (+ per-line
+  allocation on `order_items`); `orders.discount_minor` /
+  `coupon_code` remain summaries.
+- **Coupons keep working**: existing coupons migrated in as
+  exclusive manual-code promotions; the Coupons page, REST API,
+  backup import, exit-intent and demo coupon mirror into the engine
+  on every write. Evaluation reads promotions only, so precedence
+  is unambiguous.
+- **Atomic redemption reservation**: limited promotions are
+  reserved at order creation (conditional counter updates, total +
+  per-email, 30-minute expiry), released on failure/abandonment/
+  expiry (cron + lazy sweep), redeemed on payment. Concurrent
+  checkouts cannot oversell a limited offer. TEST orders release
+  instead of consuming limits. Late payment after expiry re-claims
+  or flags the order needs-attention.
+- **Signed quote fingerprint**: quotes bind lines, gateway, code,
+  currency, country and totals (HMAC, 15-minute expiry). Checkout
+  verifies the submitted fingerprint and returns a review response
+  with the new quote when prices moved — never a silent requote.
+  Invalid codes get one generic error; failed code attempts are
+  throttled separately.
+- **Payment-method truth**: gateway-level offers (e.g. 5% via
+  Razorpay) apply because the order is bound to that gateway.
+  Instrument-level rules (UPI vs card inside one gateway) are saved
+  with an admin warning but do not apply until gateway sessions can
+  be restricted to the instrument — no discount a buyer could take
+  and then pay another way.
+- **Light inventory (Admin → Inventory, opt-in per product)**:
+  SKU (unique, case-insensitive), GTIN/UPC/EAN (8/12/13/14 digits +
+  check digit, unique), track stock, on hand / reserved, low-stock
+  threshold, backorders, optional available-count display.
+  `stock_reservations` + append-only `stock_movements` ledger;
+  order items snapshot SKU/GTIN. Checkout reserves before the
+  gateway session (30-minute TTL, atomic per item); failure
+  releases and returns sold-out with no payment created. Payment
+  commits (CAS), failure/cancel/expiry releases, late payment
+  re-reserves or flags `paid_needs_attention`. Bumps and funnel
+  offers reserve independently. Low stock: dashboard alert + one
+  email per downward threshold crossing. Sold out disables PDP
+  purchase with schema.org `OutOfStock`; SKU/GTIN in structured
+  data. No locations, variants, purchase orders or POS.
+
 ## 0.12.0 — P0 hardening (payment binding, setup defence, step-up auth)
 
 Security/correctness release. Migration `0012_p0_hardening.sql`.

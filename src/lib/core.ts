@@ -33,7 +33,7 @@ export type AppEnv = {
 // deploy orphans HTML rendered by the previous build (old markup /
 // stylesheet links) instead of serving it for the cache TTL.
 // Bump with every release, alongside package.json APP_VERSION.
-export const HTML_CACHE_BUILD = "0.12.0";
+export const HTML_CACHE_BUILD = "0.13.0";
 
 export function esc(s: string): string {
   return s

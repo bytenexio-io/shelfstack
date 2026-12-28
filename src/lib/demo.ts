@@ -23,6 +23,7 @@
 
 import { Env, esc, getSettings, setSetting } from "./core";
 import { bumpCacheVersion } from "./customize";
+import { deleteCouponPromotion, syncCouponPromotion } from "./promotions";
 
 export const DEMO_SLUGS = {
   main: "demo-focus-planner",
@@ -365,6 +366,7 @@ export async function seedDemo(env: Env): Promise<DemoSeedResult> {
       .bind(couponId, DEMO_COUPON_CODE, currency)
       .run();
     await register(env, "coupon", couponId);
+    await syncCouponPromotion(env, couponId).catch(() => undefined);
     bump("coupon");
   } else if (!demoCouponIds.has(existingCoupon.id)) {
     skipped.push(
@@ -573,6 +575,9 @@ export async function removeDemo(env: Env): Promise<DemoRemoveResult> {
   await deleteByIds("testimonials", "testimonial", idsOf("testimonial"));
   await deleteByIds("countdown_configs", "countdown", idsOf("countdown"));
   await deleteByIds("geo_pricing_rules", "geo_rule", idsOf("geo_rule"));
+  for (const couponId of idsOf("coupon")) {
+    await deleteCouponPromotion(env, couponId).catch(() => undefined);
+  }
   await deleteByIds("coupons", "coupon", idsOf("coupon"));
 
   // Product files: download grants for demo files go first (they point

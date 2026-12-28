@@ -48,7 +48,13 @@ outbound webhooks (v0.11.0):
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
 - Order bump at checkout, charged in the same payment
-- Coupons (percent / fixed, expiry, redemption caps), totals recomputed server-side
+- Discount engine (Admin → Promotions): automatic offers and codes,
+  spend tiers, payment-gateway offers, country/first-order conditions,
+  exclusive/stackable/best-of stacking, atomic total + per-email
+  limits, simulator with applied/rejected explanations, signed quotes.
+  Legacy coupons keep working as exclusive code rules
+- Light inventory (opt-in per product): SKU/GTIN, stock reservations
+  at checkout, low-stock alerts, sold-out product pages; no POS
 - Your own gateways: PayPal (Orders API, sandbox/live), Razorpay (UPI/cards),
   Stripe (hosted Checkout, saved card for one-click), PhonePe (INR, current
   OAuth checkout + legacy salt flow); signature-verified webhooks,
@@ -259,7 +265,7 @@ first release (and every release after):
 3. Verify: `npm run typecheck`, fresh migrations, `npm run smoke`,
    `npm run secret-scan`, `npm run check-docs`.
 4. Push to `main`, then create the release, e.g.
-   `gh release create v0.12.0 --title "Shelfstack v0.12.0" --notes-file <changelog excerpt>`
+   `gh release create v0.13.0 --title "Shelfstack v0.13.0" --notes-file <changelog excerpt>`
    (tag format `vX.Y.Z`, matching `package.json`).
 5. Deployed stores see the banner within a day (or via Settings →
    Updates → Check now) and update by syncing their fork.

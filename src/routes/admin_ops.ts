@@ -18,6 +18,7 @@ import {
   verifyPassword,
 } from "../lib/core";
 import { adminPage, passwordField } from "../lib/html";
+import { syncCouponPromotion } from "../lib/promotions";
 import {
   audit,
   decryptTotpSecret,
@@ -712,6 +713,7 @@ export function registerAdminOps(admin: Admin): void {
         cp.max_redemptions === null || cp.max_redemptions === undefined ? null : int(cp.max_redemptions),
         cp.expires_at ? str(cp.expires_at, 32) : null,
       ];
+      let couponId = existing?.id ?? "";
       if (existing) {
         // Redemptions count is live data: never overwritten by import.
         await c.env.DB.prepare(
@@ -720,12 +722,15 @@ export function registerAdminOps(admin: Admin): void {
         ).bind(...fields, code).run();
         counts.couponsUpdated++;
       } else {
+        couponId = crypto.randomUUID();
         await c.env.DB.prepare(
           `INSERT INTO coupons (id, code, kind, value, currency, active, max_redemptions, expires_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(crypto.randomUUID(), code, ...fields).run();
+        ).bind(couponId, code, ...fields).run();
         counts.couponsCreated++;
       }
+      // Mirror into the discount engine.
+      await syncCouponPromotion(c.env, couponId).catch(() => undefined);
     }
     // Testimonials (optional in older backups): deduped by content
     // key, same as CSV import, so re-import never doubles reviews.

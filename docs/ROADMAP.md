@@ -4,6 +4,29 @@ Status against the architecture blueprint (sections 9–11, 19).
 Shelfstack is pre-1.0; this file records what is done, what is next,
 and what is deliberately not built yet. The name Shelfstack stays.
 
+## Done — v0.13.0 Phase Next core (discount engine + light inventory)
+
+- Discount engine v1 (blueprint section 5): promotions model
+  (automatic/code, schedule, priority, exclusive/stackable/best_of
+  + stack groups), validated conditions (products, tiers, currency,
+  country/group, gateway/instrument, first order, new/returning,
+  email domain), percent-bp / fixed-per-currency / spend-tier
+  actions, caps + minimum remaining payable, total + per-email
+  limits reserved atomically at checkout, signed quote fingerprint
+  with review-on-change, generic code errors + throttling, admin
+  builder/templates/simulator with explanations, order_discounts
+  snapshots. Coupons migrated in as exclusive code rules and keep
+  working through every legacy surface. Instrument-level discounts
+  stay non-applying until gateway sessions can be restricted.
+- Light inventory v1 (blueprint section 7): opt-in SKU/GTIN
+  (validated, unique), stock on hand/reserved, reservations with
+  30-minute TTL (reserve before gateway, commit on payment,
+  release on fail/expire, late-payment re-reserve or
+  paid_needs_attention), append-only movement ledger, low-stock
+  dashboard + one email per crossing, sold-out PDP + OutOfStock
+  schema. Bundles reserve the bundle product itself in v1;
+  component reservation is a later step. No POS.
+
 ## Done — v0.12.0 P0 hardening ("Now")
 
 - Payment amount-binding on every gateway path (PayPal, Razorpay,
@@ -58,8 +81,10 @@ and what is deliberately not built yet. The name Shelfstack stays.
 - Gmail API OAuth email provider.
 - Affiliates.
 - Multi-admin roles (today: exactly one admin, by design).
-- Plugin system and broader store features (inventory remains light:
-  stock tracking for orders, basic SKU/UPC/EAN; no POS).
+- Plugin system and broader store features (inventory remains light;
+  no POS). Bundle component stock reservation; multi-line cart +
+  quantities (unlocks BOGO/true bundles in the discount engine);
+  instrument-restricted gateway sessions for UPI-vs-card offers.
 
 ## Not planned
 
