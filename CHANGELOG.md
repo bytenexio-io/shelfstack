@@ -3,6 +3,15 @@
 All notable changes to Shelfstack are documented here. The project is in
 early public development; versions are pre-1.0 and may change without notice.
 
+## 0.13.1 — Hotfix: admin login 500 on Cloudflare Workers
+
+- PBKDF2 iterations back to 100,000: Workers WebCrypto caps
+  PBKDF2 deriveBits at 100k and throws above it; v0.12.0's
+  600k broke login at rehash-on-login in production (local
+  Node masked it). Compensating controls: login rate limit,
+  step-up auth, optional TOTP. Stored hashes above the cap
+  fail closed instead of 500. Smoke regression added.
+
 ## 0.13.0 — Discount engine v1 + light inventory v1 (Phase Next core)
 
 Migration `0013_discount_inventory.sql`. Smoke suite extended

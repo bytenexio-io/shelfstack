@@ -33,7 +33,7 @@ export type AppEnv = {
 // deploy orphans HTML rendered by the previous build (old markup /
 // stylesheet links) instead of serving it for the cache TTL.
 // Bump with every release, alongside package.json APP_VERSION.
-export const HTML_CACHE_BUILD = "0.13.0";
+export const HTML_CACHE_BUILD = "0.13.1";
 
 export function esc(s: string): string {
   return s
@@ -132,14 +132,18 @@ export function timingSafeEqual(a: string, b: string): boolean {
 }
 
 // PBKDF2-SHA256 via WebCrypto, versioned hash format:
-//   current: "pbkdf2-sha256$v2$600000$<hex>" (OWASP-recommended count)
+//   current: "pbkdf2-sha256$v2$100000$<hex>"
 //   legacy:  bare hex at 100_000 iterations (pre-v0.12.0)
-// verifyPassword accepts both; login rehashes legacy/weak hashes to
-// the current format (rehash-on-login), so raising the count never
-// locks the owner out. Note the CPU cost: one 600k derivation per
-// login/step-up only — well inside Workers Paid limits and a
-// deliberate, rare cost on the free plan.
-export const PBKDF2_ITERATIONS = 600_000;
+// PLATFORM CAP: Cloudflare Workers WebCrypto PBKDF2 deriveBits
+// rejects iterations > 100_000 (throws), even though OWASP
+// recommends 600k for PBKDF2-SHA256. v0.12.0 shipped 600k and
+// login 500'd on Workers at rehash-on-login (local Node masked
+// it). 100k is the platform maximum; compensating controls are
+// login rate limiting, step-up auth and optional TOTP 2FA.
+// verifyPassword accepts both formats; login rehashes legacy
+// hashes to the current format only when below current count.
+export const PBKDF2_ITERATIONS = 100_000;
+export const PBKDF2_WORKERS_MAX_ITERATIONS = 100_000;
 export const PBKDF2_LEGACY_ITERATIONS = 100_000;
 const PBKDF2_FORMAT_PREFIX = "pbkdf2-sha256$v2$";
 
@@ -194,8 +198,16 @@ export async function verifyPassword(
     if (!Number.isFinite(iterations) || iterations < 1 || !expectedHex) {
       return false;
     }
-    const actual = await derivePbkdf2Hex(password, saltHex, iterations);
-    return timingSafeEqual(actual, expectedHex);
+    // A stored count above the Workers cap cannot be derived on
+    // this platform; fail closed (never 500). Such a hash cannot
+    // have been created on Workers, only imported from elsewhere.
+    if (iterations > PBKDF2_WORKERS_MAX_ITERATIONS) return false;
+    try {
+      const actual = await derivePbkdf2Hex(password, saltHex, iterations);
+      return timingSafeEqual(actual, expectedHex);
+    } catch {
+      return false;
+    }
   }
   // Legacy bare-hex hash at the old iteration count.
   const actual = await derivePbkdf2Hex(
