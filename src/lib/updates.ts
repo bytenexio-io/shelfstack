@@ -22,7 +22,7 @@ export const DEFAULT_UPDATE_REPO = "shinchan1907/shelfstack";
 // across Sync-fork updates, so a var there would go stale and could
 // conflict. The var remains in wrangler.jsonc for compatibility but
 // is ignored.
-export const FALLBACK_APP_VERSION = "0.13.1";
+export const FALLBACK_APP_VERSION = "0.14.0";
 
 export function appVersion(_env: Env): string {
   return FALLBACK_APP_VERSION;

@@ -696,6 +696,165 @@ details.coupon-box>summary::-webkit-details-marker{display:none}
   body.admin .card{overflow-x:visible}
 }
 @media (max-width:520px){.steps{flex-wrap:nowrap}.steps li{gap:6px;font-size:13px}.steps li+li::before{width:14px;margin:0 7px}.kpi-band{grid-template-columns:1fr 1fr}.kpi-value{font-size:23px}.funnel-row{grid-template-columns:104px 1fr 64px}}
+
+/* ===== v0.14 design system: neutral admin + storefront themes =====
+   Admin: refined neutral grays, white surfaces, one indigo accent
+   (<10% of screen), AA contrast. Storefront keeps owner colours;
+   theme classes below change layout/typography only. */
+body.admin{
+  --ss-bg:#F6F7F9;--ss-surface:#FFFFFF;--ss-text:#0F172A;
+  --ss-primary:#4338CA;--ss-on-primary:#FFFFFF;--ss-accent:#4338CA;
+  --ss-border:#E2E8F0;--ss-border-strong:#CBD5E1;--ss-muted-text:#475569;
+  --ss-success:#047857;--ss-success-bg:#ECFDF5;--ss-warn:#B45309;--ss-warn-bg:#FFFBEB;
+  --ss-danger:#B91C1C;--ss-danger-bg:#FEF2F2;
+  --a-sidebar-bg:#FFFFFF;--a-sidebar-text:#334155;--a-sidebar-muted:#64748B;
+  --a-sidebar-active:#EEF2FF;--a-sidebar-hover:#F1F5F9;
+  --ss-radius:10px;--ss-radius-sm:8px;
+  --ss-shadow:0 1px 2px rgba(15,23,42,.05);--ss-shadow-lg:0 12px 32px rgba(15,23,42,.14);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  font-size:14px;font-variant-numeric:tabular-nums;background:var(--ss-bg);color:var(--ss-text)}
+html[data-theme="dark"] body.admin{color-scheme:dark;
+  --ss-bg:#0B1220;--ss-surface:#111827;--ss-text:#E2E8F0;
+  --ss-primary:#6366F1;--ss-on-primary:#FFFFFF;--ss-accent:#A5B4FC;
+  --ss-border:#1E293B;--ss-border-strong:#334155;--ss-muted-text:#94A3B8;
+  --ss-success:#6EE7B7;--ss-success-bg:#052E22;--ss-warn:#FCD34D;--ss-warn-bg:#2A1F05;
+  --ss-danger:#FCA5A5;--ss-danger-bg:#2D1114;
+  --a-sidebar-bg:#0B1220;--a-sidebar-text:#CBD5E1;--a-sidebar-muted:#7C8DA6;
+  --a-sidebar-active:#1E2447;--a-sidebar-hover:#16203A;
+  --ss-shadow:0 1px 2px rgba(0,0,0,.35);--ss-shadow-lg:0 12px 32px rgba(0,0,0,.5)}
+@media (prefers-color-scheme:dark){
+  html[data-theme="system"] body.admin,html:not([data-theme]) body.admin{color-scheme:dark;
+    --ss-bg:#0B1220;--ss-surface:#111827;--ss-text:#E2E8F0;
+    --ss-primary:#6366F1;--ss-on-primary:#FFFFFF;--ss-accent:#A5B4FC;
+    --ss-border:#1E293B;--ss-border-strong:#334155;--ss-muted-text:#94A3B8;
+    --ss-success:#6EE7B7;--ss-success-bg:#052E22;--ss-warn:#FCD34D;--ss-warn-bg:#2A1F05;
+    --ss-danger:#FCA5A5;--ss-danger-bg:#2D1114;
+    --a-sidebar-bg:#0B1220;--a-sidebar-text:#CBD5E1;--a-sidebar-muted:#7C8DA6;
+    --a-sidebar-active:#1E2447;--a-sidebar-hover:#16203A;
+    --ss-shadow:0 1px 2px rgba(0,0,0,.35);--ss-shadow-lg:0 12px 32px rgba(0,0,0,.5)}}
+body.admin .admin-sidebar{border-right:1px solid var(--ss-border)}
+body.admin .admin-brand-name{color:var(--ss-text)}
+body.admin .admin-nav a.active{color:var(--ss-accent);font-weight:650}
+body.admin .admin-nav a.active::before{background:var(--ss-accent)}
+body.admin .admin-nav a.active svg{color:var(--ss-accent)}
+body.admin .nav-badge{background:var(--ss-primary);color:#fff}
+body.admin .nav-dot{background:var(--ss-primary)}
+body.admin .admin-topbar{background:color-mix(in srgb,var(--ss-surface) 92%,transparent);border-bottom:1px solid var(--ss-border)}
+body.admin .card{background:var(--ss-surface);border:1px solid var(--ss-border);border-radius:10px;box-shadow:var(--ss-shadow);padding:20px}
+body.admin .btn{background:var(--ss-primary);color:var(--ss-on-primary);border-radius:8px;min-height:38px;padding:8px 16px;font-size:14px;font-weight:600;box-shadow:0 1px 2px rgba(15,23,42,.08)}
+body.admin .btn.secondary{background:var(--ss-surface);color:var(--ss-text);border:1px solid var(--ss-border-strong);box-shadow:none}
+body.admin .btn.secondary:hover{border-color:var(--ss-muted-text);background:color-mix(in srgb,var(--ss-text) 4%,var(--ss-surface))}
+body.admin .btn.ghost{background:transparent;color:var(--ss-muted-text);border-color:transparent;box-shadow:none}
+body.admin .btn.danger{background:#B91C1C;color:#fff}
+body.admin a{color:var(--ss-accent)}
+body.admin .admin-nav a,body.admin .admin-sidebar-foot a{color:var(--a-sidebar-text)}
+body.admin input,body.admin select,body.admin textarea{background:var(--ss-surface);color:var(--ss-text);border:1px solid var(--ss-border-strong);border-radius:8px;min-height:38px;padding:8px 11px;font-size:14px}
+body.admin input:hover,body.admin select:hover,body.admin textarea:hover{border-color:var(--ss-muted-text)}
+body.admin input:focus,body.admin select:focus,body.admin textarea:focus{border-color:var(--ss-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--ss-accent) 22%,transparent)}
+body.admin input[type="checkbox"],body.admin input[type="radio"]{accent-color:var(--ss-primary);min-height:0}
+body.admin table{font-size:13.5px}
+body.admin th{background:color-mix(in srgb,var(--ss-text) 3%,var(--ss-surface));color:var(--ss-muted-text);font-size:11.5px;padding:9px 12px;border-bottom:1px solid var(--ss-border)}
+body.admin td{padding:10px 12px;border-bottom:1px solid var(--ss-border)}
+body.admin tbody tr:hover{background:color-mix(in srgb,var(--ss-accent) 4%,transparent)}
+body.admin .badge{background:var(--ss-success-bg);color:var(--ss-success);border-radius:999px;font-size:12px;padding:2px 9px}
+body.admin .badge.warn{background:var(--ss-warn-bg);color:var(--ss-warn)}
+body.admin .badge.bad{background:var(--ss-danger-bg);color:var(--ss-danger)}
+body.admin .badge.grey,body.admin .badge.off{background:color-mix(in srgb,var(--ss-text) 8%,transparent);color:var(--ss-muted-text)}
+body.admin .badge.info{background:#EFF6FF;color:#1D4ED8}
+html[data-theme="dark"] body.admin .badge.info{background:#172554;color:#93C5FD}
+body.admin .kpi-value{font-size:26px}
+body.admin .funnel-row .bar>span{background:var(--ss-primary)}
+body.admin .onboarding-next{border-color:var(--ss-border-strong);background:var(--ss-surface)}
+body.admin .progress>span{background:var(--ss-primary)}
+body.admin .seg{background:color-mix(in srgb,var(--ss-text) 6%,transparent);border-color:var(--ss-border)}
+body.admin .cmdk-item[aria-selected="true"]{background:var(--a-sidebar-active)}
+body.admin .admin-bottom-nav .on{color:var(--ss-accent)}
+body.admin .admin-bottom-nav .on::before{background:var(--ss-accent)}
+body.admin .settings-subnav a.on{background:var(--a-sidebar-active);color:var(--ss-accent)}
+body.admin .empty-disc{background:var(--a-sidebar-active);color:var(--ss-accent)}
+body.admin .checkline{background:var(--ss-warn-bg)}
+body.admin details.adv{border-radius:10px}
+.admin-page-head h1{font-size:22px}
+.admin-page-purpose{font-size:13.5px;margin-top:4px}
+/* Shared tab bar: one page, one job. Scrollable on mobile. */
+.admin-tabs{display:flex;gap:2px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;border-bottom:1px solid var(--ss-border);margin:0 0 20px;padding:0}
+.admin-tabs::-webkit-scrollbar{display:none}
+.admin-tabs a{flex:none;padding:10px 14px;font-size:14px;font-weight:550;color:var(--ss-muted-text);text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;border-radius:8px 8px 0 0}
+.admin-tabs a:hover{color:var(--ss-text);background:color-mix(in srgb,var(--ss-text) 4%,transparent)}
+.admin-tabs a.on{color:var(--ss-accent);border-bottom-color:var(--ss-accent);font-weight:650}
+.admin-tabs .tab-count{display:inline-block;margin-left:6px;font-size:11.5px;font-weight:700;background:color-mix(in srgb,var(--ss-text) 8%,transparent);color:var(--ss-muted-text);border-radius:999px;padding:1px 7px;vertical-align:1px}
+.filter-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:0 0 16px}
+.filter-bar .grow{flex:1;min-width:200px}
+.filter-bar label{margin-top:0}
+body.admin .card table{display:block;width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+@media (max-width:760px){.filter-bar>*{flex:1 1 100%}.filter-bar .btn{flex:0 1 auto}.filter-bar select,.filter-bar input{width:100%}}
+[data-tab-panel][hidden]{display:none!important}
+.simple-shell{background:#F6F7F9}
+.simple-card{background:#fff;border:1px solid #E2E8F0;border-radius:12px;box-shadow:0 1px 3px rgba(15,23,42,.08)}
+.simple-brand{color:#0F172A}
+/* Theme gallery + customizer */
+.theme-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
+.theme-card{border:1px solid var(--ss-border);border-radius:10px;background:var(--ss-surface);overflow:hidden;display:flex;flex-direction:column}
+.theme-card.current{border-color:var(--ss-accent);box-shadow:0 0 0 1px var(--ss-accent)}
+.theme-mock{height:118px;padding:14px;display:flex;flex-direction:column;gap:8px}
+.theme-mock .mock-bar{height:10px;border-radius:5px;width:46%}
+.theme-mock .mock-line{height:8px;border-radius:4px;width:78%;opacity:.55}
+.theme-mock .mock-btn{margin-top:auto;align-self:flex-start;padding:6px 14px;font-size:12px;font-weight:700}
+.theme-card-body{padding:14px 16px;display:flex;flex-direction:column;gap:8px;flex:1}
+.theme-card-body h3{margin:0;font-size:15.5px}
+.palette-row{display:flex;align-items:center;gap:8px;width:100%;text-align:left;background:none;border:1px solid var(--ss-border);border-radius:8px;padding:7px 10px;cursor:pointer;font:inherit;font-size:13px;color:inherit}
+.palette-row:hover{border-color:var(--ss-border-strong)}
+.palette-row.on{border-color:var(--ss-accent);background:var(--a-sidebar-active)}
+.swatches{display:inline-flex;flex:none}
+.swatches span{width:16px;height:16px;border-radius:50%;border:2px solid var(--ss-surface);margin-left:-5px}
+.swatches span:first-child{margin-left:0}
+.customizer-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:18px;align-items:start}
+.preview-frame{width:100%;height:560px;border:1px solid var(--ss-border-strong);border-radius:10px;background:#fff}
+.color-field{display:flex;gap:8px;align-items:center}
+.color-field input[type="color"]{width:46px;min-height:38px;padding:3px;flex:none;cursor:pointer}
+.color-field input[type="text"]{flex:1;min-width:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+@media (max-width:920px){.customizer-grid{grid-template-columns:1fr}.preview-frame{height:440px}body.admin main.admin-main{padding-bottom:110px}}
+/* ===== Storefront themes (layout + typography; colours are vars) ===== */
+body[class*="theme-"] .btn{border-radius:var(--ss-btn-radius,var(--r-md))}
+body[data-button-style="pill"] .btn{border-radius:999px}
+body[data-button-style="outline"] .btn{background:transparent;color:var(--ss-primary);border:2px solid var(--ss-primary)}
+body[data-button-style="outline"] .btn.secondary{color:var(--ss-text);border-color:var(--ss-border-strong)}
+body[data-card-style="flat"] .product-card,body[data-card-style="flat"] .card{box-shadow:none;border-color:transparent}
+body[data-card-style="bordered"] .product-card,body[data-card-style="bordered"] .card{box-shadow:none;border:1.5px solid var(--ss-border-strong)}
+body[data-card-style="shadow"] .product-card,body[data-card-style="shadow"] .card{border-color:transparent;box-shadow:0 10px 34px rgba(15,23,42,.13)}
+body[data-density="compact"] .section{padding:26px 0}
+body[data-density="compact"] .product-card-body{padding:14px}
+body[data-density="compact"] .home-hero,body[data-density="compact"] .creator-head{padding-top:30px;padding-bottom:18px}
+body[data-header-style="centered"] header.site .wrap{justify-content:center;text-align:center}
+body[data-header-style="minimal"] header.site{border-bottom:0;background:transparent;backdrop-filter:none;position:static}
+body.theme-classic .home-hero h1,body.theme-classic .creator-name,body.theme-classic h2,body.theme-classic .buy-box h1,body.theme-classic .product-card h3{font-family:var(--ss-heading-font,var(--font-display))}
+body.theme-minimal{--ss-radius:6px}
+body.theme-minimal .wrap{max-width:880px}
+body.theme-minimal .home-hero,body.theme-minimal .creator-head{text-align:left;margin-left:0;padding-top:44px}
+body.theme-minimal .creator-head{align-items:flex-start}
+body.theme-minimal .creator-bio{margin:0}
+body.theme-minimal h1,body.theme-minimal h2,body.theme-minimal .creator-name{font-family:var(--ss-heading-font,system-ui,sans-serif);font-weight:650;letter-spacing:-.03em}
+body.theme-minimal .product-grid{grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:28px}
+body.theme-minimal .product-card{border:0;box-shadow:none;background:transparent}
+body.theme-minimal .product-card img{border-radius:6px}
+body.theme-minimal .price-pill{background:none;border:0;padding:0}
+body.theme-minimal .buy-box{box-shadow:none;border:0;padding:0}
+body.theme-bold h2,body.theme-bold .buy-box h1,body.theme-bold .product-card h3{font-family:var(--ss-heading-font,system-ui,sans-serif);font-weight:800;letter-spacing:-.025em;text-transform:uppercase}
+body.theme-bold .home-hero h1,body.theme-bold .creator-name{font-family:var(--ss-heading-font,system-ui,sans-serif);font-weight:850;letter-spacing:-.035em;text-transform:uppercase;font-size:clamp(36px,6.4vw,64px);line-height:1.02}
+body.theme-bold .btn{font-weight:800;text-transform:uppercase;letter-spacing:.04em;padding:15px 26px}
+body.theme-bold .product-card{border:2px solid var(--ss-text);box-shadow:6px 6px 0 var(--ss-text)}
+body.theme-bold .product-card:hover{transform:translate(-2px,-2px);box-shadow:9px 9px 0 var(--ss-text)}
+body.theme-bold .eyebrow{background:var(--ss-accent);color:#fff;padding:3px 10px;border-radius:4px;display:inline-block}
+body.theme-bold .announcement-bar{font-weight:800;text-transform:uppercase;letter-spacing:.05em}
+body.theme-editorial .wrap{max-width:960px}
+body.theme-editorial h1,body.theme-editorial h2,body.theme-editorial .creator-name,body.theme-editorial .product-card h3{font-family:var(--ss-heading-font,Georgia,'Times New Roman',serif);font-weight:550}
+body.theme-editorial .home-hero{border-top:3px double var(--ss-border-strong);border-bottom:1px solid var(--ss-border);padding:48px 0 36px}
+body.theme-editorial .product-grid{grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:34px 26px}
+body.theme-editorial .product-card{border:0;border-top:2px solid var(--ss-text);border-radius:0;box-shadow:none;background:transparent}
+body.theme-editorial .product-card-body{padding:16px 2px}
+body.theme-editorial .price-pill{background:none;border:0;padding:0;font-family:Georgia,serif}
+body.theme-editorial .buy-box{box-shadow:none}
+body.theme-editorial .ss-richtext,body.theme-editorial .policy-body{font-size:17px;line-height:1.75}
 `;
 
 
@@ -703,10 +862,10 @@ details.coupon-box>summary::-webkit-details-marker{display:none}
 
 /** Shelfstack mark: three shelf planks + one amber book in an ink tile. */
 export function logoMark(size = 36): string {
-  return `<svg class="logo-mark" width="${size}" height="${size}" viewBox="0 0 48 48" role="img" aria-label="shelfstack" focusable="false"><rect width="48" height="48" rx="11" fill="#1C1917"/><rect x="10" y="13" width="28" height="3.4" rx="1.7" fill="#FAF7F0"/><rect x="10" y="23" width="28" height="3.4" rx="1.7" fill="#FAF7F0"/><rect x="10" y="33" width="28" height="3.4" rx="1.7" fill="#FAF7F0"/><rect x="29" y="15.5" width="5.4" height="7.5" rx="1.2" fill="#F59E0B" transform="rotate(9 31.7 19.2)"/><rect x="14" y="25.5" width="4.6" height="7.5" rx="1.2" fill="#FAF7F0" opacity=".55"/></svg>`;
+  return `<svg class="logo-mark" width="${size}" height="${size}" viewBox="0 0 48 48" role="img" aria-label="shelfstack" focusable="false"><rect width="48" height="48" rx="11" fill="#4338CA"/><rect x="10" y="13" width="28" height="3.4" rx="1.7" fill="#FFFFFF"/><rect x="10" y="23" width="28" height="3.4" rx="1.7" fill="#FFFFFF"/><rect x="10" y="33" width="28" height="3.4" rx="1.7" fill="#FFFFFF"/><rect x="29" y="15.5" width="5.4" height="7.5" rx="1.2" fill="#A5B4FC" transform="rotate(9 31.7 19.2)"/><rect x="14" y="25.5" width="4.6" height="7.5" rx="1.2" fill="#FAF7F0" opacity=".55"/></svg>`;
 }
 
-export const FAVICON_LINK = `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%231C1917'/%3E%3Crect x='10' y='13' width='28' height='3.4' rx='1.7' fill='%23FAF7F0'/%3E%3Crect x='10' y='23' width='28' height='3.4' rx='1.7' fill='%23FAF7F0'/%3E%3Crect x='10' y='33' width='28' height='3.4' rx='1.7' fill='%23FAF7F0'/%3E%3Crect x='29' y='15.5' width='5.4' height='7.5' rx='1.2' fill='%23F59E0B' transform='rotate(9 31.7 19.2)'/%3E%3C/svg%3E">`;
+export const FAVICON_LINK = `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%234338CA'/%3E%3Crect x='10' y='13' width='28' height='3.4' rx='1.7' fill='%23FFFFFF'/%3E%3Crect x='10' y='23' width='28' height='3.4' rx='1.7' fill='%23FFFFFF'/%3E%3Crect x='10' y='33' width='28' height='3.4' rx='1.7' fill='%23FFFFFF'/%3E%3Crect x='29' y='15.5' width='5.4' height='7.5' rx='1.2' fill='%23A5B4FC' transform='rotate(9 31.7 19.2)'/%3E%3C/svg%3E">`;
 
 /** One icon system: 24 grid, stroke 1.8, round caps. */
 export const ICON_PATHS: Record<string, string> = {
@@ -771,6 +930,30 @@ export function statusPill(status: string): string {
   return `<span class="badge ${cls}"><span class="dot" aria-hidden="true"></span>${esc(label)}</span>`;
 }
 
+
+
+/** Shared tab bar (v0.14 IA): one page, one job. Tabs are plain links
+ * (?tab=...) so they work without JS, deep-link, and survive refresh.
+ * Panels rendered in the same form use data-tab-panel + the admin UX
+ * script; index/detail/configure/report splits render server-side. */
+export function adminTabs(opts: {
+  base: string;
+  current: string;
+  tabs: Array<{ key: string; label: string; count?: number; href?: string }>;
+  label?: string;
+}): string {
+  const links = opts.tabs.map((t) => {
+    const href = t.href ?? (t.key ? `${opts.base}?tab=${encodeURIComponent(t.key)}` : opts.base);
+    const on = t.key === opts.current;
+    return `<a href="${esc(href)}" class="${on ? "on" : ""}"${on ? ' aria-current="page"' : ""} data-tab-link="${esc(t.key)}">${esc(t.label)}${t.count !== undefined ? `<span class="tab-count">${t.count}</span>` : ""}</a>`;
+  }).join("");
+  return `<nav class="admin-tabs" aria-label="${esc(opts.label ?? "Sections")}">${links}</nav>`;
+}
+
+/** Validates a ?tab= value against an allowlist (no 500s on junk). */
+export function tabParam(raw: string | undefined, allowed: string[], fallback = ""): string {
+  return raw && allowed.includes(raw) ? raw : fallback;
+}
 
 // Versioned external stylesheet: base CSS is served from
 // /assets/shelfstack.css?v=<content hash> with immutable caching, so
@@ -903,7 +1086,7 @@ export function storePage(opts: {
   return `<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#FAF7F0">${FAVICON_LINK}
+<meta name="theme-color" content="#FFFFFF">${FAVICON_LINK}
 <title>${esc(opts.title)}</title>
 ${preconnect}
 <script>
@@ -917,7 +1100,7 @@ window.__shelfstackEvent = function(){ __shelfstackEventQueue.push([].slice.call
 window.__shelfstackIdentify = function(){ __shelfstackIdentifyQueue.push([].slice.call(arguments)); };
 </script>
 ${STYLESHEET_LINK}${theme ? `<style>${themeCssVars(theme)}</style>` : ""}${theme?.customCss ? `<style>${theme.customCss}</style>` : ""}${opts.integrations?.head ?? ""}${opts.extraHead ?? ""}
-</head><body>
+</head><body${theme ? ` class="theme-${esc(theme.themeId)}" data-button-style="${esc(theme.buttonStyle)}" data-header-style="${esc(theme.headerStyle)}" data-card-style="${esc(theme.cardStyle)}" data-density="${esc(theme.density)}"` : ""}>
 ${opts.integrations?.bodyStart ?? ""}
 <a class="skip-link" href="#main">Skip to content</a>
 ${announcement}${opts.announcementCountdownHtml ?? ""}
@@ -1240,7 +1423,7 @@ const ADMIN_UX_SCRIPT = `<script>
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
       var dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      meta.setAttribute('content', dark ? '#171410' : '#FAF7F0');
+      meta.setAttribute('content', dark ? '#0B1220' : '#FFFFFF');
     }
   }
   paintThemeBtn(currentTheme());
@@ -1344,6 +1527,53 @@ const ADMIN_UX_SCRIPT = `<script>
       var el = document.getElementById(id);
       if (el) spy.observe(el);
     });
+  }
+  // ---- in-form tab panels (editor tabs keep one POST intact) ----
+  var tabLinks = document.querySelectorAll('[data-tab-link]');
+  var tabPanels = document.querySelectorAll('[data-tab-panel]');
+  if (tabPanels.length) {
+    // Only links whose key has a panel are managed here; cross-page tab bars
+    // (e.g. API keys / Webhooks / Demo) keep their server-rendered state.
+    var panelKeys = {};
+    tabPanels.forEach(function(el){
+      (el.getAttribute('data-tab-panel') || '').split(' ').forEach(function(k){ panelKeys[k] = true; });
+    });
+    var managedLinks = Array.prototype.filter.call(tabLinks, function(a){
+      return panelKeys[a.getAttribute('data-tab-link')];
+    });
+    var applyTab = function(key){
+      tabPanels.forEach(function(el){
+        var keys = (el.getAttribute('data-tab-panel') || '').split(' ');
+        el.hidden = keys.indexOf(key) === -1;
+      });
+      managedLinks.forEach(function(a){
+        var on = a.getAttribute('data-tab-link') === key;
+        a.classList.toggle('on', on);
+        if (on) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
+      });
+    };
+    tabLinks.forEach(function(a){
+      a.addEventListener('click', function(e){
+        var key = a.getAttribute('data-tab-link');
+        var hasPanel = Array.prototype.some.call(tabPanels, function(el){
+          return (el.getAttribute('data-tab-panel') || '').split(' ').indexOf(key) !== -1;
+        });
+        if (!hasPanel) return; // server-rendered tab: follow the link
+        e.preventDefault();
+        applyTab(key);
+        try {
+          var u = new URL(location.href);
+          if (key) u.searchParams.set('tab', key); else u.searchParams.delete('tab');
+          history.replaceState(null, '', u.toString());
+        } catch (err) {}
+      });
+    });
+    var initial = new URLSearchParams(location.search).get('tab') || '';
+    var known = Array.prototype.some.call(tabPanels, function(el){
+      return (el.getAttribute('data-tab-panel') || '').split(' ').indexOf(initial) !== -1;
+    });
+    var serverOn = managedLinks.filter(function(a){ return a.classList.contains('on'); })[0];
+    applyTab(known ? initial : (serverOn ? serverOn.getAttribute('data-tab-link') : (managedLinks[0] ? managedLinks[0].getAttribute('data-tab-link') : '')));
   }
   // ---- dismissible blocks (remembered per browser) ----
   document.querySelectorAll('[data-dismiss-key]').forEach(function(el){
@@ -1468,8 +1698,8 @@ const ADMIN_NAV: Array<{ group: string; links: Array<[string, string, string]> }
       ["products", "/admin/products", "Products"],
       ["orders", "/admin/orders", "Orders"],
       ["customers", "/admin/customers", "Customers"],
-      ["coupons", "/admin/coupons", "Coupons"],
-      ["promotions", "/admin/promotions", "Promotions"],
+      ["coupons", "/admin/coupons", "Discount codes"],
+      ["promotions", "/admin/promotions", "Automatic discounts"],
       ["inventory", "/admin/inventory", "Inventory"],
     ],
   },
@@ -1518,8 +1748,8 @@ const ADMIN_PURPOSE: Record<string, string> = {
   products: "Create and edit the digital products you sell, their prices, files and offers.",
   orders: "Every order, its payment status, delivery and refunds.",
   customers: "Buyers who have ordered or joined your list, with export and privacy tools.",
-  coupons: "Discount codes buyers can apply at checkout.",
-  promotions: "Automatic offers, codes, spend tiers and payment offers with stacking, limits and a simulator.",
+  coupons: "Codes buyers type at checkout. Automatic offers live under Automatic discounts.",
+  promotions: "Offers that apply on their own: spend tiers, payment offers, stacking and limits. Typed codes live under Discount codes.",
   inventory: "Opt-in stock per product: SKU/GTIN, reservations, low-stock alerts and the movement ledger.",
   analytics: "Traffic, funnel conversion and revenue over time.",
   leads: "Free-download leads and the follow-up email sequences that convert them.",
@@ -1596,7 +1826,7 @@ export function adminPage(opts: {
   return `<!doctype html>
 <html lang="en" data-theme="system"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#FAF7F0">${FAVICON_LINK}
+<meta name="theme-color" content="#FFFFFF">${FAVICON_LINK}
 <title>${esc(opts.title)} · shelfstack admin</title>
 ${STYLESHEET_LINK}<style>${RICH_TEXT_EDITOR_CSS}</style>
 </head><body class="admin">
@@ -1650,7 +1880,7 @@ export function simplePage(title: string, body: string): string {
   return `<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#FAF7F0">${FAVICON_LINK}
+<meta name="theme-color" content="#FFFFFF">${FAVICON_LINK}
 <title>${esc(title)}</title>${STYLESHEET_LINK}
 </head><body>
 <a class="skip-link" href="#main">Skip to content</a>

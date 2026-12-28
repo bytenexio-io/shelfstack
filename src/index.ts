@@ -176,8 +176,8 @@ app.use("*", async (c, next) => {
       html = html.replace('data-theme="system"', `data-theme="${themeCookie}"`);
       if (themeCookie === "dark") {
         html = html.replace(
-          '<meta name="theme-color" content="#FAF7F0">',
-          '<meta name="theme-color" content="#171410">',
+          '<meta name="theme-color" content="#FFFFFF">',
+          '<meta name="theme-color" content="#0B1220">',
         );
       }
     }

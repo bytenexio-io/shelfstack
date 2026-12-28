@@ -6,7 +6,7 @@
 
 import { Hono } from "hono";
 import { AppEnv, esc, fmtMoney, parseMoneyToMinor } from "../lib/core";
-import { adminPage, emptyState, statusPill } from "../lib/html";
+import { adminPage, adminTabs, emptyState, statusPill } from "../lib/html";
 import { audit } from "../lib/security";
 import { bumpCacheVersion } from "../lib/customize";
 import {
@@ -449,7 +449,12 @@ function parsePromotionForm(form: FormData, existing: PromotionRow | null) {
 export function registerAdminPromotions(admin: Admin): void {
   admin.get("/admin/promotions", async (c) => {
     const promotions = await loadAllPromotions(c.env);
-    const body = `<div class="card">
+    const body = `${adminTabs({ base: "/admin/promotions", current: "automatic", label: "Discount sections", tabs: [
+        { key: "automatic", label: "Automatic discounts", href: "/admin/promotions" },
+        { key: "codes", label: "Discount codes", href: "/admin/coupons" },
+        { key: "simulator", label: "Simulator", href: "/admin/promotions/simulator" },
+      ] })}
+    <div class="card">
       <h2 style="margin-top:0">Templates</h2>
       <p style="display:flex;gap:10px;flex-wrap:wrap;margin:0">
         <a class="btn secondary" href="/admin/promotions/new?template=percent_code">Percent code</a>
@@ -457,7 +462,7 @@ export function registerAdminPromotions(admin: Admin): void {
         <a class="btn secondary" href="/admin/promotions/new?template=payment">Payment offer</a>
         <a class="btn secondary" href="/admin/promotions/simulator">Simulator</a>
       </p>
-      <p class="muted">Evaluation order: geo/PPP price, then automatic rules, then the buyer's code, then gateway/payment offers. Legacy coupons appear here as exclusive code rules and keep working from Admin → Coupons.</p>
+      <p class="muted">Order: geo price → automatic rules → buyer code → payment offers.</p>
     </div>
     <div class="card" style="margin-top:18px">
     ${promotions.length ? `<div class="table-wrap"><table class="table-cards"><thead><tr><th scope="col">Promotion</th><th scope="col">Rule</th><th scope="col">Status</th><th scope="col">Used</th><th scope="col">Actions</th></tr></thead><tbody>
@@ -480,9 +485,9 @@ export function registerAdminPromotions(admin: Admin): void {
     })}
     </div>`;
     return c.html(adminPage({
-      title: "Promotions",
+      title: "Automatic discounts",
       active: "promotions",
-      actionHtml: `<a class="btn" href="/admin/promotions/new">New promotion</a>`,
+      actionHtml: `<a class="btn" href="/admin/promotions/new">New automatic discount</a>`,
       body,
     }));
   });
@@ -597,7 +602,11 @@ export function registerAdminPromotions(admin: Admin): void {
         <a class="btn secondary" href="/admin/promotions">Back to promotions</a></p>
       </form>
     </div>${resultHtml}`;
-    return c.html(adminPage({ title: "Promotion simulator", active: "promotions", body }));
+    return c.html(adminPage({ title: "Discount simulator", active: "promotions", body: `${adminTabs({ base: "/admin/promotions", current: "simulator", label: "Discount sections", tabs: [
+        { key: "automatic", label: "Automatic discounts", href: "/admin/promotions" },
+        { key: "codes", label: "Discount codes", href: "/admin/coupons" },
+        { key: "simulator", label: "Simulator", href: "/admin/promotions/simulator" },
+      ] })}${body}` }));
   });
 
   admin.get("/admin/promotions/:id", async (c) => {
@@ -749,10 +758,16 @@ export function registerAdminPromotions(admin: Admin): void {
       reason: string; actor: string; note: string; title: string;
     }>().catch(() => ({ results: [] as never[] }));
     const tracked = products.results.filter((prod) => prod.track_stock);
-    const body = `${low.length ? `<div class="flash warn" role="alert"><strong>Low stock:</strong> ${low.map((prod) => `${esc(prod.title)} (${prod.available} available)`).join(", ")}. One email alert is sent per downward threshold crossing.</div>` : ""}
-    <div class="card">
+    const adjustError = c.req.query("error") ?? "";
+    const body = `${adjustError ? `<div class="flash error" role="alert">${esc(adjustError)}</div>` : ""}
+    ${adminTabs({ base: "/admin/inventory", current: "stock", label: "Inventory sections", tabs: [
+      { key: "stock", label: "Stock", count: tracked.length },
+      { key: "movements", label: "Movements", count: movements.results.length },
+    ] })}
+    ${low.length ? `<div class="flash warn" role="alert"><strong>Low stock:</strong> ${low.map((prod) => `${esc(prod.title)} (${prod.available} available)`).join(", ")}. One email alert is sent per downward threshold crossing.</div>` : ""}
+    <div class="card" data-tab-panel="stock">
       <h2 style="margin-top:0">Stock</h2>
-      <p class="muted">Light inventory is opt-in per product (edit a product → Inventory). Available = on hand − reserved. Checkout reserves tracked stock for 30 minutes before payment; payment commits it, failure or expiry releases it.</p>
+      <p class="muted">Opt-in per product. Available = on hand − reserved; checkout reserves for 30 minutes.</p>
       ${products.results.length ? `<div class="table-wrap"><table class="table-cards"><thead><tr><th scope="col">Product</th><th scope="col">SKU / GTIN</th><th scope="col" class="num">On hand</th><th scope="col" class="num">Reserved</th><th scope="col" class="num">Available</th><th scope="col">State</th><th scope="col">Adjust on hand</th></tr></thead><tbody>
       ${products.results.map((prod) => {
         const available = availableStock(prod);
@@ -781,7 +796,7 @@ export function registerAdminPromotions(admin: Admin): void {
       })}
       ${tracked.length === 0 && products.results.length ? '<p class="muted">No product tracks stock yet — everything is unlimited until you opt a product in.</p>' : ""}
     </div>
-    <div class="card" style="margin-top:18px">
+    <div class="card" data-tab-panel="movements">
       <h2 style="margin-top:0">Recent stock movements</h2>
       ${movements.results.length ? `<table><tr><th scope="col">When (UTC)</th><th scope="col">Product</th><th scope="col">On hand</th><th scope="col">Reserved</th><th scope="col">Reason</th><th scope="col">By</th></tr>
       ${movements.results.map((m) => `<tr><td>${esc(m.created_at)}</td><td>${esc(m.title)}</td><td>${m.delta_on_hand > 0 ? "+" : ""}${m.delta_on_hand}</td><td>${m.delta_reserved > 0 ? "+" : ""}${m.delta_reserved}</td><td>${esc(m.reason)}${m.note ? ` — ${esc(m.note)}` : ""}</td><td>${esc(m.actor)}</td></tr>`).join("")}</table>`
@@ -798,9 +813,10 @@ export function registerAdminPromotions(admin: Admin): void {
     const result = await adjustStock(c.env, c.req.param("id"), {
       setOnHand, reason, actor: actor(c),
     });
-    if (!("error" in result)) {
-      await audit(c.env, actor(c), "stock_adjusted", `${c.req.param("id")}: on_hand=${result.onHand} (${reason})`);
+    if ("error" in result) {
+      return c.redirect(`/admin/inventory?error=${encodeURIComponent(result.error)}`);
     }
+    await audit(c.env, actor(c), "stock_adjusted", `${c.req.param("id")}: on_hand=${result.onHand} (${reason})`);
     return c.redirect("/admin/inventory");
   });
 }

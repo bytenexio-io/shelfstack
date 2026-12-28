@@ -107,7 +107,8 @@ outbound webhooks (v0.11.0):
   on unsubscribe and on purchase — any/related/never), lead list with
   filters + CSV export, conversion tracking when a lead buys, and
   per-magnet analytics (views, opt-in/confirm rates, sequence
-  sent/clicks, conversions) under cookie consent
+  sent/clicks, conversions) under cookie consent — organised as
+  Leads / Magnets / Sequences / Analytics / Forms & embed tabs
 - TEST gateway for local funnel testing (off by default, clearly labelled)
 - Editable policy pages (privacy, terms, refunds, digital delivery, cookies)
   with starter templates you must review; footer + checkout links; terms
@@ -131,11 +132,20 @@ outbound webhooks (v0.11.0):
   CSV, idempotent products/coupons import, webhook log with replay,
   order reconciliation, error log, extended health checks, checkout
   idempotency keys
-- Theme editor: logo upload, brand colours with contrast warnings,
-  system font stacks (no external font requests), announcement bar,
-  tagline/footer, sanitised custom CSS, and custom JS behind an
-  explicit warning toggle (consent-gated, audit-logged; admin is never
-  themed, so you cannot lock yourself out)
+- Themes (Admin → Theme): four storefront themes (Classic / Minimal /
+  Bold / Editorial), each with five one-click palettes, plus a
+  customizer with live preview — colours (hex-validated), heading/body
+  font pairing (system stacks, no external font requests), radius,
+  button/header/card style, density, logo, announcement bar,
+  tagline/footer. Custom CSS/JS live in their own tab (sanitised /
+  warning-gated, audit-logged; admin is never themed, so you cannot
+  lock yourself out). Switching themes never touches products,
+  content or custom CSS
+- Admin IA: one page, one job — tabbed sections everywhere (Leads
+  list/magnets/sequences/analytics/forms, product editor, order
+  detail, analytics, discounts, integrations, security, ops…),
+  neutral indigo-accent palette with dark mode, dense tables,
+  mobile bottom nav + scrollable tabs
 - Three PDP templates (classic / minimal / bold long-form) selectable
   per product with admin preview links, plus per-product section
   toggles (benefits / FAQ / guarantee / testimonials)

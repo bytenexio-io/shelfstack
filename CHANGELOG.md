@@ -3,6 +3,44 @@
 All notable changes to Shelfstack are documented here. The project is in
 early public development; versions are pre-1.0 and may change without notice.
 
+## 0.14.0 — Admin IA + palette overhaul, storefront themes, technical audit fixes
+
+No schema migration (theme choices are settings keys with safe
+fallbacks; older databases upgrade by deploying). Full audit:
+`docs/UI-AUDIT-V3.md`.
+
+- **One page, one job**: shared tab bar across admin. Leads splits
+  into Leads (list only) / Magnets / Sequences / Analytics /
+  Forms & embed; Theme into Gallery / Customize / Custom code;
+  product editor Details/Media/Pricing/Funnel/Advanced; order
+  detail, analytics, inventory, testimonials, countdowns, geo,
+  licenses, integrations, developer, security, backup and ops
+  likewise. Coupons/Promotions renamed Discount codes / Automatic
+  discounts with one cross-linked tab bar + simulator. Old POST
+  endpoints unchanged; junk `?tab=` falls back safely.
+- **Admin palette**: warm paper/ochre replaced with refined
+  neutrals + indigo accent (`#4338CA`), white surfaces, slate
+  borders/ink, dark `#0B1220`/`#111827`, system font, tabular
+  numerals, 38px inputs, dense tables, mobile bottom nav +
+  scrollable tabs. Storefront keeps owner colours.
+- **Four storefront themes** (Classic/Minimal/Bold/Editorial,
+  distinct layout + typography), five curated palettes each,
+  one-click apply, and a customizer with live-preview iframe:
+  hex-validated colours, font pairing, radius, button/header/
+  card style, density, announcement. Home/PDP/checkout respect
+  it; custom CSS survives theme switches.
+- **Technical fixes**: strict money parser (invalid/negative/
+  exponent input no longer becomes a price; decimal half-up);
+  stock adjust rejects negative/below-reserved and is
+  compare-and-swap; backup import restores allowlisted
+  non-secret settings + product inventory fields; coupon
+  percent/limit/expiry validation; LIKE wildcards escaped in
+  admin search; invalid theme colours rejected; dark-mode
+  theme-color fixed; partial theme saves cannot wipe other tabs;
+  customizer preview framing (storefront same-origin only, admin
+  stays unframeable) and two-tab-bar panel bug fixed after the
+  screenshot pass. Smoke: 635/635.
+
 ## 0.13.1 — Hotfix: admin login 500 on Cloudflare Workers
 
 - PBKDF2 iterations back to 100,000: Workers WebCrypto caps

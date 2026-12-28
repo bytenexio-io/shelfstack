@@ -12,7 +12,7 @@ import {
   parseMoneyToMinor,
   setSetting,
 } from "../lib/core";
-import { adminPage } from "../lib/html";
+import { adminPage, adminTabs, tabParam } from "../lib/html";
 import { audit } from "../lib/security";
 import {
   COUNTDOWN_SCRIPT,
@@ -21,12 +21,20 @@ import {
   SOCIAL_PROOF_COMPLIANCE_NOTE,
   TestimonialRow,
   bumpCacheVersion,
+  BUTTON_STYLES,
+  CARD_STYLES,
+  DENSITIES,
+  HEADER_STYLES,
+  RADIUS_OPTIONS,
+  STORE_THEMES,
   countdownHtml,
   getTheme,
   parseCsv,
   sanitizeCustomCss,
   starsHtml,
+  storeTheme,
   testimonialImportKey,
+  themePalette,
   themeContrastWarnings,
   validHexColor,
 } from "../lib/customize";
@@ -48,79 +56,198 @@ export function registerAdminCustomize(admin: Admin): void {
     const t = await getTheme(c.env);
     const warnings = themeContrastWarnings(t);
     const saved = c.req.query("saved");
+    const error = c.req.query("error") ?? "";
+    const tab = tabParam(c.req.query("tab"), ["customize", "code"], "gallery");
     const colorField = (name: string, label: string, value: string) => `
       <div><label for="${name}">${label}</label>
-      <input id="${name}" name="${name}" type="color" value="${esc(value)}" style="height:48px;padding:4px">
-      <div class="muted">${esc(value)}</div></div>`;
-    return c.html(
-      adminPage({
-        title: "Theme & conversion",
-        active: "theme",
-        body: `${saved ? '<p class="badge">Theme saved. Storefront pages were refreshed.</p>' : ""}
-        ${warnings.length ? `<div class="card" style="background:#fffbeb;border-color:#f59e0b;margin-bottom:18px"><strong>Contrast warning</strong><ul style="margin:8px 0 0;line-height:1.7">${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul><p class="muted">You can keep these colours, but readable text sells better and is an accessibility requirement in many places.</p></div>` : ""}
-        <form method="post" action="/admin/theme" enctype="multipart/form-data">
-        <div class="card"><h2 style="margin-top:0">Brand</h2>
-          <label for="logo">Logo (upload; replaces the store-name text in the header)</label>
-          <input id="logo" type="file" name="logo" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-ss-image-optimize>
-          ${t.logoKey ? `<p class="muted">Current logo: ${esc(t.logoKey)}</p>${check("remove_logo", "Remove current logo", false)}` : ""}
-          <div class="grid cols4">
+      <div class="color-field">
+        <input id="${name}-picker" type="color" value="${esc(value)}" data-color-picker="${name}" aria-label="${label} colour picker">
+        <input id="${name}" name="${name}" type="text" value="${esc(value)}" pattern="#[0-9a-fA-F]{6}" maxlength="7" data-color-text aria-describedby="${name}-hint">
+      </div>
+      <p class="field-hint" id="${name}-hint">Hex like ${esc(value)}</p></div>`;
+    const selectField = (name: string, label: string, options: Array<[string, string]>, current: string) => `
+      <div><label for="${name}">${label}</label>
+      <select id="${name}" name="${name}" data-preview-select="${name}">
+        ${options.map(([v, l]) => `<option value="${esc(v)}" ${current === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
+      </select></div>`;
+    const marker = (name: string) => `<input type="hidden" name="_has_${name}" value="1">`;
+
+    const galleryHtml = `
+      <p class="muted" style="margin-top:0">Pick a theme, then a palette. Switching never touches products, content or your custom CSS.</p>
+      <div class="theme-grid">
+      ${STORE_THEMES.map((theme) => {
+        const current = theme.id === t.themeId;
+        const hero = theme.palettes[0];
+        return `<div class="theme-card ${current ? "current" : ""}">
+          <div class="theme-mock" style="background:${hero.background};color:${hero.text}" aria-hidden="true">
+            <div class="mock-bar" style="background:${hero.text}"></div>
+            <div class="mock-line" style="background:${hero.text}"></div>
+            <div class="mock-line" style="background:${hero.text};width:58%"></div>
+            <span class="mock-btn" style="background:${hero.primary};color:${hero.background};border-radius:${theme.buttonStyle === "pill" ? "999px" : "6px"}">Buy now</span>
+          </div>
+          <div class="theme-card-body">
+            <h3>${esc(theme.label)} ${current ? '<span class="badge info">Current</span>' : ""}</h3>
+            <p class="muted" style="margin:0">${esc(theme.blurb)}</p>
+            ${theme.palettes.map((pl) => `
+              <form method="post" action="/admin/theme" style="margin:0">
+                <input type="hidden" name="_partial" value="gallery">
+                <input type="hidden" name="theme_id" value="${theme.id}">
+                <input type="hidden" name="theme_palette" value="${pl.id}">
+                <button class="palette-row ${current && t.palette === pl.id ? "on" : ""}" type="submit" aria-label="Apply ${esc(theme.label)} theme with ${esc(pl.label)} palette">
+                  <span class="swatches" aria-hidden="true"><span style="background:${pl.primary}"></span><span style="background:${pl.accent}"></span><span style="background:${pl.background}"></span><span style="background:${pl.text}"></span></span>
+                  <span>${esc(pl.label)}</span>
+                  ${current && t.palette === pl.id ? '<span class="badge" style="margin-left:auto">Applied</span>' : ""}
+                </button>
+              </form>`).join("")}
+          </div>
+        </div>`;
+      }).join("")}
+      </div>`;
+
+    const customizeHtml = `
+      ${warnings.length ? `<div class="flash warn" role="alert"><strong>Contrast warning.</strong><ul style="margin:8px 0 0;line-height:1.7">${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""}
+      <div class="customizer-grid">
+      <form method="post" action="/admin/theme" enctype="multipart/form-data" data-customizer>
+        <input type="hidden" name="_partial" value="customize">
+        <div class="card"><h2 style="margin-top:0">Colours</h2>
+          <div class="grid cols2">
             ${colorField("theme_primary_color", "Primary (buttons)", t.primary)}
             ${colorField("theme_accent_color", "Accent (links)", t.accent)}
             ${colorField("theme_background_color", "Background", t.background)}
             ${colorField("theme_text_color", "Text", t.text)}
           </div>
-          <label for="theme_font">Font (system stacks — no external font requests)</label>
-          <select id="theme_font" name="theme_font">
-            ${Object.entries(FONT_STACKS).map(([key, f]) => `<option value="${key}" ${t.font === key ? "selected" : ""}>${esc(f.label)}</option>`).join("")}
-          </select>
-          <label for="store_tagline">Store tagline (home page + search description)</label>
-          <input id="store_tagline" name="store_tagline" value="${esc(t.tagline)}" placeholder="Practical cookbooks for real kitchens">
-          <label for="footer_text">Footer text (blank = default line)</label>
-          <textarea id="footer_text" name="footer_text" rows="2">${esc(t.footerText)}</textarea>
+          <div class="grid cols2">
+            ${selectField("theme_heading_font", "Heading font", Object.entries(FONT_STACKS).map(([k, f]) => [k, f.label] as [string, string]), t.headingFont)}
+            ${selectField("theme_font", "Body font", Object.entries(FONT_STACKS).map(([k, f]) => [k, f.label] as [string, string]), t.font)}
+            ${selectField("theme_radius", "Corner radius", Object.entries(RADIUS_OPTIONS).map(([k, r]) => [k, r.label] as [string, string]), t.radius)}
+            ${selectField("theme_button_style", "Button style", [["solid", "Solid"], ["outline", "Outline"], ["pill", "Pill"]], t.buttonStyle)}
+            ${selectField("theme_header_style", "Header style", [["standard", "Standard"], ["centered", "Centered"], ["minimal", "Minimal"]], t.headerStyle)}
+            ${selectField("theme_card_style", "Card style", [["shadow", "Soft shadow"], ["bordered", "Bordered"], ["flat", "Flat"]], t.cardStyle)}
+            ${selectField("theme_density", "Density", [["comfortable", "Comfortable"], ["compact", "Compact"]], t.density)}
+          </div>
+          <p class="field-hint">System font stacks only — no external font requests, faster pages.</p>
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Announcement bar</h2>
-          ${check("announcement_enabled", "Show announcement bar", t.announcementEnabled)}
-          <label for="announcement_text">Text</label>
+        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Brand &amp; announcement</h2>
+          <label for="logo">Logo (replaces store-name text)</label>
+          <input id="logo" type="file" name="logo" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-ss-image-optimize>
+          ${t.logoKey ? `<p class="muted">Current logo: ${esc(t.logoKey)}</p>${marker("remove_logo")}${check("remove_logo", "Remove current logo", false)}` : ""}
+          <label for="store_tagline">Store tagline</label>
+          <input id="store_tagline" name="store_tagline" value="${esc(t.tagline)}" placeholder="Practical cookbooks for real kitchens">
+          <label for="footer_text">Footer text (blank = default)</label>
+          <textarea id="footer_text" name="footer_text" rows="2">${esc(t.footerText)}</textarea>
+          ${marker("announcement_enabled")}${check("announcement_enabled", "Show announcement bar", t.announcementEnabled)}
+          <label for="announcement_text">Announcement text</label>
           <input id="announcement_text" name="announcement_text" value="${esc(t.announcementText)}" placeholder="Launch week: 20% off everything">
-          <label for="announcement_link">Link (optional; /path or https://…)</label>
+          <label for="announcement_link">Announcement link (/path or https://…)</label>
           <input id="announcement_link" name="announcement_link" value="${esc(t.announcementLink)}" placeholder="/p/my-book">
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Reviews &amp; social proof</h2>
+        <details class="adv"><summary>Reviews, social proof &amp; exit intent<span class="chev" aria-hidden="true"></span></summary>
+        <div class="adv-body">
           <p class="muted">${esc(SOCIAL_PROOF_COMPLIANCE_NOTE)}</p>
-          ${check("aggregate_rating_enabled", "Include aggregate rating in product structured data (JSON-LD) — only ever from real visible reviews in Admin → Testimonials", t.aggregateRatingEnabled)}
-          ${check("social_proof_enabled", "Show real order counts (“X orders delivered”) on product pages", t.socialProofEnabled)}
-          <label for="social_proof_threshold">Only show order counts at or above (so small numbers never display)</label>
+          ${marker("aggregate_rating_enabled")}${check("aggregate_rating_enabled", "Aggregate rating in product structured data (real visible reviews only)", t.aggregateRatingEnabled)}
+          ${marker("social_proof_enabled")}${check("social_proof_enabled", "Show real order counts on product pages", t.socialProofEnabled)}
+          <label for="social_proof_threshold">Only show counts at or above</label>
           <input id="social_proof_threshold" name="social_proof_threshold" type="number" min="1" step="1" value="${t.socialProofThreshold}" style="max-width:220px">
-        </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Exit-intent coupon</h2>
-          <p class="muted">Shown once per session on product pages when a visitor looks like leaving (desktop mouse to the top of the window; mobile back-button / fast scroll-up heuristic). The coupon must exist and be active, or the modal never shows.</p>
-          ${check("exit_intent_enabled", "Enable exit-intent coupon modal", t.exitIntentEnabled)}
-          <label for="exit_intent_coupon">Coupon code (must exist in Admin → Coupons)</label>
+          ${marker("exit_intent_enabled")}${check("exit_intent_enabled", "Enable exit-intent coupon modal", t.exitIntentEnabled)}
+          <label for="exit_intent_coupon">Coupon code (must exist under Discount codes)</label>
           <input id="exit_intent_coupon" name="exit_intent_coupon" value="${esc(t.exitIntentCoupon)}" placeholder="SAVE10">
           <label for="exit_intent_headline">Headline</label>
           <input id="exit_intent_headline" name="exit_intent_headline" value="${esc(t.exitIntentHeadline)}" placeholder="Wait — take 10% off">
           <label for="exit_intent_text">Text</label>
           <textarea id="exit_intent_text" name="exit_intent_text" rows="2">${esc(t.exitIntentText)}</textarea>
+        </div></details>
+        <div class="sticky-save-bar"><p class="muted">Preview updates live. Nothing changes for buyers until you save.</p>
+        <button class="btn" type="submit">Save customizer</button></div>
+      </form>
+      <div>
+        <div class="card" style="padding:14px">
+          <div class="card-head"><h2>Live preview</h2><a class="btn secondary small" href="/" target="_blank" rel="noopener">Open store</a></div>
+          <iframe class="preview-frame" data-preview-frame src="/" title="Storefront live preview"></iframe>
+          <p class="field-hint">Your home page with unsaved colours applied. Save to publish.</p>
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Search engines</h2>
-          <label for="robots_txt">robots.txt (blank = sensible default; the sitemap line is added automatically)</label>
-          <textarea id="robots_txt" name="robots_txt" rows="6" placeholder="User-agent: *&#10;Allow: /&#10;Disallow: /admin">${esc(t.robotsTxt)}</textarea>
-          <p class="muted">Sitemap: <a href="/sitemap.xml" target="_blank" rel="noopener">/sitemap.xml</a> · Robots: <a href="/robots.txt" target="_blank" rel="noopener">/robots.txt</a>. Per-product meta title/description live on each product's edit page.</p>
-        </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Custom CSS</h2>
-          <p class="muted">Applied to the storefront, checkout and policy pages (never the admin, so you cannot lock yourself out). Dangerous constructs are stripped on save: @import, scriptable url(), expression(), behavior. Saves are audit-logged.</p>
+      </div>
+      </div>
+      <script>
+      (function(){
+        var frame = document.querySelector('[data-preview-frame]');
+        var form = document.querySelector('[data-customizer]');
+        if (!frame || !form) return;
+        var varMap = { theme_primary_color:'--ss-primary', theme_accent_color:'--ss-accent',
+          theme_background_color:'--ss-bg', theme_text_color:'--ss-text' };
+        function apply(){
+          try {
+            var doc = frame.contentDocument;
+            if (!doc || !doc.documentElement) return;
+            Object.keys(varMap).forEach(function(name){
+              var input = form.querySelector('[name="' + name + '"]');
+              if (input && /^#[0-9a-fA-F]{6}$/.test(input.value)) {
+                doc.documentElement.style.setProperty(varMap[name], input.value);
+              }
+            });
+            var bs = form.querySelector('[name="theme_button_style"]');
+            if (bs && doc.body) doc.body.setAttribute('data-button-style', bs.value);
+            var hs = form.querySelector('[name="theme_header_style"]');
+            if (hs && doc.body) doc.body.setAttribute('data-header-style', hs.value);
+            var cs = form.querySelector('[name="theme_card_style"]');
+            if (cs && doc.body) doc.body.setAttribute('data-card-style', cs.value);
+            var dn = form.querySelector('[name="theme_density"]');
+            if (dn && doc.body) doc.body.setAttribute('data-density', dn.value);
+          } catch (e) { /* preview is best-effort */ }
+        }
+        frame.addEventListener('load', apply);
+        form.addEventListener('input', function(e){
+          var picker = e.target.closest ? e.target.closest('[data-color-picker]') : null;
+          if (picker) {
+            var text = form.querySelector('[name="' + picker.getAttribute('data-color-picker') + '"]');
+            if (text) text.value = picker.value;
+          }
+          var textInput = e.target.closest ? e.target.closest('[data-color-text]') : null;
+          if (textInput && /^#[0-9a-fA-F]{6}$/.test(textInput.value)) {
+            var p = document.getElementById(textInput.name + '-picker');
+            if (p) p.value = textInput.value;
+          }
+          apply();
+        });
+        form.addEventListener('change', apply);
+      })();
+      </script>`;
+
+    const codeHtml = `
+      <form method="post" action="/admin/theme">
+        <input type="hidden" name="_partial" value="code">
+        <div class="card"><h2 style="margin-top:0">Custom CSS</h2>
+          <p class="muted">Storefront only (never admin). @import, scriptable url(), expression() and behavior are stripped on save. Audit-logged.</p>
           <label for="custom_css">Custom CSS</label>
-          <textarea id="custom_css" name="custom_css" rows="8" placeholder=".price { letter-spacing: .5px }">${esc(t.customCss)}</textarea>
+          <textarea id="custom_css" name="custom_css" rows="10" placeholder=".price { letter-spacing: .5px }">${esc(t.customCss)}</textarea>
         </div>
-        <div class="card" style="margin-top:18px;background:#fef2f2;border-color:#fecaca"><h2 style="margin-top:0">Custom JavaScript — advanced</h2>
-          <p><strong>Warning:</strong> custom JavaScript runs in your buyers' browsers with full access to the page. Only paste code you wrote or fully trust — a malicious snippet can steal checkouts. It runs only after the visitor accepts cookie consent (or immediately if you disabled the consent banner), never in the admin, and every change is audit-logged.</p>
-          ${check("custom_js_enabled", "Enable custom JavaScript on the storefront", t.customJsEnabled)}
-          ${check("custom_js_ack", "I understand the warning above and this code is mine / fully trusted", false)}
+        <div class="card danger-zone" style="margin-top:18px"><h2 style="margin-top:0">Custom JavaScript</h2>
+          <p><strong>Warning:</strong> runs in buyers' browsers with full page access. Only code you wrote or fully trust. Runs after cookie consent, never in admin, audit-logged.</p>
+          ${marker("custom_js_enabled")}${check("custom_js_enabled", "Enable custom JavaScript", t.customJsEnabled)}
+          ${check("custom_js_ack", "I understand the warning and this code is mine / fully trusted", false)}
           <label for="custom_js">Custom JavaScript</label>
           <textarea id="custom_js" name="custom_js" rows="8">${esc(t.customJs)}</textarea>
         </div>
-        <p style="margin-top:22px"><button class="btn" type="submit">Save theme</button></p>
-        </form>`,
+        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Search engines</h2>
+          <label for="robots_txt">robots.txt (blank = default; sitemap line added automatically)</label>
+          <textarea id="robots_txt" name="robots_txt" rows="6" placeholder="User-agent: *&#10;Allow: /&#10;Disallow: /admin">${esc(t.robotsTxt)}</textarea>
+          <p class="muted">Sitemap: <a href="/sitemap.xml" target="_blank" rel="noopener">/sitemap.xml</a> · Robots: <a href="/robots.txt" target="_blank" rel="noopener">/robots.txt</a></p>
+        </div>
+        <p style="margin-top:22px"><button class="btn" type="submit">Save custom code</button></p>
+      </form>`;
+
+    return c.html(
+      adminPage({
+        title: "Theme",
+        active: "theme",
+        subtitle: `Current: ${storeTheme(t.themeId).label}${t.palette ? ` · ${esc(themePalette(t.themeId, t.palette)?.label ?? "custom colours")}` : " · custom colours"}`,
+        body: `${saved ? '<div class="flash success" role="status">Theme saved. Storefront pages were refreshed.</div>' : ""}
+        ${error ? `<div class="flash error" role="alert">${esc(error)}</div>` : ""}
+        ${adminTabs({ base: "/admin/theme", current: tab, label: "Theme sections", tabs: [
+          { key: "gallery", label: "Gallery" },
+          { key: "customize", label: "Customize" },
+          { key: "code", label: "Custom code" },
+        ] })}
+        ${tab === "gallery" ? galleryHtml : tab === "customize" ? customizeHtml : codeHtml}`,
       }),
     );
   });
@@ -130,8 +257,50 @@ export function registerAdminCustomize(admin: Admin): void {
     const before = await getTheme(c.env);
     const str = (name: string, max = 2000) =>
       String(form.get(name) ?? "").slice(0, max);
-    const jsEnabled = form.get("custom_js_enabled") === "1";
-    const customJs = str("custom_js", 50000);
+    const partial = str("_partial", 32);
+    // Gallery one-click apply: theme layout defaults + palette
+    // colours. Products/content/custom CSS are untouched.
+    if (partial === "gallery") {
+      const theme = storeTheme(str("theme_id", 32));
+      const palette = themePalette(theme.id, str("theme_palette", 64)) ?? theme.palettes[0];
+      const applied: Record<string, string> = {
+        theme_id: theme.id,
+        theme_palette: palette.id,
+        theme_primary_color: palette.primary,
+        theme_accent_color: palette.accent,
+        theme_background_color: palette.background,
+        theme_text_color: palette.text,
+        theme_heading_font: theme.headingFont,
+        theme_font: theme.font,
+        theme_radius: theme.radius,
+        theme_button_style: theme.buttonStyle,
+        theme_header_style: theme.headerStyle,
+        theme_card_style: theme.cardStyle,
+        theme_density: theme.density,
+      };
+      for (const [key, value] of Object.entries(applied)) {
+        await setSetting(c.env, key, value);
+      }
+      await audit(c.env, actor(c), "theme_applied", `${theme.id}/${palette.id}`);
+      await bumpCacheVersion(c.env);
+      return c.redirect("/admin/theme?tab=gallery&saved=1");
+    }
+    // Invalid colours are rejected, never silently replaced (v0.14).
+    for (const name of ["theme_primary_color", "theme_accent_color", "theme_background_color", "theme_text_color"]) {
+      if (form.has(name)) {
+        const v = str(name, 32).trim();
+        if (v && !/^#[0-9a-fA-F]{6}$/.test(v)) {
+          return c.redirect(
+            "/admin/theme?tab=customize&error=" +
+              encodeURIComponent(`Invalid colour "${v}" — use a 6-digit hex like #4338ca. Nothing was saved.`),
+          );
+        }
+      }
+    }
+    const jsEnabled = partial && !form.has("_has_custom_js_enabled")
+      ? before.customJsEnabled
+      : form.get("custom_js_enabled") === "1";
+    const customJs = form.has("custom_js") ? str("custom_js", 50000) : before.customJs;
     if (
       jsEnabled &&
       customJs.trim() &&
@@ -149,9 +318,13 @@ export function registerAdminCustomize(admin: Admin): void {
         400,
       );
     }
-    const exitEnabled = form.get("exit_intent_enabled") === "1";
-    const exitCoupon = str("exit_intent_coupon", 64).trim().toUpperCase();
-    if (exitEnabled) {
+    const exitEnabled = partial && !form.has("_has_exit_intent_enabled")
+      ? before.exitIntentEnabled
+      : form.get("exit_intent_enabled") === "1";
+    const exitCoupon = form.has("exit_intent_coupon")
+      ? str("exit_intent_coupon", 64).trim().toUpperCase()
+      : before.exitIntentCoupon;
+    if (exitEnabled && (!partial || form.has("_has_exit_intent_enabled") || form.has("exit_intent_coupon"))) {
       const coupon = exitCoupon
         ? await c.env.DB.prepare(
             "SELECT id FROM coupons WHERE code = ? AND active = 1",
@@ -172,33 +345,54 @@ export function registerAdminCustomize(admin: Admin): void {
         );
       }
     }
-    const { css: cleanCss, removed } = sanitizeCustomCss(str("custom_css", 20000));
+    const { css: cleanCss, removed } = form.has("custom_css")
+      ? sanitizeCustomCss(str("custom_css", 20000))
+      : { css: before.customCss, removed: [] as string[] };
     const thresholdRaw = Math.round(Number(form.get("social_proof_threshold")));
-    const values: Record<string, string> = {
-      theme_primary_color: validHexColor(str("theme_primary_color", 7), before.primary),
-      theme_accent_color: validHexColor(str("theme_accent_color", 7), before.accent),
-      theme_background_color: validHexColor(str("theme_background_color", 7), before.background),
-      theme_text_color: validHexColor(str("theme_text_color", 7), before.text),
-      theme_font: FONT_STACKS[str("theme_font", 32)] ? str("theme_font", 32) : "system",
-      store_tagline: str("store_tagline", 200).trim(),
-      footer_text: str("footer_text", 500).trim(),
-      announcement_enabled: form.get("announcement_enabled") === "1" ? "1" : "0",
-      announcement_text: str("announcement_text", 200).trim(),
-      announcement_link: str("announcement_link", 500).trim(),
-      aggregate_rating_enabled: form.get("aggregate_rating_enabled") === "1" ? "1" : "0",
-      social_proof_enabled: form.get("social_proof_enabled") === "1" ? "1" : "0",
-      social_proof_threshold: String(
-        Number.isFinite(thresholdRaw) && thresholdRaw > 0 ? thresholdRaw : 25,
-      ),
-      exit_intent_enabled: exitEnabled ? "1" : "0",
-      exit_intent_coupon: exitCoupon,
-      exit_intent_headline: str("exit_intent_headline", 200).trim(),
-      exit_intent_text: str("exit_intent_text", 1000).trim(),
-      robots_txt: str("robots_txt", 4000).trim(),
-      custom_css: cleanCss,
-      custom_js: customJs,
-      custom_js_enabled: jsEnabled ? "1" : "0",
+    // Partial saves (tab forms) only write fields they submitted;
+    // checkboxes write only when their marker is present. Legacy
+    // full-form posts keep the original write-everything behaviour.
+    const values: Record<string, string> = {};
+    const put = (key: string, value: string, present: boolean) => {
+      if (!partial || present) values[key] = value;
     };
+    const checkVal = (name: string) =>
+      form.get(name) === "1" ? "1" : "0";
+    put("theme_primary_color", validHexColor(str("theme_primary_color", 7), before.primary), form.has("theme_primary_color"));
+    put("theme_accent_color", validHexColor(str("theme_accent_color", 7), before.accent), form.has("theme_accent_color"));
+    put("theme_background_color", validHexColor(str("theme_background_color", 7), before.background), form.has("theme_background_color"));
+    put("theme_text_color", validHexColor(str("theme_text_color", 7), before.text), form.has("theme_text_color"));
+    // Hand-edited colours mean the palette is now custom.
+    if (partial === "customize" && ["theme_primary_color","theme_accent_color","theme_background_color","theme_text_color"].some((n) => form.has(n))) {
+      const pal = themePalette(before.themeId, before.palette);
+      const matches = pal &&
+        values.theme_primary_color === pal.primary && values.theme_accent_color === pal.accent &&
+        values.theme_background_color === pal.background && values.theme_text_color === pal.text;
+      if (!matches) values.theme_palette = "";
+    }
+    put("theme_font", FONT_STACKS[str("theme_font", 32)] ? str("theme_font", 32) : "system", form.has("theme_font"));
+    put("theme_heading_font", FONT_STACKS[str("theme_heading_font", 32)] ? str("theme_heading_font", 32) : before.headingFont, form.has("theme_heading_font"));
+    put("theme_radius", RADIUS_OPTIONS[str("theme_radius", 32)] ? str("theme_radius", 32) : before.radius, form.has("theme_radius"));
+    put("theme_button_style", BUTTON_STYLES.includes(str("theme_button_style", 32)) ? str("theme_button_style", 32) : before.buttonStyle, form.has("theme_button_style"));
+    put("theme_header_style", HEADER_STYLES.includes(str("theme_header_style", 32)) ? str("theme_header_style", 32) : before.headerStyle, form.has("theme_header_style"));
+    put("theme_card_style", CARD_STYLES.includes(str("theme_card_style", 32)) ? str("theme_card_style", 32) : before.cardStyle, form.has("theme_card_style"));
+    put("theme_density", DENSITIES.includes(str("theme_density", 32)) ? str("theme_density", 32) : before.density, form.has("theme_density"));
+    put("store_tagline", str("store_tagline", 200).trim(), form.has("store_tagline"));
+    put("footer_text", str("footer_text", 500).trim(), form.has("footer_text"));
+    put("announcement_enabled", checkVal("announcement_enabled"), form.has("_has_announcement_enabled"));
+    put("announcement_text", str("announcement_text", 200).trim(), form.has("announcement_text"));
+    put("announcement_link", str("announcement_link", 500).trim(), form.has("announcement_link"));
+    put("aggregate_rating_enabled", checkVal("aggregate_rating_enabled"), form.has("_has_aggregate_rating_enabled"));
+    put("social_proof_enabled", checkVal("social_proof_enabled"), form.has("_has_social_proof_enabled"));
+    put("social_proof_threshold", String(Number.isFinite(thresholdRaw) && thresholdRaw > 0 ? thresholdRaw : 25), form.has("social_proof_threshold"));
+    put("exit_intent_enabled", exitEnabled ? "1" : "0", form.has("_has_exit_intent_enabled"));
+    put("exit_intent_coupon", exitCoupon, form.has("exit_intent_coupon"));
+    put("exit_intent_headline", str("exit_intent_headline", 200).trim(), form.has("exit_intent_headline"));
+    put("exit_intent_text", str("exit_intent_text", 1000).trim(), form.has("exit_intent_text"));
+    put("robots_txt", str("robots_txt", 4000).trim(), form.has("robots_txt"));
+    put("custom_css", cleanCss, form.has("custom_css"));
+    put("custom_js", customJs, form.has("custom_js"));
+    put("custom_js_enabled", jsEnabled ? "1" : "0", form.has("_has_custom_js_enabled"));
     for (const [key, value] of Object.entries(values)) {
       await setSetting(c.env, key, value);
     }
@@ -227,7 +421,7 @@ export function registerAdminCustomize(admin: Admin): void {
       );
     }
     await bumpCacheVersion(c.env);
-    return c.redirect("/admin/theme?saved=1");
+    return c.redirect(partial ? `/admin/theme?tab=${partial === "code" ? "code" : "customize"}&saved=1` : "/admin/theme?saved=1");
   });
 
   // ---------- Testimonials ----------
@@ -279,12 +473,16 @@ export function registerAdminCustomize(admin: Admin): void {
       adminPage({
         title: "Testimonials",
         active: "testimonials",
-        body: `${saved ? '<p class="badge">Saved.</p>' : ""}
-        <div class="card" style="background:#fffbeb;border-color:#f59e0b"><strong>Before you publish</strong>
-        <p style="margin:8px 0 0;line-height:1.65">${esc(SOCIAL_PROOF_COMPLIANCE_NOTE)}</p></div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">${editing ? `Edit testimonial — ${esc(editing.name)}` : "Add testimonial"}</h2>
+        body: `${saved ? '<div class="flash success" role="status">Saved.</div>' : ""}
+        ${adminTabs({ base: "/admin/testimonials", current: editing ? "add" : "all", label: "Testimonial sections", tabs: [
+          { key: "all", label: "All testimonials", count: rows.results.length },
+          { key: "add", label: editing ? "Edit" : "Add" },
+          { key: "import", label: "Import CSV" },
+        ] })}
+        <div class="flash warn"><strong>Before you publish:</strong> ${esc(SOCIAL_PROOF_COMPLIANCE_NOTE)}</div>
+        <div class="card" data-tab-panel="add"><h2 style="margin-top:0">${editing ? `Edit testimonial — ${esc(editing.name)}` : "Add testimonial"}</h2>
         ${await testimonialForm(c, editing)}</div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">All testimonials (${rows.results.length})</h2>
+        <div class="card" data-tab-panel="all"><h2 style="margin-top:0">All testimonials (${rows.results.length})</h2>
         ${rows.results.length ? `<table><tr><th scope="col">Name</th><th scope="col">Stars</th><th scope="col">Product</th><th scope="col">Visible</th><th scope="col">Order</th><th scope="col">Actions</th></tr>
           ${rows.results.map((r) => `<tr>
             <td><strong>${esc(r.name)}</strong>${r.location ? ` <span class="muted">${esc(r.location)}</span>` : ""}${r.verified_buyer ? ' <span class="badge">Verified buyer</span>' : ""}<div class="muted">${esc(r.body.slice(0, 90))}${r.body.length > 90 ? "…" : ""}</div></td>
@@ -293,7 +491,7 @@ export function registerAdminCustomize(admin: Admin): void {
             <td>${r.visible ? "yes" : "hidden"}</td>
             <td>${r.sort_order}</td>
             <td style="white-space:nowrap">
-              <a href="/admin/testimonials?edit=${r.id}">Edit</a>
+              <a href="/admin/testimonials?tab=add&edit=${r.id}">Edit</a>
               <form method="post" action="/admin/testimonials/${r.id}/toggle" style="display:inline;margin:0"><button class="btn secondary small" type="submit">${r.visible ? "Hide" : "Show"}</button></form>
               <form method="post" action="/admin/testimonials/${r.id}/move" style="display:inline;margin:0"><input type="hidden" name="direction" value="up"><button class="btn secondary small" type="submit" aria-label="Move up">↑</button></form>
               <form method="post" action="/admin/testimonials/${r.id}/move" style="display:inline;margin:0"><input type="hidden" name="direction" value="down"><button class="btn secondary small" type="submit" aria-label="Move down">↓</button></form>
@@ -301,7 +499,7 @@ export function registerAdminCustomize(admin: Admin): void {
             </td></tr>`).join("")}
           </table>` : '<p class="muted">No testimonials yet. Nothing is seeded — add genuine customer reviews above, or import a CSV below.</p>'}
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Import from CSV</h2>
+        <div class="card" data-tab-panel="import"><h2 style="margin-top:0">Import from CSV</h2>
           <p class="muted">Header row required: <code>name,location,stars,body,date,product_slug,verified,visible,sort_order</code> (only name, stars and body are required per row; product_slug blank = store-wide). Re-importing the same file skips duplicates. Invalid rows are reported, never silently dropped.</p>
           <form method="post" action="/admin/testimonials/import" enctype="multipart/form-data">
             <label for="csv-file">CSV file</label><input id="csv-file" type="file" name="file" accept=".csv,text/csv">
@@ -640,14 +838,18 @@ export function registerAdminCustomize(admin: Admin): void {
       adminPage({
         title: "Countdown timers",
         active: "countdowns",
-        body: `${saved ? '<p class="badge">Countdown saved.</p>' : ""}
-        <div class="card" style="background:#fffbeb;border-color:#f59e0b"><strong>Before you enable a timer</strong>
-        <p style="margin:8px 0 0;line-height:1.65">${esc(SOCIAL_PROOF_COMPLIANCE_NOTE)}</p></div>
-        ${previewRow ? `<div class="card" style="margin-top:18px"><h2 style="margin-top:0">Live preview</h2>${countdownHtml(previewRow as CountdownRow, "pdp")}${COUNTDOWN_SCRIPT}</div>` : ""}
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Global countdown (all products without their own)</h2>
+        body: `${saved ? '<div class="flash success" role="status">Countdown saved.</div>' : ""}
+        ${adminTabs({ base: "/admin/countdowns", current: selectedProduct ? "product" : "global", label: "Countdown sections", tabs: [
+          { key: "global", label: "Global timer" },
+          { key: "product", label: "Per-product" },
+          { key: "all", label: "Configured", count: configs.results.length },
+        ] })}
+        <div class="flash warn"><strong>Before you enable a timer:</strong> ${esc(SOCIAL_PROOF_COMPLIANCE_NOTE)}</div>
+        ${previewRow ? `<div class="card" style="margin-bottom:18px" data-tab-panel="global product all"><h2 style="margin-top:0">Live preview</h2>${countdownHtml(previewRow as CountdownRow, "pdp")}${COUNTDOWN_SCRIPT}</div>` : ""}
+        <div class="card" data-tab-panel="global"><h2 style="margin-top:0">Global countdown (all products without their own)</h2>
         ${countdownForm({ action: "/admin/countdowns/global", row: global, productScope: false })}</div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Per-product countdown</h2>
-          <form method="get" action="/admin/countdowns">
+        <div class="card" data-tab-panel="product"><h2 style="margin-top:0">Per-product countdown</h2>
+          <form method="get" action="/admin/countdowns"><input type="hidden" name="tab" value="product">
             <label for="cd-product">Product</label>
             <select id="cd-product" name="product">
               <option value="">Choose a product…</option>
@@ -657,7 +859,7 @@ export function registerAdminCustomize(admin: Admin): void {
           </form>
           ${selectedProduct ? `<h3>${esc(selectedProduct.title)}</h3>${countdownForm({ action: `/admin/countdowns/product/${selectedProduct.id}`, row: selectedConfig, productScope: true, currency: selectedProduct.currency })}` : ""}
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Configured countdowns (${configs.results.length})</h2>
+        <div class="card" data-tab-panel="all"><h2 style="margin-top:0">Configured countdowns (${configs.results.length})</h2>
         ${configs.results.length ? `<table><tr><th scope="col">Scope</th><th scope="col">Mode</th><th scope="col">Enabled</th><th scope="col">Placements</th><th scope="col">Sale price</th><th scope="col"></th></tr>
           ${configs.results.map((r) => `<tr><td>${r.product_title ? `${esc(r.product_title)} <span class="muted">/p/${esc(r.product_slug ?? "")}</span>` : "Global"}</td>
             <td>${esc(r.mode)}${r.mode === "fixed" ? ` <span class="muted">ends ${esc(r.ends_at ?? "")} UTC</span>` : ` <span class="muted">${r.duration_minutes} min, reset ${esc(r.reset_policy)}</span>`}</td>

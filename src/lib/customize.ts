@@ -24,6 +24,14 @@ import { getIntegrations, integrationCspExtras } from "./integrations";
 // ---------- theme ----------
 
 export const THEME_SETTING_KEYS = [
+  "theme_id",
+  "theme_palette",
+  "theme_heading_font",
+  "theme_radius",
+  "theme_button_style",
+  "theme_header_style",
+  "theme_card_style",
+  "theme_density",
   "theme_logo_key",
   "theme_primary_color",
   "theme_accent_color",
@@ -78,7 +86,115 @@ export const FONT_STACKS: Record<string, { label: string; stack: string }> = {
   },
 };
 
+
+// ---------- storefront themes + palettes (v0.14) ----------
+// A theme is layout + typography (body class theme-<id> in html.ts);
+// a palette is a curated colour set applied in one click. Switching
+// theme or palette never touches products, content or custom CSS:
+// colours live in the same theme_*_color settings the customizer
+// edits, so a palette is just a starting point the owner can tweak.
+export interface ThemePalette {
+  id: string;
+  label: string;
+  primary: string;
+  accent: string;
+  background: string;
+  text: string;
+}
+export interface StoreTheme {
+  id: string;
+  label: string;
+  blurb: string;
+  headingFont: string;
+  font: string;
+  radius: string;
+  buttonStyle: string;
+  headerStyle: string;
+  cardStyle: string;
+  density: string;
+  palettes: ThemePalette[];
+}
+export const STORE_THEMES: StoreTheme[] = [
+  {
+    id: "classic", label: "Classic",
+    blurb: "Warm, trustworthy shop counter. Serif headlines, soft cards.",
+    headingFont: "serif", font: "system", radius: "soft",
+    buttonStyle: "solid", headerStyle: "standard", cardStyle: "shadow", density: "comfortable",
+    palettes: [
+      { id: "classic-ochre", label: "Ochre paper", primary: "#1c1917", accent: "#92400e", background: "#faf7f0", text: "#1c1917" },
+      { id: "classic-forest", label: "Forest", primary: "#14532d", accent: "#166534", background: "#f7faf5", text: "#14231a" },
+      { id: "classic-navy", label: "Navy", primary: "#1e3a5f", accent: "#1d4ed8", background: "#f6f8fc", text: "#16233a" },
+      { id: "classic-plum", label: "Plum", primary: "#581c4b", accent: "#9d2c7a", background: "#fdf6fa", text: "#2b1225" },
+      { id: "classic-clay", label: "Clay", primary: "#7c2d12", accent: "#c2410c", background: "#fdf8f4", text: "#2a1810" },
+    ],
+  },
+  {
+    id: "minimal", label: "Minimal",
+    blurb: "Quiet, gallery-like. Narrow column, lots of white space.",
+    headingFont: "system", font: "system", radius: "sharp",
+    buttonStyle: "solid", headerStyle: "minimal", cardStyle: "flat", density: "comfortable",
+    palettes: [
+      { id: "minimal-mono", label: "Mono", primary: "#111111", accent: "#111111", background: "#ffffff", text: "#171717" },
+      { id: "minimal-slate", label: "Slate", primary: "#0f172a", accent: "#4338ca", background: "#f8fafc", text: "#0f172a" },
+      { id: "minimal-sage", label: "Sage", primary: "#365314", accent: "#4d7c0f", background: "#fbfdf8", text: "#1c2611" },
+      { id: "minimal-sand", label: "Sand", primary: "#44403c", accent: "#78716c", background: "#faf9f7", text: "#292524" },
+      { id: "minimal-night", label: "Night", primary: "#e2e8f0", accent: "#a5b4fc", background: "#0b1220", text: "#e2e8f0" },
+    ],
+  },
+  {
+    id: "bold", label: "Bold",
+    blurb: "Loud launch energy. Heavy headlines, hard shadows, big buttons.",
+    headingFont: "geometric", font: "system", radius: "sharp",
+    buttonStyle: "solid", headerStyle: "standard", cardStyle: "bordered", density: "compact",
+    palettes: [
+      { id: "bold-volt", label: "Volt", primary: "#111111", accent: "#d97706", background: "#fffbeb", text: "#111111" },
+      { id: "bold-cobalt", label: "Cobalt", primary: "#1e40af", accent: "#2563eb", background: "#eff6ff", text: "#0b1c3f" },
+      { id: "bold-crimson", label: "Crimson", primary: "#991b1b", accent: "#dc2626", background: "#fff7f7", text: "#2b0d0d" },
+      { id: "bold-lime", label: "Lime punch", primary: "#1a2e05", accent: "#65a30d", background: "#f7fee7", text: "#1a2e05" },
+      { id: "bold-violet", label: "Violet", primary: "#4c1d95", accent: "#7c3aed", background: "#f5f3ff", text: "#22104a" },
+    ],
+  },
+  {
+    id: "editorial", label: "Editorial",
+    blurb: "Magazine feel. Serif type, ruled lines, reading-first pages.",
+    headingFont: "serif", font: "serif", radius: "sharp",
+    buttonStyle: "outline", headerStyle: "centered", cardStyle: "flat", density: "comfortable",
+    palettes: [
+      { id: "editorial-ink", label: "Ink & cream", primary: "#1c1917", accent: "#92400e", background: "#fcfaf5", text: "#1c1917" },
+      { id: "editorial-burgundy", label: "Burgundy", primary: "#5b1220", accent: "#881337", background: "#fdf8f8", text: "#2b1015" },
+      { id: "editorial-teal", label: "Deep teal", primary: "#134e4a", accent: "#0f766e", background: "#f6fbfb", text: "#102826" },
+      { id: "editorial-ochre", label: "Ochre", primary: "#713f12", accent: "#a16207", background: "#fefce8", text: "#2b2008" },
+      { id: "editorial-charcoal", label: "Charcoal", primary: "#27272a", accent: "#52525b", background: "#fafafa", text: "#18181b" },
+    ],
+  },
+];
+export const THEME_IDS = STORE_THEMES.map((t) => t.id);
+export function storeTheme(id: string): StoreTheme {
+  return STORE_THEMES.find((t) => t.id === id) ?? STORE_THEMES[0];
+}
+export function themePalette(themeId: string, paletteId: string): ThemePalette | null {
+  return storeTheme(themeId).palettes.find((pl) => pl.id === paletteId) ?? null;
+}
+export const RADIUS_OPTIONS: Record<string, { label: string; radius: string; btnRadius: string }> = {
+  sharp: { label: "Sharp (4px)", radius: "4px", btnRadius: "4px" },
+  soft: { label: "Soft (12px)", radius: "12px", btnRadius: "8px" },
+  round: { label: "Round (20px)", radius: "20px", btnRadius: "999px" },
+};
+export const BUTTON_STYLES = ["solid", "outline", "pill"];
+export const HEADER_STYLES = ["standard", "centered", "minimal"];
+export const CARD_STYLES = ["shadow", "bordered", "flat"];
+export const DENSITIES = ["comfortable", "compact"];
+
 export interface ThemeSettings {
+  themeId: string;
+  palette: string;
+  headingFont: string;
+  headingFontStack: string;
+  radius: string;
+  buttonStyle: string;
+  headerStyle: string;
+  cardStyle: string;
+  density: string;
   logoKey: string;
   primary: string;
   accent: string;
@@ -129,8 +245,21 @@ export function safeLink(value: string): string {
 export async function getTheme(env: Env): Promise<ThemeSettings> {
   const s = await getSettings(env, THEME_SETTING_KEYS);
   const font = FONT_STACKS[s.theme_font] ? s.theme_font : "system";
+  const themeId = THEME_IDS.includes(s.theme_id) ? s.theme_id : "classic";
+  const headingFont = FONT_STACKS[s.theme_heading_font]
+    ? s.theme_heading_font
+    : storeTheme(themeId).headingFont;
   const threshold = Math.round(Number(s.social_proof_threshold));
   return {
+    themeId,
+    palette: s.theme_palette || "",
+    headingFont,
+    headingFontStack: FONT_STACKS[headingFont].stack,
+    radius: RADIUS_OPTIONS[s.theme_radius] ? s.theme_radius : storeTheme(themeId).radius,
+    buttonStyle: BUTTON_STYLES.includes(s.theme_button_style) ? s.theme_button_style : storeTheme(themeId).buttonStyle,
+    headerStyle: HEADER_STYLES.includes(s.theme_header_style) ? s.theme_header_style : storeTheme(themeId).headerStyle,
+    cardStyle: CARD_STYLES.includes(s.theme_card_style) ? s.theme_card_style : storeTheme(themeId).cardStyle,
+    density: DENSITIES.includes(s.theme_density) ? s.theme_density : storeTheme(themeId).density,
     logoKey: s.theme_logo_key || "",
     primary: validHexColor(s.theme_primary_color, "#1c1917"),
     accent: validHexColor(s.theme_accent_color, "#92400e"),
@@ -226,10 +355,19 @@ export function surfaceColor(background: string): string {
 }
 
 export function themeCssVars(t: ThemeSettings): string {
+  const radius = RADIUS_OPTIONS[t.radius] ?? RADIUS_OPTIONS.soft;
+  // Border/muted derived from text so dark palettes stay readable.
+  const dark = contrastRatio(t.background, "#ffffff") >= 2.2;
   return (
     `:root{--ss-primary:${t.primary};--ss-on-primary:${onPrimaryColor(t.primary)};` +
     `--ss-accent:${t.accent};--ss-bg:${t.background};--ss-text:${t.text};` +
-    `--ss-surface:${surfaceColor(t.background)};--ss-font:${t.fontStack}}`
+    `--ss-surface:${surfaceColor(t.background)};--ss-font:${t.fontStack};` +
+    `--ss-heading-font:${t.headingFontStack};--ss-radius:${radius.radius};` +
+    `--ss-radius-sm:${radius.btnRadius};--ss-btn-radius:${radius.btnRadius};` +
+    `--ss-border:${dark ? "rgba(255,255,255,.16)" : "rgba(15,23,42,.12)"};` +
+    `--ss-border-strong:${dark ? "rgba(255,255,255,.34)" : "rgba(15,23,42,.28)"};` +
+    `--ss-muted-text:${dark ? "rgba(255,255,255,.72)" : "rgba(15,23,42,.66)"}}` +
+    `body{font-family:var(--ss-font)}`
   );
 }
 

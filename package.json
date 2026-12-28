@@ -1,6 +1,6 @@
 {
   "name": "shelfstack",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "Open-source self-hosted digital product store with funnels and analytics, deployed on Cloudflare. Working name, private development.",
   "private": true,
   "type": "module",

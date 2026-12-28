@@ -9,7 +9,7 @@
 
 import { Context, Hono } from "hono";
 import { AppEnv, esc, getSettings } from "../lib/core";
-import { adminPage } from "../lib/html";
+import { adminPage, adminTabs, tabParam } from "../lib/html";
 import { audit } from "../lib/security";
 import {
   DEMO_COUPON_CODE,
@@ -82,6 +82,11 @@ export function registerAdminDeveloper(admin: Admin): void {
         title: "Demo store",
         active: "demo",
         body: `${flash(c)}
+        ${adminTabs({ base: "/admin/api-keys", current: "demo", label: "Developer sections", tabs: [
+          { key: "keys", label: "API keys", href: "/admin/api-keys" },
+          { key: "webhooks", label: "Webhooks", href: "/admin/webhooks" },
+          { key: "demo", label: "Demo store", href: "/admin/demo" },
+        ] })}
         <div class="card">
           <h2 style="margin-top:0">Sample data, one click</h2>
           <p class="muted">Seed a complete sample store to explore Shelfstack before adding real products:
@@ -198,7 +203,12 @@ export function registerAdminDeveloper(admin: Admin): void {
         title: "API keys",
         active: "api-keys",
         body: `${flash(c)}
-        <div class="card">
+        ${adminTabs({ base: "/admin/api-keys", current: "keys", label: "Developer sections", tabs: [
+          { key: "keys", label: "API keys", href: "/admin/api-keys" },
+          { key: "webhooks", label: "Webhooks", href: "/admin/webhooks" },
+          { key: "demo", label: "Demo store", href: "/admin/demo" },
+        ] })}
+        <div class="card" data-tab-panel="keys">
           <h2 style="margin-top:0">REST API v1</h2>
           <p class="muted">Use API keys from your own scripts and integrations:
           <code>Authorization: Bearer ss_live_…</code> against <code>${esc(origin)}/api/v1/…</code>
@@ -209,7 +219,7 @@ export function registerAdminDeveloper(admin: Admin): void {
           <pre style="overflow:auto;background:#f5f5f4;padding:14px;border-radius:10px">curl ${esc(origin)}/api/v1/products?limit=5 \\
   -H "Authorization: Bearer ss_live_YOUR_KEY"</pre>
         </div>
-        <div class="card" style="margin-top:18px">
+        <div class="card" style="margin-top:18px" data-tab-panel="keys">
           <h2 style="margin-top:0">Create a key</h2>
           <form method="post" action="/admin/api-keys">
             <label for="key-name">Name (what will use this key?)</label>
@@ -224,7 +234,7 @@ export function registerAdminDeveloper(admin: Admin): void {
             <p style="margin-top:16px"><button class="btn" type="submit">Create API key</button></p>
           </form>
         </div>
-        <div class="card" style="margin-top:18px">
+        <div class="card" style="margin-top:18px" data-tab-panel="keys">
           <h2 style="margin-top:0">Keys</h2>
           ${keys.results.length ? `<table><tr><th scope="col">Key</th><th scope="col">Scopes</th><th scope="col">Status</th><th scope="col">Expires</th><th scope="col">Last used (UTC)</th><th scope="col">Created</th><th scope="col"></th></tr>${rows}</table>` : '<p class="muted">No API keys yet.</p>'}
         </div>`,
@@ -334,7 +344,7 @@ export function registerAdminDeveloper(admin: Admin): void {
           <td>${events.map((e) => `<code>${esc(e)}</code>`).join("<br>") || '<span class="muted">none</span>'}</td>
           <td>${s.enabled ? '<span class="badge">enabled</span>' : '<span class="badge grey">disabled</span>'}</td>
           <td style="white-space:nowrap">
-            <a href="/admin/webhooks?edit=${s.id}">Edit</a>
+            <a href="/admin/webhooks?tab=subs&edit=${s.id}">Edit</a>
             <form method="post" action="/admin/webhooks/${s.id}/ping" style="display:inline;margin:0 0 0 8px"><button class="btn secondary small" type="submit">Test ping</button></form>
             <form method="post" action="/admin/webhooks/${s.id}/toggle" style="display:inline;margin:0 0 0 8px"><button class="btn secondary small" type="submit">${s.enabled ? "Disable" : "Enable"}</button></form>
           </td>
@@ -367,7 +377,16 @@ export function registerAdminDeveloper(admin: Admin): void {
         title: "Webhooks",
         active: "webhooks",
         body: `${flash(c)}
-        <div class="card">
+        ${adminTabs({ base: "/admin/api-keys", current: "webhooks", label: "Developer sections", tabs: [
+          { key: "keys", label: "API keys", href: "/admin/api-keys" },
+          { key: "webhooks", label: "Webhooks", href: "/admin/webhooks" },
+          { key: "demo", label: "Demo store", href: "/admin/demo" },
+        ] })}
+        ${adminTabs({ base: "/admin/webhooks", current: editing ? "subs" : tabParam(c.req.query("tab"), ["subs", "deliveries"], "subs"), label: "Webhook sections", tabs: [
+          { key: "subs", label: "Subscriptions", count: subs.results.length },
+          { key: "deliveries", label: "Deliveries", count: deliveries.results.length },
+        ] })}
+        <div class="card" data-tab-panel="subs">
           <h2 style="margin-top:0">Outbound webhooks</h2>
           <p class="muted">Shelfstack POSTs signed JSON to your endpoints when store events happen.
           Every delivery carries <code>X-Shelfstack-Event</code>, <code>X-Shelfstack-Delivery</code>,
@@ -378,7 +397,7 @@ export function registerAdminDeveloper(admin: Admin): void {
           URLs must be https${settings.test_mode === "1" ? " (http://localhost is allowed while test mode is on)" : ""}.
           Payloads never contain secrets, gateway payment IDs or license keys.</p>
         </div>
-        <div class="card" style="margin-top:18px">
+        <div class="card" style="margin-top:18px" data-tab-panel="subs">
           <h2 style="margin-top:0">${editing ? "Edit subscription" : "New subscription"}</h2>
           <form method="post" action="${editing ? `/admin/webhooks/${editing.id}` : "/admin/webhooks"}">
             <label for="wh-name">Name</label>
@@ -404,11 +423,11 @@ export function registerAdminDeveloper(admin: Admin): void {
               <button class="btn danger small" type="submit">Delete subscription</button>
             </form>` : ""}
         </div>
-        <div class="card" style="margin-top:18px">
+        <div class="card" style="margin-top:18px" data-tab-panel="subs">
           <h2 style="margin-top:0">Subscriptions</h2>
           ${subs.results.length ? `<table><tr><th scope="col">Endpoint</th><th scope="col">Events</th><th scope="col">Status</th><th scope="col"></th></tr>${subRows}</table>` : '<p class="muted">No webhook subscriptions yet.</p>'}
         </div>
-        <div class="card" style="margin-top:18px">
+        <div class="card" data-tab-panel="deliveries">
           <h2 style="margin-top:0">Recent deliveries</h2>
           ${deliveries.results.length ? `<table><tr><th scope="col">Event</th><th scope="col">Status</th><th scope="col">HTTP</th><th scope="col">Attempts</th><th scope="col">Created (UTC)</th><th scope="col"></th></tr>${deliveryRows}</table>` : '<p class="muted">No deliveries yet. Create a subscription and send a test ping.</p>'}
         </div>`,
