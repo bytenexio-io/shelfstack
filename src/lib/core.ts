@@ -33,7 +33,7 @@ export type AppEnv = {
 // deploy orphans HTML rendered by the previous build (old markup /
 // stylesheet links) instead of serving it for the cache TTL.
 // Bump with every release, alongside package.json APP_VERSION.
-export const HTML_CACHE_BUILD = "0.13.1";
+export const HTML_CACHE_BUILD = "0.14.0";
 
 export function esc(s: string): string {
   return s
@@ -65,10 +65,27 @@ export function fmtMoney(minor: number, currency: string): string {
   }
 }
 
+// Strict decimal parser (v0.14 audit fix). The old version stripped
+// every non-digit, so "abc" and "" became 0 (a free product), "-5"
+// became +5.00, and "1e3" became 13.00; float rounding also turned
+// 2.675 into 267 minor. Now: optional currency symbol/commas are
+// tolerated, anything else invalid returns null, and rounding past
+// 2dp is decimal half-up on the string, never binary float.
 export function parseMoneyToMinor(input: string): number | null {
-  const n = Number(String(input).replace(/[^0-9.]/g, ""));
-  if (!Number.isFinite(n) || n < 0) return null;
-  return Math.round(n * 100);
+  const raw = String(input ?? "").trim().replace(/^[\$€£₹]\s*/, "").replace(/,/g, "");
+  if (!/^\d+(\.\d+)?$/.test(raw)) return null;
+  const [whole, frac = ""] = raw.split(".");
+  if (whole.length > 12) return null;
+  let minor = Number(whole) * 100 + Number((frac + "00").slice(0, 2));
+  if (frac.length > 2 && frac[2] >= "5") minor += 1;
+  return Number.isSafeInteger(minor) ? minor : null;
+}
+
+// Escape LIKE wildcards in admin search input so "%" / "_" typed by
+// the owner match literally instead of matching every row. Pair with
+// `ESCAPE '\\'` in the query.
+export function escapeLike(input: string): string {
+  return String(input ?? "").replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 export function slugify(input: string): string {

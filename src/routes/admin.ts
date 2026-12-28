@@ -22,8 +22,9 @@ import {
   slugify,
   timingSafeEqual,
   verifyPassword,
+  escapeLike,
 } from "../lib/core";
-import { adminPage, emptyState, icon, passwordField, simplePage, statusPill } from "../lib/html";
+import { adminPage, adminTabs, emptyState, icon, passwordField, simplePage, statusPill, tabParam } from "../lib/html";
 import {
   DEFAULT_TEMPLATE_BODY,
   DEFAULT_TEMPLATE_SUBJECT,
@@ -1126,7 +1127,7 @@ admin.get("/admin/products", async (c) => {
   const { page, pageSize, offset } = pageParams(c);
   const where: string[] = [];
   const binds: string[] = [];
-  if (q) { where.push("(title LIKE ? OR slug LIKE ?)"); binds.push(`%${q}%`, `%${q}%`); }
+  if (q) { where.push("(title LIKE ? ESCAPE '\\' OR slug LIKE ? ESCAPE '\\')"); binds.push(`%${escapeLike(q)}%`, `%${escapeLike(q)}%`); }
   if (status) { where.push("status = ?"); binds.push(status); }
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const [products, totalRow] = await Promise.all([
@@ -1260,9 +1261,16 @@ async function productForm(
   const discountPct = p?.compare_at_minor && p.price_minor && p.compare_at_minor > p.price_minor
     ? Math.round((1 - p.price_minor / p.compare_at_minor) * 100) : 0;
   const statusValue = p?.status ?? "draft";
-  return `<form method="post" id="product-form" data-unsaved-warn action="${isNew ? "/admin/products" : `/admin/products/${p!.id}`}" enctype="multipart/form-data">
+  return `${adminTabs({ base: isNew ? "/admin/products/new" : `/admin/products/${p!.id}`, current: "details", label: "Product sections", tabs: [
+      { key: "details", label: "Details" },
+      { key: "media", label: "Media & files" },
+      { key: "pricing", label: "Pricing & stock" },
+      { key: "funnel", label: "Funnel" },
+      { key: "advanced", label: "Advanced" },
+    ] })}
+  <form method="post" id="product-form" data-unsaved-warn novalidate action="${isNew ? "/admin/products" : `/admin/products/${p!.id}`}" enctype="multipart/form-data">
     <div class="editor-grid"><div class="editor-main">
-    <div class="card">
+    <div class="card" data-tab-panel="details">
       <div class="card-head"><h2>Product details</h2>${statusPill(statusValue)}</div>
       <label for="title">Title</label><input id="title" name="title" required value="${esc(p?.title ?? "")}" aria-describedby="title-hint">
       <p class="field-hint" id="title-hint">The headline buyers see on the product page and in search results.</p>
@@ -1271,7 +1279,7 @@ async function productForm(
       <label for="faq">FAQ (one per line: Question | Answer)</label><textarea id="faq" name="faq" rows="4">${esc(faqToLines(p?.faq_json ?? "[]"))}</textarea>
       <label for="guarantee_text">Guarantee text</label><textarea id="guarantee_text" name="guarantee_text" rows="2">${esc(p?.guarantee_text ?? "")}</textarea>
     </div>
-    <div class="card" style="margin-top:18px">
+    <div class="card" data-tab-panel="pricing">
       <div class="card-head"><h2>Pricing</h2>${discountPct ? `<span class="badge warn">${discountPct}% off compare-at</span>` : ""}</div>
       <div class="grid cols2">
         <div><label for="price">Price</label><div class="price-field"><span class="cur" aria-hidden="true">${esc(currencySymbol)}</span><input id="price" name="price" required inputmode="decimal" value="${p ? (p.price_minor! / 100).toFixed(2) : ""}" placeholder="14.99"></div>
@@ -1282,7 +1290,7 @@ async function productForm(
         </select></div>
       </div>
     </div>
-    <details class="adv" ${p?.track_stock ? "open" : ""}><summary>Inventory ${p?.track_stock ? `<span class="badge">${Math.max(0, (p.stock_on_hand ?? 0) - (p.stock_reserved ?? 0))} available</span>` : `<span class="badge grey">Untracked</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="pricing" open><summary>Inventory ${p?.track_stock ? `<span class="badge">${Math.max(0, (p.stock_on_hand ?? 0) - (p.stock_reserved ?? 0))} available</span>` : `<span class="badge grey">Untracked</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">Opt-in light inventory: no locations or variants. Checkout reserves tracked stock for 30 minutes before payment; payment commits it, failure or expiry releases it. Sold-out products disable purchase and show OutOfStock in structured data. Manage levels and see the movement ledger in <a href="/admin/inventory">Admin → Inventory</a>.</p>
       <div style="margin:14px 0"><input type="hidden" name="_inventory_marker" value="1"><input type="checkbox" id="track_stock" name="track_stock" value="1" ${p?.track_stock ? "checked" : ""} style="width:auto">
       <label for="track_stock" style="display:inline;font-weight:500;margin:0">Track stock for this product</label></div>
@@ -1303,7 +1311,7 @@ async function productForm(
       <label for="show_available_stock" style="display:inline;font-weight:500;margin:0">Show available count on the product page</label></div>
     </div>
     </details>
-    <div class="card" style="margin-top:18px">
+    <div class="card" data-tab-panel="media">
       <div class="card-head"><h2>Media</h2><span class="badge grey">${galleryImages.length} image${galleryImages.length === 1 ? "" : "s"}</span></div>
       <label for="image">Product images (upload one or more; compressed and resized in your browser, responsive variants generated)</label>
       <input id="image" type="file" name="image" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple data-ss-image-optimize data-ss-variants>
@@ -1311,13 +1319,13 @@ async function productForm(
       <input id="image_alt" name="image_alt" value="${esc(p?.image_alt ?? "")}" placeholder="Cover of the cookbook showing a bowl of lentil soup">
       ${p?.id ? '<p class="muted">Manage the gallery (reorder, per-image alt text, delete) in the Image gallery card below the form.</p>' : '<p class="muted">Save the product to manage its image gallery (reorder, per-image alt text, delete).</p>'}
     </div>
-    <div class="card" style="margin-top:18px">
+    <div class="card" style="margin-top:18px" data-tab-panel="media">
       <div class="card-head"><h2>Deliverable files</h2><span class="badge ${files.length ? "" : "warn"}">${files.length} file${files.length === 1 ? "" : "s"}</span></div>
       <p class="muted">What buyers download after paying, via signed expiring links.</p>
       ${files.length ? `<table><tr><th scope="col">File</th><th scope="col">Size</th></tr>${files.map((f) => `<tr><td>${esc(f.filename)}</td><td>${(f.size_bytes / 1024).toFixed(1)} KB</td></tr>`).join("")}</table>` : "<p class='muted'>No files yet. Buyers receive these as signed download links.</p>"}
       <label for="deliverable">Add file (PDF, zip, audio…)</label><input id="deliverable" type="file" name="deliverable">
     </div>
-    <details class="adv"><summary>Order bump ${p?.bump_product_id ? `<span class="badge">On</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="funnel" open><summary>Order bump ${p?.bump_product_id ? `<span class="badge">On</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">Offered as a checkbox at checkout, charged in the same payment.</p>
       <label for="bump_product_id">Bump product</label><select id="bump_product_id" name="bump_product_id">
         <option value="">No bump</option>
@@ -1328,7 +1336,7 @@ async function productForm(
       <label for="bump_headline">Bump headline</label><input id="bump_headline" name="bump_headline" value="${esc(p?.bump_headline ?? "")}" placeholder="Yes, add the companion guide">
     </div>
     </details>
-    <details class="adv"><summary>Bundle ${p?.product_type === "bundle" ? `<span class="badge">Bundle</span>` : `<span class="badge grey">Standard</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="funnel" open><summary>Bundle ${p?.product_type === "bundle" ? `<span class="badge">Bundle</span>` : `<span class="badge grey">Standard</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">A bundle has its own price and delivers its own files plus every included product\'s files. Bundles cannot contain other bundles.</p>
       <p class="muted">Product type is set in the rail on the right. Included products below apply to bundles.</p>
       <fieldset><legend>Included products (bundles only)</legend>
@@ -1336,7 +1344,7 @@ async function productForm(
       </fieldset>
     </div>
     </details>
-    <details class="adv"><summary>Post-purchase funnel ${p?.upsell_product_id || p?.downsell_product_id || p?.upsell2_product_id || p?.cross_sell_product_id ? `<span class="badge">Configured</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="funnel" open><summary>Post-purchase funnel ${p?.upsell_product_id || p?.downsell_product_id || p?.upsell2_product_id || p?.cross_sell_product_id ? `<span class="badge">Configured</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">After payment, buyers see the upsell (one-click where the gateway saved their payment method), then the downsell if they decline, then the second upsell, then a cross-sell on the thank-you page. Offer prices follow geo/PPP pricing in the order currency (Admin - Geo pricing); offers that cannot be priced in that currency are hidden.</p>
       ${offerSelect("upsell", "Upsell", p?.upsell_product_id, p?.upsell_price_minor, p?.upsell_headline)}
       ${offerSelect("downsell", "Downsell (shown when upsell is declined)", p?.downsell_product_id, p?.downsell_price_minor, p?.downsell_headline)}
@@ -1344,7 +1352,7 @@ async function productForm(
       ${offerSelect("cross_sell", "Thank-you cross-sell", p?.cross_sell_product_id, p?.cross_sell_price_minor, p?.cross_sell_headline)}
     </div>
     </details>
-    <details class="adv"><summary>A/B test ${p?.ab_enabled ? `<span class="badge warn">Running</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="funnel" open><summary>A/B test ${p?.ab_enabled ? `<span class="badge warn">Running</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">Visitors are split 50/50 (sticky cookie). Variant B can change the headline and/or the real price charged. Stats and winner selection appear below once the product exists.</p>
       <div style="margin:14px 0"><input type="checkbox" id="ab_enabled" name="ab_enabled" value="1" ${p?.ab_enabled ? "checked" : ""} style="width:auto">
       <label for="ab_enabled" style="display:inline;font-weight:500;margin:0">Enable A/B test for this product</label></div>
@@ -1354,7 +1362,7 @@ async function productForm(
       <input id="ab_price" name="ab_price" value="${p?.ab_price_minor ? (p.ab_price_minor / 100).toFixed(2) : ""}" placeholder="12.99">
     </div>
     </details>
-    <details class="adv"><summary>Page design, sections &amp; SEO <span class="badge grey">${esc(p?.template ?? "classic")}</span><span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="advanced" open><summary>Page design, sections &amp; SEO <span class="badge grey">${esc(p?.template ?? "classic")}</span><span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <label for="template">Product page template</label>
       <select id="template" name="template">
         <option value="classic" ${p?.template !== "minimal" && p?.template !== "bold" ? "selected" : ""}>Classic (two-column)</option>
@@ -1379,7 +1387,7 @@ async function productForm(
       <textarea id="meta_description" name="meta_description" rows="2" maxlength="300">${esc(p?.meta_description ?? "")}</textarea>
     </div>
     </details>
-    <details class="adv"><summary>License keys ${p?.license_enabled ? `<span class="badge">On</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="advanced" open><summary>License keys ${p?.license_enabled ? `<span class="badge">On</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">When enabled, every paid order gets one license key per unit, delivered in the email and on the thank-you page. Keys come from the pool in <a href="/admin/licenses">Admin → Licenses</a> (generate/import there), or are minted automatically at purchase when auto-generate is on. Buyers activate devices via the public license API; the seat limit caps simultaneous devices. Bundles license their included license-enabled products too.</p>
       <div style="margin:14px 0"><input type="hidden" name="_license_marker" value="1"><input type="checkbox" id="license_enabled" name="license_enabled" value="1" ${p?.license_enabled ? "checked" : ""} style="width:auto">
       <label for="license_enabled" style="display:inline;font-weight:500;margin:0">Deliver a license key with this product</label></div>
@@ -1395,7 +1403,7 @@ async function productForm(
       </div>
     </div>
     </details>
-    <details class="adv"><summary>Lead magnet ${p?.product_type === "lead_magnet" ? `<span class="badge">Lead magnet</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="advanced" open><summary>Lead magnet ${p?.product_type === "lead_magnet" ? `<span class="badge">Lead magnet</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">Set the product type above to <strong>Lead magnet (free)</strong>, price 0, attach the free file under Deliverable files, and set status active. The landing page lives at <code>/free/${esc(p?.slug ?? "your-slug")}</code>; signup is double opt-in, then the file is delivered by signed download link. Sequence emails, leads, analytics and the embeddable form are in <a href="/admin/leads">Admin → Leads</a>. Lead magnets are hidden from the storefront grid and cannot be checked out.</p>
       <label for="lead_headline">Landing headline (blank = product title)</label>
       <input id="lead_headline" name="lead_headline" value="${esc(p?.lead_headline ?? "")}" placeholder="Get the free starter guide">
@@ -1416,7 +1424,7 @@ async function productForm(
       </div>
     </div>
     </details>
-    <details class="adv"><summary>PDF watermark ${p?.pdf_watermark_enabled ? `<span class="badge">On</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
+    <details class="adv" data-tab-panel="advanced" open><summary>PDF watermark ${p?.pdf_watermark_enabled ? `<span class="badge">On</span>` : `<span class="badge grey">Off</span>`}<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
       <p class="muted">When on, every buyer of this product gets a personalised copy of its PDF files, stamped with their email and order number (diagonal and/or footer; template, opacity, position and size in <a href="/admin/settings#watermark">Settings → PDF watermark</a>). The stamped copy is generated in the background after payment and cached per order; until it is ready — and if a PDF cannot be stamped (encrypted, corrupt, over the size guard) — buyers download the original, so nobody is ever blocked. The original file is never modified. Non-PDF files are unaffected. Bundles: files are stamped when the bundle or the file's own product has this on. Per-order status and regenerate live on the order page.</p>
       <div style="margin:14px 0"><input type="hidden" name="_watermark_marker" value="1"><input type="checkbox" id="pdf_watermark_enabled" name="pdf_watermark_enabled" value="1" ${p?.pdf_watermark_enabled ? "checked" : ""} style="width:auto">
       <label for="pdf_watermark_enabled" style="display:inline;font-weight:500;margin:0">Stamp buyer email + order number onto PDF downloads</label></div>
@@ -1468,7 +1476,7 @@ async function productForm(
     <p style="margin-top:18px"><button class="btn" type="submit">${isNew ? "Create product" : "Save product"}</button>
     <a class="btn secondary" href="/admin/products">Back</a></p>
   </form>
-  ${!isNew ? `<div class="card" style="margin-top:18px"><h2 style="margin-top:0">Image gallery</h2>${gallerySection}
+  ${!isNew ? `<div class="card" style="margin-top:18px" data-tab-panel="media"><h2 style="margin-top:0">Image gallery</h2>${gallerySection}
     <form method="post" action="/admin/products/${p!.id}/images" enctype="multipart/form-data" style="margin-top:16px">
       <label for="gallery-images">Add gallery images (compressed/resized in your browser, variants generated)</label>
       <input id="gallery-images" type="file" name="images" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple data-ss-image-optimize data-ss-variants>
@@ -1477,7 +1485,7 @@ async function productForm(
       <p style="margin-top:12px"><button class="btn secondary" type="submit">Add images</button></p>
     </form>
   </div>` : ""}
-  ${!isNew ? `<div class="card" style="margin-top:18px">
+  ${!isNew ? `<div class="card" style="margin-top:18px" data-tab-panel="funnel">
       <h2 style="margin-top:0">A/B test results</h2>
       ${p?.ab_enabled ? '<p><span class="badge warn">Experiment running</span></p>' : '<p class="muted">Experiment is off. Enable it above and save to start splitting traffic.</p>'}
       <table><tr><th scope="col">Variant</th><th scope="col">Views</th><th scope="col">Checkouts</th><th scope="col">Purchases</th><th scope="col">Revenue</th><th scope="col">Conversion</th></tr>
@@ -1927,7 +1935,7 @@ admin.get("/admin/orders", async (c) => {
   const { page, pageSize, offset } = pageParams(c);
   const where: string[] = [];
   const binds: string[] = [];
-  if (q) { where.push("(order_number LIKE ? OR email LIKE ?)"); binds.push(`%${q}%`, `%${q}%`); }
+  if (q) { where.push("(order_number LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')"); binds.push(`%${escapeLike(q)}%`, `%${escapeLike(q)}%`); }
   if (status) { where.push("status = ?"); binds.push(status); }
   const gateway = ["test", "stripe", "paypal", "razorpay", "phonepe", "coupon"].includes(c.req.query("gateway") ?? "")
     ? c.req.query("gateway")! : "";
@@ -2002,9 +2010,14 @@ admin.get("/admin/orders/:id", async (c) => {
     adminPage({
       title: `Order ${order.order_number}`,
       active: "orders",
-      body: `${refundError ? `<p class="badge bad" role="alert">Refund failed: ${esc(refundError)}</p>` : ""}
-      ${refundDone ? `<p class="badge">Refund issued: ${esc(refundDone)}</p>` : ""}
-      <div class="card">
+      body: `${refundError ? `<div class="flash error" role="alert">Refund failed: ${esc(refundError)}</div>` : ""}
+      ${refundDone ? `<div class="flash success" role="status">Refund issued: ${esc(refundDone)}</div>` : ""}
+      ${adminTabs({ base: `/admin/orders/${order.id}`, current: "overview", label: "Order sections", tabs: [
+        { key: "overview", label: "Overview" },
+        { key: "refunds", label: "Refunds", count: refunds.results.length },
+        { key: "delivery", label: "Delivery & emails", count: emails.results.length },
+      ] })}
+      <div class="card" data-tab-panel="overview">
         <p><strong>Email:</strong> ${esc(order.email)} · <strong>Status:</strong> ${statusBadge(order.status)} ·
         <strong>Total:</strong> ${fmtMoney(order.total_minor, order.currency)}
         ${order.discount_minor ? `(discount ${fmtMoney(order.discount_minor, order.currency)}${order.coupon_code ? `, coupon ${esc(order.coupon_code)}` : ""})` : ""}</p>
@@ -2042,17 +2055,18 @@ admin.get("/admin/orders/:id", async (c) => {
           </form>
         </div>` : ""}
       </div>
-      ${refunds.results.length ? `<div class="card" style="margin-top:18px"><h2 style="margin-top:0">Refunds</h2>
+      ${refunds.results.length ? `<div class="card" data-tab-panel="refunds"><h2 style="margin-top:0">Refunds</h2>
         <table><tr><th scope="col">Amount</th><th scope="col">Gateway</th><th scope="col">Refund ID</th><th scope="col">Status</th><th scope="col">By</th><th scope="col">Date</th></tr>
         ${refunds.results.map((r) => `<tr><td>${fmtMoney(r.amount_minor, r.currency)}</td><td>${esc(r.gateway)}</td><td>${esc(r.gateway_refund_id)}</td><td>${esc(r.status)}</td><td>${esc(r.actor)}</td><td>${esc(r.created_at)}</td></tr>`).join("")}
         </table></div>` : ""}
-      ${orderWatermarks.length ? `<div class="card" style="margin-top:18px"><h2 style="margin-top:0">PDF watermarks</h2>
+      ${!refunds.results.length ? `<div class="card" data-tab-panel="refunds"><p class="muted" style="margin:0">No refunds on this order. Issue one from the Overview tab.</p></div>` : ""}
+      ${orderWatermarks.length ? `<div class="card" style="margin-bottom:18px" data-tab-panel="delivery"><h2 style="margin-top:0">PDF watermarks</h2>
       <p class="muted">Buyer-stamped PDF copies for this order. Downloads serve the stamped copy when one exists and the original otherwise, so pending/unsupported/failed never blocks the buyer.</p>
       <table><tr><th scope="col">File</th><th scope="col">Status</th><th scope="col">Stamp</th><th scope="col">Pages</th><th scope="col">Updated</th><th scope="col"></th></tr>
       ${orderWatermarks.map((j) => `<tr><td>${esc(j.filename)}${j.detail ? `<div class="muted">${esc(j.detail)}</div>` : ""}</td><td>${statusBadge(j.status)}${j.reason ? ` <span class="muted">${esc(j.reason)}</span>` : ""}</td><td>${esc(j.stamp_text || "—")}</td><td>${j.page_count ?? "—"}</td><td>${esc(j.updated_at)}</td>
         <td><form method="post" action="/admin/orders/${order.id}/watermarks/${j.id}/regenerate"><button class="btn secondary small" type="submit">Regenerate</button></form></td></tr>`).join("")}
       </table></div>` : ""}
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Emails</h2>
+      <div class="card" data-tab-panel="delivery"><h2 style="margin-top:0">Emails</h2>
       ${emails.results.length ? `<table><tr><th scope="col">Status</th><th scope="col">Provider</th><th scope="col">Attempts</th><th scope="col">Error</th><th scope="col">Date</th></tr>
         ${emails.results.map((e) => `<tr><td>${statusBadge(e.status)}</td><td>${esc(e.provider || "—")}</td><td>${e.attempts}</td><td>${esc(e.last_error || "—")}</td><td>${esc(e.created_at)}</td></tr>`).join("")}</table>` : "<p class='muted'>No emails for this order.</p>"}
       </div>`,
@@ -2133,8 +2147,8 @@ admin.post("/admin/orders/:id/refund/mark-only", async (c) => {
 admin.get("/admin/customers", async (c) => {
   const q = (c.req.query("q") ?? "").trim().slice(0, 120);
   const { page, pageSize, offset } = pageParams(c);
-  const whereSql = q ? "WHERE email LIKE ? OR name LIKE ?" : "";
-  const binds = q ? [`%${q}%`, `%${q}%`] : [];
+  const whereSql = q ? "WHERE email LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\'" : "";
+  const binds = q ? [`%${escapeLike(q)}%`, `%${escapeLike(q)}%`] : [];
   const [customers, totalRow] = await Promise.all([
     c.env.DB.prepare(
       `SELECT * FROM customers ${whereSql} ORDER BY total_spent_minor DESC LIMIT ? OFFSET ?`,
@@ -2150,7 +2164,7 @@ admin.get("/admin/customers", async (c) => {
       title: "Customers",
       active: "customers",
       body: `${anonymised ? '<p class="badge">Customer anonymised. Orders retained without personal data.</p>' : ""}
-      <p class="muted">Privacy tools: export everything held about a customer as JSON, or anonymise them (email/name scrubbed everywhere; order totals retained for accounting). Use these for GDPR/CCPA access and deletion requests.</p>
+      <p class="muted">Per-customer privacy tools (export / anonymise) are in each row — for GDPR/CCPA requests.</p>
       ${listToolbar({ action: "/admin/customers", q, qLabel: "Search customers", qPlaceholder: "Email or name…" })}
       <div class="card">${customers.results.length ? `<div class="table-wrap"><table class="table-cards"><thead><tr><th scope="col">Email</th><th scope="col" class="num">Orders</th><th scope="col" class="num">Total spent (minor units, mixed currencies)</th><th scope="col">Since</th><th scope="col">Privacy</th></tr></thead><tbody>
       ${customers.results.map((cu) => `<tr><td data-label="Email"><strong>${esc(cu.email)}</strong>${cu.name ? `<div class="muted">${esc(cu.name)}</div>` : ""}</td><td data-label="Orders" class="num">${cu.orders_count}</td><td data-label="Total spent" class="num">${cu.total_spent_minor.toLocaleString("en-US")}</td><td data-label="Since">${esc(cu.created_at.slice(0, 10))}</td>
@@ -2276,9 +2290,16 @@ admin.get("/admin/coupons", async (c) => {
   ).all<Record<string, string | number | null>>();
   return c.html(
     adminPage({
-      title: "Coupons",
+      title: "Discount codes",
       active: "coupons",
-      body: `<p class="muted">Coupons are exclusive discount-code rules in the <a href="/admin/promotions">Promotions</a> engine — automatic offers, spend tiers, payment offers, stacking and limits live there.</p><div class="card"><h2 style="margin-top:0">New coupon</h2>
+      body: `${c.req.query("error") ? `<div class="flash error" role="alert">${esc(c.req.query("error") ?? "")}</div>` : ""}
+      ${adminTabs({ base: "/admin/coupons", current: "codes", label: "Discount sections", tabs: [
+        { key: "codes", label: "Discount codes", href: "/admin/coupons" },
+        { key: "automatic", label: "Automatic discounts", href: "/admin/promotions" },
+        { key: "simulator", label: "Simulator", href: "/admin/promotions/simulator" },
+      ] })}
+      <p class="muted">Codes buyers type at checkout. Offers that apply on their own live under Automatic discounts.</p>
+      <div class="card"><h2 style="margin-top:0">New discount code</h2>
         <form method="post" action="/admin/coupons">
           <div class="grid cols2">
             <div><label for="code">Code</label><input id="code" name="code" required placeholder="SAVE10"></div>
@@ -2288,7 +2309,7 @@ admin.get("/admin/coupons", async (c) => {
             <div><label for="max_redemptions">Max redemptions (blank = unlimited)</label><input id="max_redemptions" name="max_redemptions" type="number" min="1"></div>
             <div><label for="expires_at">Expires (YYYY-MM-DD, optional)</label><input id="expires_at" name="expires_at" placeholder="2027-01-31"></div>
           </div>
-          <p style="margin-top:18px"><button class="btn" type="submit">Create coupon</button></p>
+          <p style="margin-top:18px"><button class="btn" type="submit">Create code</button></p>
         </form></div>
       <div class="card" style="margin-top:18px"><table><tr><th scope="col">Code</th><th scope="col">Discount</th><th scope="col">Redeemed</th><th scope="col">Active</th><th scope="col"></th></tr>
       ${coupons.results.map((cp) => `<tr><td><strong>${esc(String(cp.code))}</strong></td><td>${cp.kind === "percent" ? `${cp.value}%` : fmtMoney(Number(cp.value), String(cp.currency))}</td><td>${cp.redemptions}${cp.max_redemptions ? ` / ${cp.max_redemptions}` : ""}</td><td>${cp.active ? "yes" : "no"}</td>
@@ -2308,7 +2329,18 @@ admin.post("/admin/coupons", async (c) => {
     : (parseMoneyToMinor(rawValue) ?? 0);
   const maxRaw = String(form.get("max_redemptions") ?? "").trim();
   const expiresRaw = String(form.get("expires_at") ?? "").trim();
-  if (!code || !value || value <= 0) return c.redirect("/admin/coupons");
+  // v0.14: validate instead of storing junk (percent >100, NaN limits
+  // that 500 at the DB bind, unparseable expiry dates).
+  const maxRedemptions = maxRaw ? Math.floor(Number(maxRaw)) : null;
+  if (
+    !code || !Number.isFinite(value) || value <= 0 ||
+    (kind === "percent" && value > 100) ||
+    (kind !== "percent" && kind !== "fixed") ||
+    (maxRaw !== "" && (!Number.isFinite(maxRedemptions) || (maxRedemptions as number) < 1)) ||
+    (expiresRaw !== "" && !/^\d{4}-\d{2}-\d{2}$/.test(expiresRaw))
+  ) {
+    return c.redirect("/admin/coupons?error=" + encodeURIComponent("Check the coupon: code required, percent 1-100 or a valid amount, max redemptions a positive number, expiry YYYY-MM-DD."));
+  }
   const couponId = crypto.randomUUID();
   await c.env.DB.prepare(
     `INSERT OR IGNORE INTO coupons (id, code, kind, value, currency, max_redemptions, expires_at)
@@ -2320,7 +2352,7 @@ admin.post("/admin/coupons", async (c) => {
       kind,
       value,
       String(form.get("currency") ?? "USD"),
-      maxRaw ? Number(maxRaw) : null,
+      maxRedemptions,
       expiresRaw ? `${expiresRaw} 23:59:59` : null,
     )
     .run();
@@ -2447,17 +2479,25 @@ admin.get("/admin/analytics", async (c) => {
   const purged = c.req.query("purged");
   const pct = (v: number | null) => (v === null ? "—" : `${v.toFixed(1)}%`);
   const rangeQuery = `from=${range.from}&to=${range.to}`;
+  const tab = tabParam(c.req.query("tab"), ["funnel", "sources", "products"], "overview");
+  const tabHref = (key: string) => `/admin/analytics?tab=${key}&${rangeQuery}`;
   const upgradeHtml = `
-      <div class="card" style="margin-bottom:18px"><h2 style="margin-top:0">Date range</h2>
-        <p class="muted">Showing <strong>${esc(range.label)}</strong> (${esc(range.from)} to ${esc(range.to)}). Analytics only ever contains consented visitors. <a href="/admin/analytics/export.csv?${rangeQuery}">Download CSV for this range</a></p>
-        <p>${[7, 30, 90, 365].map((d) => `<a class="btn secondary small" href="/admin/analytics?range=${d}">Last ${d} days</a>`).join(" ")}</p>
-        <form method="get" action="/admin/analytics" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+      ${adminTabs({ base: "/admin/analytics", current: tab, label: "Analytics sections", tabs: [
+        { key: "overview", label: "Overview", href: tabHref("overview") },
+        { key: "funnel", label: "Funnel", href: tabHref("funnel") },
+        { key: "sources", label: "Sources", href: tabHref("sources") },
+        { key: "products", label: "Products", href: tabHref("products") },
+      ] })}
+      <div class="card" style="margin-bottom:18px;padding:16px 20px">
+        <p class="muted" style="margin:0 0 10px">Showing <strong>${esc(range.label)}</strong> (${esc(range.from)} to ${esc(range.to)}), consented visitors only. <a href="/admin/analytics/export.csv?${rangeQuery}">Download CSV</a></p>
+        <p>${[7, 30, 90, 365].map((d) => `<a class="btn secondary small" href="/admin/analytics?range=${d}&tab=${tab}">Last ${d} days</a>`).join(" ")}</p>
+        <form method="get" action="/admin/analytics" class="filter-bar" style="margin:0"><input type="hidden" name="tab" value="${tab}">
           <div><label for="range-from">From</label><input id="range-from" name="from" type="date" value="${esc(range.from)}"></div>
           <div><label for="range-to">To</label><input id="range-to" name="to" type="date" value="${esc(range.to)}"></div>
           <button class="btn secondary" type="submit">Apply range</button>
         </form>
       </div>
-      <div class="grid cols2">
+      <div class="grid cols2" data-tab-panel="overview funnel">
         <div class="card"><h2 style="margin-top:0">Conversion funnel</h2>
           <table><tr><th scope="col">Step</th><th scope="col">Count</th><th scope="col">From previous</th><th scope="col">Drop-off</th><th scope="col">From start</th></tr>
           ${report.funnel.map((step) => `<tr><td>${esc(step.label)}</td><td>${step.count}</td><td>${pct(step.fromPreviousPct)}</td><td>${pct(step.dropOffPct)}</td><td>${pct(step.fromStartPct)}</td></tr>`).join("")}
@@ -2471,7 +2511,7 @@ admin.get("/admin/analytics", async (c) => {
           </table>` : '<p class="muted">No paid orders in this range.</p>'}
         </div>
       </div>
-      <div class="grid cols2" style="margin-top:18px">
+      <div class="grid cols2" style="margin-top:18px" data-tab-panel="sources">
         <div class="card"><h2 style="margin-top:0">Traffic source / UTM</h2>
           <table><tr><th scope="col">Source</th><th scope="col">Medium</th><th scope="col">Campaign</th><th scope="col">Views</th><th scope="col">Checkouts</th><th scope="col">Purchases</th><th scope="col">Revenue</th></tr>
           ${report.sources.map((src) => `<tr><td>${esc(src.source)}</td><td>${esc(src.medium || "—")}</td><td>${esc(src.campaign || "—")}</td><td>${src.views}</td><td>${src.checkouts}</td><td>${src.purchases}</td><td>${fmtMoney(src.revenueMinor, src.currency)}</td></tr>`).join("") || '<tr><td colspan="7" class="muted">No consented traffic in this range.</td></tr>'}
@@ -2494,15 +2534,15 @@ admin.get("/admin/analytics", async (c) => {
       active: "analytics",
       body: `${purged !== null && purged !== undefined ? `<p class="badge">Purged ${esc(purged)} analytics event(s).</p>` : ""}
       ${upgradeHtml}
-      <div class="card" style="margin-bottom:18px"><h2 style="margin-top:0">Data retention</h2>
+      <details class="adv" data-tab-panel="overview" style="margin-bottom:18px"><summary>Data retention<span class="chev" aria-hidden="true"></span></summary><div class="adv-body">
         <p class="muted">Analytics events older than <strong>${compliance.analyticsRetentionDays} days</strong> are purged automatically by cron (change it in Settings → Privacy; 0 keeps events forever). You can also purge manually now:</p>
         <form method="post" action="/admin/analytics/purge" data-confirm="Delete analytics events older than the chosen age? Orders and revenue are not affected.">
           <label for="older_than_days">Delete events older than (days; 0 = all events up to now)</label>
           <div style="display:flex;gap:10px;max-width:420px"><input id="older_than_days" name="older_than_days" type="number" min="0" step="any" value="${compliance.analyticsRetentionDays}">
           <button class="btn secondary" type="submit">Purge now</button></div>
         </form>
-      </div>
-      <div class="grid cols2">
+      </div></details>
+      <div class="grid cols2" data-tab-panel="funnel sources">
         <div class="card"><h2 style="margin-top:0">Funnel events</h2>
           <table><tr><th scope="col">Event</th><th scope="col">Count</th></tr>
           ${funnel.results.map((f) => `<tr><td>${esc(f.event_type)}</td><td>${f.n}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">No events yet.</td></tr>'}
@@ -2516,7 +2556,7 @@ admin.get("/admin/analytics", async (c) => {
           </table>
         </div>
       </div>
-      <div class="grid cols2" style="margin-top:18px">
+      <div class="grid cols2" style="margin-top:18px" data-tab-panel="funnel">
         <div class="card"><h2 style="margin-top:0">Post-purchase funnel</h2>
           <table><tr><th scope="col">Offer</th><th scope="col">Shown</th><th scope="col">Accepted</th><th scope="col">Declined</th><th scope="col">Take rate</th></tr>
           ${[["upsell", "Upsell"], ["downsell", "Downsell"], ["upsell2", "Second upsell"], ["cross_sell", "Thank-you cross-sell"]].map(([step, label]) => `<tr><td>${label}</td><td>${stepMap[`${step}_shown`] ?? 0}</td><td>${stepMap[`${step}_accepted`] ?? 0}</td><td>${stepMap[`${step}_declined`] ?? 0}</td><td><strong>${takeRate(step)}</strong></td></tr>`).join("")}
@@ -2532,16 +2572,16 @@ admin.get("/admin/analytics", async (c) => {
           <p class="muted">Configure delay, reminders and templates in Settings → Abandoned checkout recovery.</p>
         </div>
       </div>
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">A/B tests</h2>
+      <div class="card" style="margin-top:18px" data-tab-panel="funnel products"><h2 style="margin-top:0">A/B tests</h2>
         ${abRows.length ? `<table><tr><th scope="col">Product</th><th scope="col">Variant</th><th scope="col">Views</th><th scope="col">Checkouts</th><th scope="col">Purchases</th><th scope="col">Revenue</th><th scope="col">Conversion</th></tr>${abRows.join("")}</table>
         <p class="muted">Promote a winner or stop an experiment on the product edit page.</p>` : '<p class="muted">No A/B tests yet. Enable one on a product edit page.</p>'}
       </div>
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Revenue by country</h2>
+      <div class="card" style="margin-top:18px" data-tab-panel="sources"><h2 style="margin-top:0">Revenue by country</h2>
         <p class="muted">Buyer country recorded at checkout (Cloudflare geo). Orders before geo pricing, or with no geo signal, show as (unknown). Configure regional prices in <a href="/admin/pricing">Geo pricing</a>.</p>
         <table><tr><th scope="col">Country</th><th scope="col">Group</th><th scope="col">Orders</th><th scope="col">Revenue</th></tr>
         ${byCountry.results.map((r) => `<tr><td>${esc(r.country)}</td><td>${esc(r.country_group)}</td><td>${r.orders}</td><td>${fmtMoney(r.revenue, r.currency)}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">No paid orders in this range.</td></tr>'}
         </table></div>
-      <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Top products</h2>
+      <div class="card" style="margin-top:18px" data-tab-panel="overview products"><h2 style="margin-top:0">Top products</h2>
         <table><tr><th scope="col">Product</th><th scope="col">Sales</th><th scope="col">Revenue</th></tr>
         ${topProducts.results.map((t) => `<tr><td>${esc(t.title)}</td><td>${t.sales}</td><td>${fmtMoney(t.revenue, t.currency)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">No sales yet.</td></tr>'}
         </table></div>`,
@@ -2563,15 +2603,17 @@ admin.post("/admin/analytics/purge", async (c) => {
 admin.get("/admin/policies", async (c) => {
   const policies = await listPolicies(c.env);
   const saved = c.req.query("saved");
+  const tab = tabParam(c.req.query("tab") ?? saved ?? undefined, policies.map((pol) => pol.slug), policies[0]?.slug ?? "");
   return c.html(
     adminPage({
       title: "Policies",
       active: "policies",
-      body: `${saved ? `<p class="badge">Saved ${esc(saved)}. Its version was bumped.</p>` : ""}
-      <p class="muted">These pages are linked in the storefront footer and at checkout. The starter text is a <strong>template, not legal advice</strong> — review and adapt each policy for your business and jurisdiction, then remove the template notice. Saving bumps the version; the Terms version and content hash each buyer accepts are recorded on their order.</p>
-      ${policies.map((pol) => `<div class="card" style="margin-top:18px">
+      body: `${saved ? `<div class="flash success" role="status">Saved ${esc(saved)}. Its version was bumped.</div>` : ""}
+      ${adminTabs({ base: "/admin/policies", current: tab, label: "Policies", tabs: policies.map((pol) => ({ key: pol.slug, label: pol.title })) })}
+      <p class="muted">Starter text is a <strong>template, not legal advice</strong> — adapt it, then remove the template notice. Saving bumps the version buyers accept at checkout.</p>
+      ${policies.filter((pol) => pol.slug === tab).map((pol) => `<div class="card">
         <h2 style="margin-top:0">${esc(pol.title)} <span class="badge grey">v${pol.version}</span></h2>
-        <p class="muted">Public page: <a href="/policies/${esc(pol.slug)}" target="_blank" rel="noopener">/policies/${esc(pol.slug)}</a> · Last updated ${esc(pol.updated_at)} UTC. Rich-text editor below; existing plain-text policies (blank line = paragraph, ## = heading, - = list) keep working and convert when edited. Unsafe markup is stripped on save.</p>
+        <p class="muted">Public page: <a href="/policies/${esc(pol.slug)}" target="_blank" rel="noopener">/policies/${esc(pol.slug)}</a> · Updated ${esc(pol.updated_at)} UTC.</p>
         <form method="post" action="/admin/policies/${esc(pol.slug)}">
           <label for="title-${esc(pol.slug)}">Title</label>
           <input id="title-${esc(pol.slug)}" name="title" required value="${esc(pol.title)}">
@@ -2595,7 +2637,7 @@ admin.post("/admin/policies/:slug", async (c) => {
   ).bind(title, body, slug).run();
   await audit(c.env, c.get("admin")?.email ?? "admin", "policy_updated", slug);
   await bumpCacheVersion(c.env);
-  return c.redirect(`/admin/policies?saved=${encodeURIComponent(slug)}`);
+  return c.redirect(`/admin/policies?tab=${encodeURIComponent(slug)}&saved=${encodeURIComponent(slug)}`);
 });
 
 // ---------- settings ----------

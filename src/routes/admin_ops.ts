@@ -13,11 +13,12 @@ import {
   getSetting,
   hashPassword,
   randomToken,
+  setSetting,
   slugify,
   timingSafeEqual,
   verifyPassword,
 } from "../lib/core";
-import { adminPage, passwordField } from "../lib/html";
+import { adminPage, adminTabs, passwordField } from "../lib/html";
 import { syncCouponPromotion } from "../lib/promotions";
 import {
   audit,
@@ -87,7 +88,13 @@ async function securityPage(
     title: "Security",
     active: "security",
     body: `${extra}
-    <div class="card"><h2 style="margin-top:0">Change password</h2>
+    ${adminTabs({ base: "/admin/security", current: "password", label: "Security sections", tabs: [
+      { key: "password", label: "Password" },
+      { key: "2fa", label: "Two-factor" },
+      { key: "sessions", label: "Sessions", count: sessions.results.length },
+      { key: "audit", label: "Audit log", href: "/admin/security/audit" },
+    ] })}
+    <div class="card" data-tab-panel="password"><h2 style="margin-top:0">Change password</h2>
       <p class="muted">Signed in as ${esc(me.email)}. Changing your password signs out every other session; this device stays logged in.</p>
       <form method="post" action="/admin/security/change-password">
         <input type="hidden" name="username" autocomplete="username" value="${esc(me.email)}">
@@ -97,8 +104,8 @@ async function securityPage(
         <p style="margin-top:18px"><button class="btn" type="submit">Change password</button></p>
       </form>
     </div>
-    <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Two-factor authentication (TOTP)</h2>${twoFactor}</div>
-    <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Active sessions</h2>
+    <div class="card" data-tab-panel="2fa"><h2 style="margin-top:0">Two-factor authentication (TOTP)</h2>${twoFactor}</div>
+    <div class="card" data-tab-panel="sessions"><h2 style="margin-top:0">Active sessions</h2>
       <p class="muted">IP addresses are shown hashed. Revoke any session you do not recognise.</p>
       <table><tr><th scope="col">Session</th><th scope="col">IP (hash)</th><th scope="col">Device</th><th scope="col">Created</th><th scope="col">Last seen</th><th scope="col">Expires</th><th scope="col"></th></tr>
       ${sessions.results.map((sess) => `<tr>
@@ -113,7 +120,7 @@ async function securityPage(
         <button class="btn secondary" type="submit">Revoke all other sessions</button>
       </form>
     </div>
-    <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Audit log</h2>
+    <div class="card" style="margin-top:18px" data-tab-panel="password 2fa sessions"><h2 style="margin-top:0">Audit log</h2>
       <p class="muted">Setup, logins, settings changes, refunds, anonymisation, 2FA events, exports, imports and webhook replays are recorded.</p>
       <p><a class="btn secondary" href="/admin/security/audit">View audit log</a>
       <a class="btn secondary" href="/admin/ops">Ops: webhooks, reconciliation, errors</a></p>
@@ -355,8 +362,12 @@ export function registerAdminOps(admin: Admin): void {
       adminPage({
         title: "Backup & data",
         active: "data",
-        body: `${imported ? `<p class="badge">Import done: ${esc(imported)}</p>` : ""}
-        <div class="card"><h2 style="margin-top:0">Export</h2>
+        body: `${imported ? `<div class="flash success" role="status">Import done: ${esc(imported)}</div>` : ""}
+        ${adminTabs({ base: "/admin/data", current: "export", label: "Backup sections", tabs: [
+          { key: "export", label: "Export" },
+          { key: "import", label: "Import / restore" },
+        ] })}
+        <div class="card" data-tab-panel="export"><h2 style="margin-top:0">Export</h2>
           <p class="muted">The JSON backup contains products, orders, customers, coupons, policies, testimonials, countdowns, custom pages, custom pixels, product image metadata, geo pricing rules, exchange rates and settings (including theme/custom code and integration IDs). Image files themselves live in R2 and are not in the backup. <strong>Secrets and license keys are never included</strong> — gateway/email/Turnstile credentials, 2FA secrets, API keys and webhook signing secrets stay out (recreate them after a restore), so the file is safe to store and to use for products/coupons import.</p>
           <p style="display:flex;gap:10px;flex-wrap:wrap">
             <a class="btn" href="/admin/data/export.json">Download JSON backup</a>
@@ -364,7 +375,7 @@ export function registerAdminOps(admin: Admin): void {
             <a class="btn secondary" href="/admin/data/customers.csv">Customers CSV</a>
           </p>
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Import products &amp; coupons</h2>
+        <div class="card" data-tab-panel="import"><h2 style="margin-top:0">Import / restore</h2>
           <p class="muted">Import a Shelfstack JSON backup. Products are matched by slug, coupons by code, testimonials by content and countdowns by scope: existing ones are updated, new ones created, re-importing the same file changes nothing twice. Orders and customers in the file are <strong>not</strong> imported (they are export-only, to protect accounting history).</p>
           <form method="post" action="/admin/data/import" enctype="multipart/form-data">
             <label for="backup-file">Backup JSON file</label>
@@ -607,6 +618,14 @@ export function registerAdminOps(admin: Admin): void {
         str(p.lead_button_text, 80),
         ["any", "related", "never"].includes(str(p.lead_stop_mode)) ? str(p.lead_stop_mode) : "any",
         p.pdf_watermark_enabled === 1 || p.pdf_watermark_enabled === true ? 1 : 0,
+        // v0.14: inventory fields round-trip too (were dropped).
+        str(p.sku, 64).trim() || null,
+        /^\d{8,14}$/.test(str(p.gtin, 14).trim()) ? str(p.gtin, 14).trim() : null,
+        p.track_stock === 1 || p.track_stock === true ? 1 : 0,
+        Math.max(0, int(p.stock_on_hand) ?? 0),
+        p.low_stock_threshold === null || p.low_stock_threshold === undefined ? null : Math.max(0, int(p.low_stock_threshold) ?? 0),
+        p.allow_backorder === 1 || p.allow_backorder === true ? 1 : 0,
+        p.show_available_stock === 1 || p.show_available_stock === true ? 1 : 0,
       ];
       const existing = await c.env.DB.prepare("SELECT id FROM products WHERE slug = ?")
         .bind(slug).first<{ id: string }>();
@@ -625,7 +644,8 @@ export function registerAdminOps(admin: Admin): void {
              availability_text=?, license_enabled=?, license_seats=?,
              license_expiry_days=?, license_prefix=?, license_auto_generate=?,
              lead_magnet_enabled=?, lead_headline=?, lead_button_text=?, lead_stop_mode=?,
-             pdf_watermark_enabled=?,
+             pdf_watermark_enabled=?, sku=?, gtin=?, track_stock=?, stock_on_hand=?,
+             low_stock_threshold=?, allow_backorder=?, show_available_stock=?,
              updated_at=datetime('now') WHERE slug=?`,
         ).bind(...fields, slug).run();
         counts.productsUpdated++;
@@ -642,8 +662,9 @@ export function registerAdminOps(admin: Admin): void {
              availability_text, license_enabled, license_seats,
              license_expiry_days, license_prefix, license_auto_generate,
              lead_magnet_enabled, lead_headline, lead_button_text, lead_stop_mode,
-             pdf_watermark_enabled)
-           VALUES (${Array(44).fill("?").join(", ")})`,
+             pdf_watermark_enabled, sku, gtin, track_stock, stock_on_hand,
+             low_stock_threshold, allow_backorder, show_available_stock)
+           VALUES (${Array(51).fill("?").join(", ")})`,
         ).bind(crypto.randomUUID(), slug, ...fields).run();
         counts.productsCreated++;
       }
@@ -1039,7 +1060,37 @@ export function registerAdminOps(admin: Admin): void {
       }
       counts.leadStepsUpserted++;
     }
+    // v0.14 restore drill fix: exported settings were never imported,
+    // so a restore lost theme/store configuration. Import an
+    // allowlist of non-secret storefront keys only — never secrets,
+    // test/demo mode, cache version, or custom JS (re-enable that
+    // deliberately in Theme → Custom code).
+    let settingsRestored = 0;
+    const importSettings = (data as { settings?: unknown }).settings;
+    if (importSettings && typeof importSettings === "object") {
+      const ALLOWED = new Set([
+        "store_name", "currency", "store_tagline", "footer_text",
+        "theme_id", "theme_palette", "theme_primary_color", "theme_accent_color",
+        "theme_background_color", "theme_text_color", "theme_font",
+        "theme_heading_font", "theme_radius", "theme_button_style",
+        "theme_header_style", "theme_card_style", "theme_density",
+        "announcement_enabled", "announcement_text", "announcement_link",
+        "aggregate_rating_enabled", "social_proof_enabled", "social_proof_threshold",
+        "exit_intent_enabled", "exit_intent_coupon", "exit_intent_headline",
+        "exit_intent_text", "robots_txt", "custom_css",
+        "geo_pricing_enabled", "currency_switcher_enabled", "geo_default_charm",
+        "consent_banner_enabled",
+      ]);
+      for (const [key, raw] of Object.entries(importSettings as Record<string, unknown>)) {
+        if (!ALLOWED.has(key) || SECRET_SETTING_KEYS.has(key)) continue;
+        const value = str(raw, key === "custom_css" ? 20000 : 2000);
+        if (key.endsWith("_color") && value && !/^#[0-9a-fA-F]{6}$/.test(value)) continue;
+        await setSetting(c.env, key, value);
+        settingsRestored++;
+      }
+    }
     const summary =
+      `settings ${settingsRestored} restored; ` +
       `products ${counts.productsCreated} created, ${counts.productsUpdated} updated, ${counts.productsSkipped} skipped; ` +
       `coupons ${counts.couponsCreated} created, ${counts.couponsUpdated} updated, ${counts.couponsSkipped} skipped; ` +
       `testimonials ${counts.testimonialsCreated} created, ${counts.testimonialsSkipped} skipped; ` +
@@ -1133,8 +1184,14 @@ export function registerAdminOps(admin: Admin): void {
       adminPage({
         title: "Ops",
         active: "ops",
-        body: `${replayed ? `<p class="badge">Webhook replay: ${esc(replayed)}</p>` : ""}
-        <div class="card"><h2 style="margin-top:0">Needs attention (${attentionCount})</h2>
+        body: `${replayed ? `<div class="flash success" role="status">Webhook replay: ${esc(replayed)}</div>` : ""}
+        ${adminTabs({ base: "/admin/ops", current: "attention", label: "Ops sections", tabs: [
+          { key: "attention", label: "Needs attention", count: attentionCount },
+          { key: "reconciliation", label: "Reconciliation" },
+          { key: "webhooks", label: "Webhook log", count: webhooks.results.length },
+          { key: "errors", label: "Error log", count: errors.results.length },
+        ] })}
+        <div class="card" data-tab-panel="attention"><h2 style="margin-top:0">Needs attention (${attentionCount})</h2>
           ${attentionCount === 0 ? '<p class="muted">Nothing needs attention: no flagged orders, failed webhooks, stuck email, and the cron heartbeat is fresh.</p>' : ""}
           <ul class="health-list">
             <li><span>Flagged orders (payment mismatches, grant cap, late payments)</span><strong>${attentionOrders.results.length}</strong></li>
@@ -1149,7 +1206,7 @@ export function registerAdminOps(admin: Admin): void {
           ${attentionOrders.results.length ? `<table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Reason</th></tr>
             ${attentionOrders.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a></td><td>${esc(String(o.email))}</td><td>${esc(String(o.status))}</td><td>${esc(String(o.needs_attention_reason || "flagged"))}</td></tr>`).join("")}</table>` : ""}
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Order reconciliation</h2>
+        <div class="card" data-tab-panel="reconciliation"><h2 style="margin-top:0">Order reconciliation</h2>
           <p class="muted">Pending orders older than <strong>${staleHours} hour(s)</strong> (Settings → Security) and paid orders whose payment rows do not add up to the order total. A stale pending order usually means the buyer abandoned payment or a webhook was missed — replay the webhook below or check the gateway dashboard before fulfilling manually.</p>
           <h3>Stale pending orders (${stalePending.results.length})</h3>
           ${stalePending.results.length ? `<table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Total</th><th scope="col">Gateway</th><th scope="col">Created</th></tr>
@@ -1160,7 +1217,7 @@ export function registerAdminOps(admin: Admin): void {
             ${mismatches.results.map((o) => `<tr><td>${esc(String(o.order_number))}</td><td>${esc(String(o.email))}</td><td>${fmtMoney(Number(o.total_minor), String(o.currency))}</td><td>${fmtMoney(Number(o.paid_minor), String(o.currency))}</td><td>${o.payment_rows}</td></tr>`).join("")}</table>`
             : '<p class="muted">None — every paid order matches its payment rows.</p>'}
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Webhook log</h2>
+        <div class="card" data-tab-panel="webhooks"><h2 style="margin-top:0">Webhook log</h2>
           <p class="muted">Replay re-runs a stored, signature-verified payload through the handler. It is idempotent (orders complete once) and unverified payloads can never be replayed.</p>
           <table><tr><th scope="col">When</th><th scope="col">Gateway</th><th scope="col">Event</th><th scope="col">Verified</th><th scope="col">Processed</th><th scope="col">Error</th><th scope="col">Replays</th><th scope="col"></th></tr>
           ${webhooks.results.map((w) => `<tr data-webhook-id="${w.id}" data-verified="${w.verified}">
@@ -1173,7 +1230,7 @@ export function registerAdminOps(admin: Admin): void {
           </tr>`).join("") || '<tr><td colspan="8" class="muted">No webhooks received yet.</td></tr>'}
           </table>
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Error log</h2>
+        <div class="card" data-tab-panel="errors"><h2 style="margin-top:0">Error log</h2>
           <p class="muted">Unhandled server errors, captured automatically (kept 90 days).</p>
           <table><tr><th scope="col">When</th><th scope="col">Method</th><th scope="col">Path</th><th scope="col">Status</th><th scope="col">Request ID</th><th scope="col">Message</th></tr>
           ${errors.results.map((e) => `<tr><td>${esc(e.created_at)}</td><td>${esc(e.method)}</td><td>${esc(e.path)}</td><td>${e.status}</td><td>${esc((e.request_id || "—").slice(0, 8))}</td><td>${esc(e.message)}</td></tr>`).join("") || '<tr><td colspan="6" class="muted">No errors logged. </td></tr>'}

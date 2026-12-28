@@ -383,15 +383,30 @@ export async function adjustStock(
     .first<{ stock_on_hand: number; stock_reserved: number; track_stock: number }>()
     .catch(() => null);
   if (!p) return { error: "Product not found." };
+  // v0.14 audit fix: reject negative on-hand and on-hand below the
+  // reserved count (negative "available"), and apply the change with
+  // a compare-and-swap on the value we read so a concurrent reserve
+  // or adjust cannot be silently overwritten.
   const next =
     opts.setOnHand !== undefined
       ? Math.floor(opts.setOnHand)
       : p.stock_on_hand + Math.floor(opts.delta ?? 0);
-  if (!Number.isFinite(next)) return { error: "Invalid stock value." };
+  if (!Number.isFinite(next) || next < 0) {
+    return { error: "Stock on hand cannot be negative." };
+  }
+  if (next < p.stock_reserved) {
+    return {
+      error: `Stock on hand (${next}) cannot be below the ${p.stock_reserved} unit(s) reserved by pending orders.`,
+    };
+  }
   const delta = next - p.stock_on_hand;
-  await env.DB.prepare(
-    "UPDATE products SET stock_on_hand = ?, track_stock = 1, updated_at = datetime('now') WHERE id = ?",
-  ).bind(next, productId).run();
+  const upd = await env.DB.prepare(
+    `UPDATE products SET stock_on_hand = ?, track_stock = 1, updated_at = datetime('now')
+     WHERE id = ? AND stock_on_hand = ? AND stock_reserved <= ?`,
+  ).bind(next, productId, p.stock_on_hand, next).run();
+  if (!upd.meta.changes) {
+    return { error: "Stock changed while you were editing. Reload and try again." };
+  }
   await movement(env, productId, null, delta, 0, "adjust", opts.actor, opts.reason);
   await checkLowStock(env, productId).catch(() => undefined);
   await bumpStorefrontCache(env);

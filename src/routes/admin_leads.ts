@@ -5,8 +5,10 @@
 // sequence, the lead list, exports and the embed snippet.
 
 import { Hono } from "hono";
-import { AppEnv, esc, getSettings } from "../lib/core";
-import { adminPage } from "../lib/html";
+import { AppEnv, esc, getSettings,
+  escapeLike,
+} from "../lib/core";
+import { adminPage, adminTabs, tabParam } from "../lib/html";
 import { audit, turnstileConfig } from "../lib/security";
 import {
   LeadRow,
@@ -64,8 +66,8 @@ async function queryLeads(
     binds.push(filters.status);
   }
   if (filters.q) {
-    where.push("(l.email LIKE ? OR l.name LIKE ?)");
-    binds.push(`%${filters.q}%`, `%${filters.q}%`);
+    where.push("(l.email LIKE ? ESCAPE '\\' OR l.name LIKE ? ESCAPE '\\')");
+    binds.push(`%${escapeLike(filters.q)}%`, `%${escapeLike(filters.q)}%`);
   }
   const rows = await env.DB.prepare(
     `SELECT l.*, p.title AS magnet_title, p.slug AS magnet_slug
@@ -81,6 +83,15 @@ async function queryLeads(
 
 export function registerAdminLeads(admin: Admin): void {
   admin.get("/admin/leads", async (c) => {
+    // v0.14 IA: one job per tab. Default = the lead list only
+    // (search/filter/export); magnets, sequence editor, analytics
+    // and embed forms each get their own view. Old POST endpoints
+    // are unchanged; edit_step deep-links into the sequence tab.
+    const tab = tabParam(
+      c.req.query("tab") ?? (c.req.query("edit_step") ? "sequences" : undefined),
+      ["magnets", "sequences", "analytics", "forms"],
+      "",
+    );
     const filters = leadFilters(c);
     const [stats, leads, magnets, steps, turnstile] = await Promise.all([
       magnetStats(c.env),
@@ -110,7 +121,7 @@ export function registerAdminLeads(admin: Admin): void {
 
     const statsHtml = stats.length
       ? `<div class="card"><h2 style="margin-top:0">Lead magnet analytics</h2>
-        <p class="muted">Landing views count consented visitors only (cookie banner). Opt-in rate = leads / views; confirm rate = confirmed / leads. Sequence clicks count tracked link clicks in sequence emails.</p>
+        <p class="muted">Consented views only. Opt-in = leads / views; confirm = confirmed / leads.</p>
         <table><tr><th scope="col">Magnet</th><th scope="col">Views</th><th scope="col">Leads</th><th scope="col">Opt-in rate</th><th scope="col">Confirmed</th><th scope="col">Confirm rate</th><th scope="col">Unsubscribed</th><th scope="col">Sequence sent</th><th scope="col">Clicks</th><th scope="col">Conversions</th></tr>
         ${stats.map((s) => `<tr><td><strong>${esc(s.title)}</strong><br><span class="muted">/free/${esc(s.slug)}</span></td>
           <td>${s.views}</td><td>${s.optins}</td><td>${pct(s.optinRate)}</td>
@@ -121,21 +132,32 @@ export function registerAdminLeads(admin: Admin): void {
         <p class="muted">Create a product, set its type to <strong>Lead magnet (free)</strong> on the product form, attach the free file as the deliverable, and set it active. Its landing page appears at <code>/free/&lt;slug&gt;</code>.</p>
         <p><a class="btn" href="/admin/products/new">+ New product</a></p></div>`;
 
-    const magnetsHtml = magnets.results.map((m) => `
-      <div class="card" style="margin-top:18px">
-        <h2 style="margin-top:0">${esc(m.title)} ${m.status === "active" ? '<span class="badge">active</span>' : `<span class="badge warn">${esc(m.status)}</span>`}</h2>
-        <p class="muted">Landing page: <a href="/free/${esc(m.slug)}" target="_blank" rel="noopener">${esc(origin)}/free/${esc(m.slug)}</a>
-        · Stop sequence on purchase: <strong>${esc(m.lead_stop_mode)}</strong>
-        · <a href="/admin/products/${m.id}">Edit magnet settings</a></p>
-        <label for="embed-${m.id}">Embeddable form (paste into any website)</label>
+    const magnetsHtml = magnets.results.length ? `<div class="card">
+        <table><tr><th scope="col">Magnet</th><th scope="col">Status</th><th scope="col">Landing page</th><th scope="col">Stop on purchase</th><th scope="col"></th></tr>
+        ${magnets.results.map((m) => `<tr><td><strong>${esc(m.title)}</strong></td>
+          <td>${m.status === "active" ? '<span class="badge">active</span>' : `<span class="badge warn">${esc(m.status)}</span>`}</td>
+          <td><a href="/free/${esc(m.slug)}" target="_blank" rel="noopener">/free/${esc(m.slug)}</a></td>
+          <td>${esc(m.lead_stop_mode)}</td>
+          <td><a href="/admin/products/${m.id}">Edit settings</a> · <a href="/admin/leads?tab=forms">Embed form</a> · <a href="/admin/leads?tab=sequences">Sequence</a></td></tr>`).join("")}
+        </table></div>`
+      : `<div class="card"><h2 style="margin-top:0">No lead magnets yet</h2>
+        <p class="muted">Create a product, set its type to <strong>Lead magnet (free)</strong>, attach the free file, and set it active. Its landing page appears at <code>/free/&lt;slug&gt;</code>.</p>
+        <p><a class="btn" href="/admin/products/new">+ New product</a></p></div>`;
+
+    const formsHtml = magnets.results.length ? magnets.results.map((m) => `
+      <div class="card" style="margin-bottom:18px">
+        <h2 style="margin-top:0">${esc(m.title)}</h2>
+        <p class="muted">Hosted page: <a href="/free/${esc(m.slug)}" target="_blank" rel="noopener">${esc(origin)}/free/${esc(m.slug)}</a> — or paste this form into any website:</p>
+        <label for="embed-${m.id}">Embeddable form</label>
         <textarea id="embed-${m.id}" rows="8" readonly>${esc(embedSnippet(origin, m, turnstile.enabled ? turnstile.siteKey : ""))}</textarea>
-        <p style="margin-top:10px"><button class="btn secondary small" type="button" data-copy="embed-${m.id}">Copy embed code</button></p>
-      </div>`).join("");
+        <p style="margin-top:10px"><button class="btn secondary small" type="button" data-copy="#embed-${m.id}">Copy embed code</button></p>
+      </div>`).join("")
+      : `<div class="card"><p class="muted">Create a lead magnet first — its embed form will appear here.</p><p><a class="btn" href="/admin/leads?tab=magnets">Go to magnets</a></p></div>`;
 
     const stepForm = magnets.results.length ? `
-      <div class="card" style="margin-top:18px">
+      <div class="card">
         <h2 style="margin-top:0">${editStep ? "Edit sequence step" : "Automated sequence"}</h2>
-        <p class="muted">Steps send on the marketing route (unsubscribe link + suppression always applied) once a lead has been confirmed for the delay. Cron checks every 15 minutes; each step sends at most once per lead. Variables: <code>{{first_name}}</code>, <code>{{name}}</code>, <code>{{email}}</code>, <code>{{store_name}}</code>, <code>{{magnet_title}}</code>, <code>{{magnet_url}}</code>, <code>{{product_title}}</code>, <code>{{product_url}}</code>, <code>{{store_url}}</code>. Links in the body are click-tracked automatically.</p>
+        <p class="muted">Sends once per confirmed lead after the delay (checked every 15 minutes). Variables: <code>{{first_name}}</code> <code>{{name}}</code> <code>{{email}}</code> <code>{{store_name}}</code> <code>{{magnet_title}}</code> <code>{{magnet_url}}</code> <code>{{product_title}}</code> <code>{{product_url}}</code> <code>{{store_url}}</code>. Links are click-tracked.</p>
         <form method="post" action="${editStep ? `/admin/leads/steps/${editStep.id}` : "/admin/leads/steps"}">
           <div class="grid cols2">
             <div><label for="step-magnet">Magnet</label><select id="step-magnet" name="product_id">
@@ -151,12 +173,12 @@ export function registerAdminLeads(admin: Admin): void {
           <div style="margin:12px 0"><input type="checkbox" id="step-active" name="active" value="1" ${!editStep || editStep.active ? "checked" : ""} style="width:auto">
           <label for="step-active" style="display:inline;font-weight:500;margin:0">Step active</label></div>
           <p><button class="btn" type="submit">${editStep ? "Save step" : "Add step"}</button>
-          ${editStep ? '<a class="btn secondary" href="/admin/leads">Cancel edit</a>' : ""}</p>
+          ${editStep ? '<a class="btn secondary" href="/admin/leads?tab=sequences">Cancel edit</a>' : ""}</p>
         </form>
         <table><tr><th scope="col">Magnet</th><th scope="col">Delay</th><th scope="col">Subject</th><th scope="col">Active</th><th scope="col"></th></tr>
         ${steps.results.map((s) => `<tr><td>${esc(s.magnet_title)}</td><td>${s.delay_days} day${s.delay_days === 1 ? "" : "s"}</td>
           <td>${esc(s.subject)}</td><td>${s.active ? '<span class="badge">active</span>' : '<span class="badge grey">off</span>'}</td>
-          <td><a href="/admin/leads?edit_step=${s.id}">Edit</a>
+          <td><a href="/admin/leads?tab=sequences&edit_step=${s.id}">Edit</a>
             <form method="post" action="/admin/leads/steps/${s.id}/toggle" style="display:inline;margin-left:8px"><button class="btn secondary small" type="submit">${s.active ? "Disable" : "Enable"}</button></form>
             <form method="post" action="/admin/leads/steps/${s.id}/delete" style="display:inline;margin-left:8px" data-confirm="Delete this sequence step? Leads who have not received it will skip it."><button class="btn danger small" type="submit">Delete</button></form>
           </td></tr>`).join("") || '<tr><td colspan="5" class="muted">No sequence steps yet. Add a day 0 / day 1 / day 3 series above.</td></tr>'}
@@ -168,9 +190,8 @@ export function registerAdminLeads(admin: Admin): void {
       </div>` : "";
 
     const leadsHtml = `
-      <div class="card" style="margin-top:18px">
-        <h2 style="margin-top:0">Leads</h2>
-        <form method="get" action="/admin/leads" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+      <div class="card">
+        <form method="get" action="/admin/leads" class="filter-bar">
           <div><label for="f-magnet">Magnet</label><select id="f-magnet" name="magnet">
             <option value="">All magnets</option>
             ${magnets.results.map((m) => `<option value="${m.id}" ${filters.magnet === m.id ? "selected" : ""}>${esc(m.title)}</option>`).join("")}
@@ -179,7 +200,7 @@ export function registerAdminLeads(admin: Admin): void {
             <option value="">All statuses</option>
             ${["pending", "confirmed", "unsubscribed", "converted"].map((s) => `<option value="${s}" ${filters.status === s ? "selected" : ""}>${s}</option>`).join("")}
           </select></div>
-          <div><label for="f-q">Search email or name</label><input id="f-q" name="q" value="${esc(filters.q)}"></div>
+          <div class="grow"><label for="f-q">Search email or name</label><input id="f-q" name="q" value="${esc(filters.q)}"></div>
           <button class="btn secondary" type="submit">Filter</button>
           <a class="btn secondary" href="/admin/leads/export.csv${filterQuery ? `?${filterQuery}` : ""}">Download CSV</a>
         </form>
@@ -203,20 +224,20 @@ export function registerAdminLeads(admin: Admin): void {
       adminPage({
         title: "Leads",
         active: "leads",
-        body: `${error ? `<p class="badge bad" role="alert">${esc(error)}</p>` : ""}
-        ${saved ? `<p class="badge">${esc(saved)}</p>` : ""}
-        <p class="muted">Free downloads for an email address, with double opt-in, an automated follow-up sequence, and conversion tracking when a lead buys. Signup forms: the hosted landing page per magnet, or the embeddable snippet below for your other sites.</p>
-        ${statsHtml}${magnetsHtml}${stepForm}${leadsHtml}
-        <script>
-        document.querySelectorAll('[data-copy]').forEach(function (btn) {
-          btn.addEventListener('click', function () {
-            var el = document.getElementById(btn.getAttribute('data-copy'));
-            el.select();
-            if (navigator.clipboard) navigator.clipboard.writeText(el.value);
-            btn.textContent = 'Copied';
-          });
-        });
-        </script>`,
+        body: `${error ? `<div class="flash error" role="alert">${esc(error)}</div>` : ""}
+        ${saved ? `<div class="flash success" role="status">${esc(saved)}</div>` : ""}
+        ${adminTabs({ base: "/admin/leads", current: tab, label: "Leads sections", tabs: [
+          { key: "", label: "Leads", count: leads.length },
+          { key: "magnets", label: "Magnets", count: magnets.results.length },
+          { key: "sequences", label: "Sequences", count: steps.results.length },
+          { key: "analytics", label: "Analytics" },
+          { key: "forms", label: "Forms & embed" },
+        ] })}
+        ${tab === "" ? leadsHtml : ""}
+        ${tab === "magnets" ? magnetsHtml : ""}
+        ${tab === "sequences" ? (stepForm || `<div class="card"><p class="muted">Create a lead magnet first — then build its follow-up sequence here.</p><p><a class="btn" href="/admin/leads?tab=magnets">Go to magnets</a></p></div>`) : ""}
+        ${tab === "analytics" ? statsHtml : ""}
+        ${tab === "forms" ? formsHtml : ""}`,
       }),
     );
   });
@@ -299,28 +320,28 @@ export function registerAdminLeads(admin: Admin): void {
 
   admin.post("/admin/leads/steps", async (c) => {
     const f = await stepFromForm(c);
-    if ("error" in f) return c.redirect(`/admin/leads?error=${encodeURIComponent(f.error!)}`);
+    if ("error" in f) return c.redirect(`/admin/leads?tab=sequences&error=${encodeURIComponent(f.error!)}`);
     const magnet = await c.env.DB.prepare(
       "SELECT id FROM products WHERE id = ? AND lead_magnet_enabled = 1",
     ).bind(f.productId).first();
-    if (!magnet) return c.redirect("/admin/leads?error=That+product+is+not+a+lead+magnet.");
+    if (!magnet) return c.redirect("/admin/leads?tab=sequences&error=That+product+is+not+a+lead+magnet.");
     await c.env.DB.prepare(
       `INSERT INTO lead_sequence_steps (id, product_id, delay_days, subject, body, active)
        VALUES (?, ?, ?, ?, ?, ?)`,
     ).bind(crypto.randomUUID(), f.productId, f.delayDays, f.subject, f.body, f.active).run();
     await audit(c.env, actor(c), "lead_step_created", `day ${f.delayDays}: ${f.subject}`);
-    return c.redirect("/admin/leads?saved=Sequence+step+added");
+    return c.redirect("/admin/leads?tab=sequences&saved=Sequence+step+added");
   });
 
   admin.post("/admin/leads/steps/:id", async (c) => {
     const f = await stepFromForm(c);
-    if ("error" in f) return c.redirect(`/admin/leads?error=${encodeURIComponent(f.error!)}`);
+    if ("error" in f) return c.redirect(`/admin/leads?tab=sequences&error=${encodeURIComponent(f.error!)}`);
     await c.env.DB.prepare(
       `UPDATE lead_sequence_steps SET product_id = ?, delay_days = ?, subject = ?,
          body = ?, active = ?, updated_at = datetime('now') WHERE id = ?`,
     ).bind(f.productId, f.delayDays, f.subject, f.body, f.active, c.req.param("id")).run();
     await audit(c.env, actor(c), "lead_step_updated", `day ${f.delayDays}: ${f.subject}`);
-    return c.redirect("/admin/leads?saved=Sequence+step+saved");
+    return c.redirect("/admin/leads?tab=sequences&saved=Sequence+step+saved");
   });
 
   admin.post("/admin/leads/steps/:id/toggle", async (c) => {
@@ -329,7 +350,7 @@ export function registerAdminLeads(admin: Admin): void {
          updated_at = datetime('now') WHERE id = ?`,
     ).bind(c.req.param("id")).run();
     await audit(c.env, actor(c), "lead_step_toggled", c.req.param("id"));
-    return c.redirect("/admin/leads?saved=Sequence+step+updated");
+    return c.redirect("/admin/leads?tab=sequences&saved=Sequence+step+updated");
   });
 
   admin.post("/admin/leads/steps/:id/delete", async (c) => {
@@ -338,13 +359,13 @@ export function registerAdminLeads(admin: Admin): void {
       c.env.DB.prepare("DELETE FROM lead_sequence_steps WHERE id = ?").bind(c.req.param("id")),
     ]);
     await audit(c.env, actor(c), "lead_step_deleted", c.req.param("id"));
-    return c.redirect("/admin/leads?saved=Sequence+step+deleted");
+    return c.redirect("/admin/leads?tab=sequences&saved=Sequence+step+deleted");
   });
 
   admin.post("/admin/leads/run-sequence", async (c) => {
     const result = await runLeadSequences(c.env, new URL(c.req.url).origin);
     await audit(c.env, actor(c), "lead_sequence_run", `sent ${result.sent}`);
-    return c.redirect(`/admin/leads?saved=${encodeURIComponent(result.note)}`);
+    return c.redirect(`/admin/leads?tab=sequences&saved=${encodeURIComponent(result.note)}`);
   });
 
   // JSON runner for ops + smoke. Simulated clock is test-mode only,

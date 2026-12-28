@@ -50,7 +50,10 @@
 // (subscription + test ping to a local capture server, signature
 // verified, order.created/paid delivery, dedupe, replay, retry row on
 // a failing endpoint), backup excludes API keys/webhook secrets.
-// v0.13.0: discount engine (tiers, gateway/instrument, country,
+// v0.14.0: IA tabs (leads split, theme gallery/customizer/code,
+// analytics/product/order/etc panels), neutral admin palette, 4 themes
+// x palettes, money/LIKE/stock/coupon validation, backup settings
+// restore. v0.13.0: discount engine (tiers, gateway/instrument, country,
 // first-order, stacking x3, atomic limits, simulator, signed quote,
 // coupon compat) + light inventory (GTIN, reserve/commit, oversell,
 // backorder, low-stock, sold-out PDP).
@@ -162,7 +165,7 @@ function totpCode(secretBase32, offsetSteps = 0) {
 // setup state is detected via /setup redirect, detail needs auth.
 const health = await (await req("/api/health", { auth: false })).json();
 check("health endpoint shallow: ok + version, no config disclosure",
-  health.ok === true && health.version === "0.13.1" &&
+  health.ok === true && health.version === "0.14.0" &&
   !("checks" in health) && !("configured" in health) &&
   !("setupDone" in health), JSON.stringify(health));
 const healthDetailAnon = await req("/api/health?detail=1", { auth: false });
@@ -265,17 +268,17 @@ check("CSP is nonce-based without unsafe-inline scripts, gateway origins allowed
   Boolean(nonceMatch) && !scriptSrc.includes("unsafe-inline") &&
   scriptSrc.includes("https://checkout.razorpay.com") &&
   scriptSrc.includes("https://connect.facebook.net") &&
-  csp.includes("frame-ancestors 'none'") && csp.includes("object-src 'none'") &&
+  csp.includes("frame-ancestors 'self'") && csp.includes("object-src 'none'") &&
   homeHtml.includes(`<script nonce="${nonceMatch[1]}"`), csp.slice(0, 160));
 check("security headers present (nosniff, frame, referrer, permissions)",
   homeRes.headers.get("x-content-type-options") === "nosniff" &&
-  homeRes.headers.get("x-frame-options") === "DENY" &&
+  homeRes.headers.get("x-frame-options") === "SAMEORIGIN" &&
   (homeRes.headers.get("referrer-policy") ?? "").length > 0 &&
   (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
 const health2 = await (await req("/api/health?detail=1")).json();
 check("extended health (admin): migration level + configured summary, no secrets",
   health2.ok === true && String(health2.migrationLevel).includes("0013") &&
-  health2.version === "0.13.1" &&
+  health2.version === "0.14.0" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -383,7 +386,7 @@ for (const [slug, title] of [["privacy", "Privacy Policy"], ["terms", "Terms of 
 const privacyPage = await (await req("/policies/privacy", { auth: false })).text();
 check("starter policy is clearly marked as a template, not legal advice",
   privacyPage.includes("TEMPLATE") && privacyPage.includes("not legal advice"));
-const policiesAdmin = await (await req("/admin/policies")).text();
+const policiesAdmin = await (await req("/admin/policies?tab=terms")).text();
 check("admin policies page lists editable policies",
   policiesAdmin.includes("body-terms") && policiesAdmin.includes("not legal advice"));
 const editPolicy = await req("/admin/policies/refund", {
@@ -1558,11 +1561,11 @@ check("media If-None-Match returns 304", logo304.status === 304);
 
 // Contrast guard warning, then restore readable colours.
 await saveTheme({ theme_text_color: "#eeeeee", theme_background_color: "#ffffff", custom_js_ack: "1" });
-const themeWarnPage = await (await req("/admin/theme")).text();
+const themeWarnPage = await (await req("/admin/theme?tab=customize")).text();
 check("contrast guard warns on unreadable text/background",
   themeWarnPage.includes("Contrast warning") && themeWarnPage.includes("4.5:1"));
 await saveTheme({ custom_js_ack: "1" });
-const themeOkPage = await (await req("/admin/theme")).text();
+const themeOkPage = await (await req("/admin/theme?tab=customize")).text();
 check("contrast warning clears with readable colours",
   !themeOkPage.includes("Contrast warning"));
 
@@ -1636,7 +1639,7 @@ await createTestimonial({
 const tAdmin = await (await req("/admin/testimonials")).text();
 check("testimonials admin shows compliance note",
   tAdmin.includes("genuine reviews") && tAdmin.includes("your responsibility"));
-const tEditIds = [...tAdmin.matchAll(/\/admin\/testimonials\?edit=([0-9a-f-]{36})/g)].map((m) => m[1]);
+const tEditIds = [...tAdmin.matchAll(/\/admin\/testimonials\?tab=add&edit=([0-9a-f-]{36})/g)].map((m) => m[1]);
 const throwawayId = tEditIds[tEditIds.length - 1];
 const pdpThrow = await (await fetch(`${base}/p/design-${runId}`)).text();
 check("throwaway review visible before hide", pdpThrow.includes(`Throwaway ${runId}`));
@@ -1895,7 +1898,7 @@ check("WYSIWYG editor on product description (toolbar, source toggle, paste clea
   newProductPage.includes("Insert image from uploaded media") &&
   newProductPage.includes("data-ss-image-optimize") &&
   newProductPage.includes("data-ss-variants"));
-const policiesEditorPage = await (await req("/admin/policies")).text();
+const policiesEditorPage = await (await req("/admin/policies?tab=terms")).text();
 check("WYSIWYG editor on policy pages",
   policiesEditorPage.includes('id="body-terms"') && policiesEditorPage.includes("data-ss-editor"));
 const settingsEditorPage = await (await req("/admin/settings")).text();
@@ -2835,8 +2838,11 @@ for (const [delay, subject] of [[0, "Welcome {{first_name}}"], [1, "Day 1 tips"]
   });
   if (res.status !== 302) check(`sequence step day ${delay} created`, false, `status ${res.status}`);
 }
-const leadsAdmin = await (await req("/admin/leads")).text();
-check("admin leads shows analytics, embed snippet and steps",
+const leadsAdmin = (await (await req("/admin/leads")).text()) +
+  (await (await req("/admin/leads?tab=analytics")).text()) +
+  (await (await req("/admin/leads?tab=forms")).text()) +
+  (await (await req("/admin/leads?tab=sequences")).text());
+check("admin leads tabs show analytics, embed snippet and steps",
   leadsAdmin.includes("Lead magnet analytics") &&
   leadsAdmin.includes("Opt-in rate") && leadsAdmin.includes("Confirm rate") &&
   leadsAdmin.includes("shelfstack-lead-form") &&
@@ -2920,7 +2926,7 @@ const csvDeleted = await leadsCsv("?q=lead-delete@example.com");
 check("admin can delete a lead", !csvDeleted.text.includes("lead-delete@example.com"));
 
 // Analytics numbers + backup round-trip + audit.
-const leadsAdminAfter = await (await req("/admin/leads")).text();
+const leadsAdminAfter = await (await req("/admin/leads?tab=analytics")).text();
 const magnetRow = leadsAdminAfter.split(`Free Starter Guide ${runId}`)[1]?.slice(0, 600) ?? "";
 check("analytics counts views, leads, sequence sent/clicks, conversions",
   /<td>[1-9]\d*<\/td>/.test(magnetRow) && leadsAdminAfter.includes("Sequence sent"));
@@ -3042,7 +3048,7 @@ async function freshDownloadPath(thankYouPath) {
 const settingsPageH = await (await req("/admin/settings")).text();
 check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
   settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
-  settingsPageH.includes("Shelfstack v0.13.1") &&
+  settingsPageH.includes("Shelfstack v0.14.0") &&
   settingsPageH.includes("shinchan1907/shelfstack") &&
   settingsPageH.includes("Workers Paid is recommended") &&
   settingsPageH.includes("Check for updates now"));
@@ -3240,10 +3246,10 @@ check("backup re-import preserves pdf_watermark_enabled",
 
 // ---------- Update notice ----------
 const healthH = await (await req("/api/health", { auth: false })).json();
-check("health reports current version 0.13.1", healthH.version === "0.13.1");
+check("health reports current version 0.14.0", healthH.version === "0.14.0");
 const adminHomeH = await (await req("/admin")).text();
 check("admin footer shows current version",
-  adminHomeH.includes("Shelfstack v0.13.1") && adminHomeH.includes("Check for updates"));
+  adminHomeH.includes("Shelfstack v0.14.0") && adminHomeH.includes("Check for updates"));
 
 async function updateCheck(body) {
   const res = await req("/admin/api/updates/check", {
@@ -3286,8 +3292,8 @@ check("tags fallback picks highest semver tag, ignores junk",
 const newerRel = await updateCheck({
   testPayload: {
     release: {
-      tag_name: "v0.14.0", name: "Next increment",
-      html_url: "https://example.com/releases/v0.14.0",
+      tag_name: "v0.15.0", name: "Next increment",
+      html_url: "https://example.com/releases/v0.15.0",
       body: "Changelog notes",
     },
   },
@@ -3295,20 +3301,20 @@ const newerRel = await updateCheck({
 check("injected newer release reports update available",
   newerRel.json.update?.status === "ok" &&
   newerRel.json.update?.updateAvailable === true &&
-  newerRel.json.update?.latestVersion === "0.14.0" &&
-  newerRel.json.update?.currentVersion === "0.13.1");
+  newerRel.json.update?.latestVersion === "0.15.0" &&
+  newerRel.json.update?.currentVersion === "0.14.0");
 const bannerPage = await (await req("/admin")).text();
 check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
-  bannerPage.includes("Shelfstack 0.14.0 is available") &&
-  bannerPage.includes("https://example.com/releases/v0.14.0") &&
+  bannerPage.includes("Shelfstack 0.15.0 is available") &&
+  bannerPage.includes("https://example.com/releases/v0.15.0") &&
   bannerPage.includes("Sync fork") &&
   bannerPage.includes("/admin/updates/dismiss"));
-await postForm("/admin/updates/dismiss", { version: "0.14.0" });
+await postForm("/admin/updates/dismiss", { version: "0.15.0" });
 const dismissedPage = await (await req("/admin")).text();
 const settingsDismissed = await (await req("/admin/settings")).text();
 check("dismiss hides banner for that version; settings still shows it dismissed",
-  !dismissedPage.includes("Shelfstack 0.14.0 is available") &&
-  settingsDismissed.includes("0.14.0 is available") &&
+  !dismissedPage.includes("Shelfstack 0.15.0 is available") &&
+  settingsDismissed.includes("0.15.0 is available") &&
   settingsDismissed.includes("dismissed"));
 
 // Check failure: settings-only "could not check", no banner.
@@ -3539,7 +3545,7 @@ check("webhook subscription created, secret shown once",
 const whPage = await (await req("/admin/webhooks")).text();
 check("webhook list shows secret prefix, never full secret",
   whPage.includes(whSecret.slice(0, 14)) && !whPage.includes(whSecret));
-const whSubId = whPage.match(new RegExp(`/admin/webhooks\\?edit=([0-9a-f-]{36})`))?.[1] ?? "";
+const whSubId = whPage.match(new RegExp(`/admin/webhooks\\?tab=subs&edit=([0-9a-f-]{36})`))?.[1] ?? "";
 check("webhook subscription id discoverable in admin", Boolean(whSubId));
 
 await postForm(`/admin/webhooks/${whSubId}/ping`, {});
@@ -3631,7 +3637,7 @@ check("failed delivery recorded as retrying with HTTP 500 (backoff, max 5)",
   Boolean(whFailLog));
 // Clean up both subscriptions so later sections are unaffected.
 const whPage2 = await (await req("/admin/webhooks")).text();
-const subIds = [...whPage2.matchAll(/\/admin\/webhooks\?edit=([0-9a-f-]{36})/g)].map((m) => m[1]);
+const subIds = [...whPage2.matchAll(/\/admin\/webhooks\?tab=subs&edit=([0-9a-f-]{36})/g)].map((m) => m[1]);
 for (const subId of subIds.slice(0, 2)) {
   await postForm(`/admin/webhooks/${subId}/delete`, {});
 }
@@ -3788,10 +3794,10 @@ check("admin shell: light sidebar brand, mode pill, bottom nav",
   dashUi.includes("shelfstack") && dashUi.includes("data-theme-toggle"));
 const darkUi = await (await req("/admin", { auth: false, headers: { cookie: cookie + "; shelfstack_admin_theme=dark" } })).text();
 check("dark theme cookie server-rendered with theme-color",
-  darkUi.includes('data-theme="dark"') && darkUi.includes('content="#171410"'));
+  darkUi.includes('data-theme="dark"') && darkUi.includes('content="#0B1220"'));
 const lightUi = await (await req("/admin", { auth: false, headers: { cookie: cookie + "; shelfstack_admin_theme=light" } })).text();
 check("light theme cookie server-rendered",
-  lightUi.includes('data-theme="light"') && lightUi.includes('content="#FAF7F0"'));
+  lightUi.includes('data-theme="light"') && lightUi.includes('content="#FFFFFF"'));
 const dash7 = await (await req("/admin?days=7")).text();
 check("dashboard KPI band with delta, sparkline, period switch",
   dash7.includes("kpi-band") && dash7.includes("kpi-delta") &&
@@ -4574,6 +4580,128 @@ check("sold-out PDP disables purchase",
 // Reserve -> release on gateway failure is covered by the atomic
 // limit path above; expiry sweep runs on quote (lazy) + cron.
 
+
+// ---------- v0.14.0: IA tabs, themes, technical audit fixes ----------
+await refreshCsrf();
+const leadsDefaultV014 = await (await req("/admin/leads")).text();
+check("v0.14 leads default = list only (no sequence form, no embed, no analytics)",
+  leadsDefaultV014.includes("admin-tabs") &&
+  leadsDefaultV014.includes("Download CSV") &&
+  !leadsDefaultV014.includes("Automated sequence") &&
+  !leadsDefaultV014.includes("Embeddable form") &&
+  !leadsDefaultV014.includes("Lead magnet analytics"));
+for (const [tab, needle] of [["magnets", "Magnets"], ["sequences", "Sequences"], ["analytics", "Analytics"], ["forms", "Forms"]]) {
+  const pageV014 = await req(`/admin/leads?tab=${tab}`);
+  const textV014 = await pageV014.text();
+  check(`v0.14 leads tab ${tab} renders`, pageV014.status === 200 && textV014.includes(needle));
+}
+const leadsSeqV014 = await (await req("/admin/leads?tab=sequences")).text();
+check("v0.14 sequence editor lives in its own tab",
+  leadsSeqV014.includes("Automated sequence") || leadsSeqV014.includes("Create a lead magnet first"));
+const leadsJunkV014 = await req("/admin/leads?tab=..%2F..%2Fetc");
+check("v0.14 junk tab param falls back, no 500", leadsJunkV014.status === 200);
+await leadsJunkV014.text();
+for (const path of ["/admin/analytics", "/admin/theme", "/admin/theme?tab=customize", "/admin/theme?tab=code",
+  "/admin/integrations", "/admin/pricing", "/admin/licenses", "/admin/security", "/admin/data",
+  "/admin/ops", "/admin/coupons", "/admin/promotions", "/admin/inventory", "/admin/policies",
+  "/admin/testimonials", "/admin/countdowns", "/admin/api-keys", "/admin/webhooks"]) {
+  const pageV014 = await req(path);
+  const textV014 = await pageV014.text();
+  check(`v0.14 tabbed admin pageV014 ${path}`, pageV014.status === 200 && textV014.includes("admin-tabs"));
+}
+const cssAssetV014V014 = await (await fetch(`${base}/assets/shelfstack.css`)).text();
+check("v0.14 admin palette: indigo accent + neutral tokens in stylesheet",
+  cssAssetV014V014.includes("#4338CA") && cssAssetV014V014.includes("#E2E8F0") && cssAssetV014V014.includes("#0B1220") &&
+  cssAssetV014V014.includes(".admin-tabs") && cssAssetV014V014.includes("body.theme-bold") &&
+  cssAssetV014V014.includes("body.theme-editorial") && cssAssetV014V014.includes("body.theme-minimal"));
+const galleryV014 = await (await req("/admin/theme")).text();
+check("v0.14 theme gallery: 4 themes with palettes",
+  ["Classic", "Minimal", "Bold", "Editorial", "Ochre paper", "Cobalt", "Night", "Deep teal"]
+    .every((n) => galleryV014.includes(n)));
+// Custom CSS first, then theme switch must not lose it.
+await postForm("/admin/theme", { _partial: "code", custom_css: ".v014-marker{color:#123456}" });
+const applyBoldV014 = await postForm("/admin/theme", {
+  _partial: "gallery", theme_id: "bold", theme_palette: "bold-cobalt",
+});
+check("v0.14 galleryV014 apply redirects", applyBoldV014.status === 302, applyBoldV014.headers.get("location") ?? "");
+const boldHomeV014 = await (await fetch(`${base}/?fresh=${Date.now()}`)).text();
+check("v0.14 theme switch reflected on home (class + palette + custom CSS kept)",
+  boldHomeV014.includes('class="theme-bold"') && boldHomeV014.includes("--ss-primary:#1e40af") &&
+  boldHomeV014.includes(".v014-marker"));
+const boldPdpV014 = await (await fetch(`${base}/p/inventory-${runId}?fresh=${Date.now()}`)).text();
+check("v0.14 theme reflected on PDP", boldPdpV014.includes('class="theme-bold"'));
+const badColourV014 = await postForm("/admin/theme", {
+  _partial: "customize", theme_primary_color: "not-a-colour",
+  theme_accent_color: "#2563eb", theme_background_color: "#eff6ff", theme_text_color: "#0b1c3f",
+});
+check("v0.14 invalid colour rejected with error, nothing saved",
+  badColourV014.status === 302 &&
+  decodeURIComponent(badColourV014.headers.get("location") ?? "").includes("Invalid colour"));
+const homeAfterBadV014 = await (await fetch(`${base}/?fresh=${Date.now()}`)).text();
+check("v0.14 palette unchanged after invalid colour",
+  homeAfterBadV014.includes("--ss-primary:#1e40af"));
+const customSaveV014 = await postForm("/admin/theme", {
+  _partial: "customize", theme_primary_color: "#0f766e", theme_accent_color: "#0f766e",
+  theme_background_color: "#f6fbfb", theme_text_color: "#102826",
+  theme_radius: "round", theme_button_style: "pill", theme_header_style: "centered",
+  theme_card_style: "bordered", theme_density: "compact",
+  theme_heading_font: "geometric", theme_font: "humanist",
+});
+check("v0.14 customizer save redirects", customSaveV014.status === 302);
+const customHomeV014 = await (await fetch(`${base}/?fresh=${Date.now()}`)).text();
+check("v0.14 customizer reflected (colour, pill buttons, centered header, compact)",
+  customHomeV014.includes("--ss-primary:#0f766e") &&
+  customHomeV014.includes('data-button-style="pill"') &&
+  customHomeV014.includes('data-header-style="centered"') &&
+  customHomeV014.includes('data-density="compact"') &&
+  customHomeV014.includes(".v014-marker"));
+// Money parser regressions.
+for (const [label, price] of [["abc", "abc"], ["negative", "-5"], ["empty", ""], ["exponent", "1e3"]]) {
+  const resV014 = await postForm("/admin/products", {
+    title: `Bad price ${label} ${runId}`, slug: `bad-price-${label}-${runId}`,
+    price, currency: "USD", status: "draft",
+  });
+  check(`v0.14 invalid price (${label}) rejected, not stored as 0`, resV014.status === 400);
+  await resV014.text();
+}
+const couponBadV014 = await postForm("/admin/coupons", {
+  code: `TOOMUCH${runId}`, kind: "percent", value: "150",
+});
+const couponsPageV014 = await (await req("/admin/coupons")).text();
+check("v0.14 percent coupon over 100 rejected",
+  decodeURIComponent(couponBadV014.headers.get("location") ?? "").includes("error=") &&
+  !couponsPageV014.includes(`TOOMUCH${runId}`));
+// LIKE wildcard search must match literally.
+const wildSearchV014 = await (await req("/admin/products?q=%25")).text();
+check("v0.14 search % is literal, not match-all",
+  !wildSearchV014.includes(`Inventory ${runId}`));
+// Inventory adjust guards.
+const negAdjustV014 = await postForm(`/admin/inventory/${invProduct.id}/adjust`, {
+  set_on_hand: "-3", reason: "smoke negative",
+});
+check("v0.14 negative stock adjust rejected with visible error",
+  decodeURIComponent(negAdjustV014.headers.get("location") ?? "").includes("cannot be negative"));
+// Backup settings round-trip: export carries theme, import restores it.
+const backupResV014 = await req("/admin/data/export.json");
+const backupJsonV014 = await backupResV014.json();
+check("v0.14 backup export includes theme settings",
+  backupJsonV014.settings?.theme_id === "bold", JSON.stringify(backupJsonV014.settings?.theme_id));
+await postForm("/admin/theme", { _partial: "gallery", theme_id: "minimal", theme_palette: "minimal-mono" });
+const importFormV014 = new FormData();
+importFormV014.set("json", JSON.stringify(backupJsonV014));
+const importResV014 = await req("/admin/data/import", { method: "POST", body: importFormV014 });
+check("v0.14 backup import succeeds", importResV014.status === 302 || importResV014.status === 200,
+  String(importResV014.status));
+const restoredHomeV014 = await (await fetch(`${base}/?fresh=${Date.now()}`)).text();
+check("v0.14 restore brings theme settings back",
+  restoredHomeV014.includes('class="theme-bold"') && restoredHomeV014.includes("--ss-primary:#0f766e"));
+// Customizer preview: storefront frameable same-origin only, admin never.
+const adminFrameResV014 = await req("/admin/theme?tab=customize");
+const adminCspV014 = adminFrameResV014.headers.get("content-security-policy") ?? "";
+check("v0.14 admin stays unframeable, preview frame-src self allowed",
+  adminFrameResV014.headers.get("x-frame-options") === "DENY" &&
+  adminCspV014.includes("frame-ancestors 'none'") &&
+  adminCspV014.includes("frame-src 'self'"));
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

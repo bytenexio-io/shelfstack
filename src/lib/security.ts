@@ -284,12 +284,14 @@ export function contentSecurityPolicy(
         ? "connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
         : `connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://www.facebook.com https://connect.facebook.net https://challenges.cloudflare.com ${join("", effectiveExtras.connect)} ${custom}`.trim(),
     surface === "admin"
-      ? "frame-src https://challenges.cloudflare.com"
+      ? "frame-src 'self' https://challenges.cloudflare.com"
       : surface === "sensitive"
         ? "frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
         : `frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com https://www.facebook.com ${join("", effectiveExtras.frame)}`.trim(),
     "form-action 'self' https://www.paypal.com https://www.sandbox.paypal.com https://api.razorpay.com https://checkout.razorpay.com https://checkout.stripe.com https://mercury.phonepe.com https://mercury-uat.phonepe.com",
-    "frame-ancestors 'none'",
+    // Storefront pages may be framed by the admin theme customizer preview
+    // (same origin only); admin and sensitive pages stay unframeable.
+    surface === "storefront" ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
     "base-uri 'self'",
     "object-src 'none'",
     "media-src 'self'",
@@ -315,7 +317,8 @@ export function securityHeaders(
       cspSurfaceForPath(path),
     ),
     "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
+    "X-Frame-Options":
+      cspSurfaceForPath(path) === "storefront" ? "SAMEORIGIN" : "DENY",
     "Referrer-Policy": path.startsWith("/admin")
       ? "same-origin"
       : "strict-origin-when-cross-origin",

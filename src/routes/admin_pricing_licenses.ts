@@ -12,8 +12,9 @@ import {
   getSettings,
   parseMoneyToMinor,
   setSetting,
+  escapeLike,
 } from "../lib/core";
-import { adminPage } from "../lib/html";
+import { adminPage, adminTabs } from "../lib/html";
 import { audit } from "../lib/security";
 import { bumpCacheVersion } from "../lib/customize";
 import {
@@ -81,7 +82,7 @@ export function registerAdminPricingLicenses(admin: Admin): void {
     const error = c.req.query("error") ?? "";
     const saved = c.req.query("saved") ?? "";
     const ruleForm = `
-      <div class="card"><h2 style="margin-top:0">${editing ? "Edit pricing rule" : "New pricing rule"}</h2>
+      <div class="card" data-tab-panel="rules"><h2 style="margin-top:0">${editing ? "Edit pricing rule" : "New pricing rule"}</h2>
       <form method="post" action="${editing ? `/admin/pricing/rules/${editing.id}` : "/admin/pricing/rules"}">
         <div class="grid cols2">
           <div><label for="rule-product">Applies to</label><select id="rule-product" name="product_id">
@@ -113,10 +114,15 @@ export function registerAdminPricingLicenses(admin: Admin): void {
       adminPage({
         title: "Geo pricing",
         active: "pricing",
-        body: `${error ? `<p class="badge bad" role="alert">${esc(error)}</p>` : ""}
-        ${saved ? `<p class="badge">${esc(saved)}</p>` : ""}
-        <p class="muted">Regional (PPP) pricing resolved <strong>server-side</strong> from the buyer's country (Cloudflare geo). Product rules beat store-wide rules; Rest of world means a known country outside IN/US/EU only; unknown country always pays the base price. Explicit prices scale with countdown/variant sales; percent rules discount the effective price (converted via your exchange rates when the rule currency differs from the product base). The manual currency switcher changes charge currency only — it never grants another region's discount. Razorpay/PhonePe settle INR only; Stripe/PayPal/TEST are multi-currency. Bump and funnel offer prices follow the same resolution in the order currency, and are hidden when they cannot be priced in it.</p>
-        <div class="card" style="margin-bottom:18px"><h2 style="margin-top:0">Settings</h2>
+        body: `${error ? `<div class="flash error" role="alert">${esc(error)}</div>` : ""}
+        ${saved ? `<div class="flash success" role="status">${esc(saved)}</div>` : ""}
+        ${adminTabs({ base: "/admin/pricing", current: "rules", label: "Geo pricing sections", tabs: [
+          { key: "rules", label: "Pricing rules", count: rules.results.length },
+          { key: "rates", label: "Exchange rates", count: rates.results.length },
+          { key: "settings", label: "Settings" },
+        ] })}
+        <p class="muted">Regional prices resolve server-side from buyer country; unknown country pays base price. The currency switcher never grants another region's discount.</p>
+        <div class="card" data-tab-panel="settings"><h2 style="margin-top:0">Settings</h2>
           <form method="post" action="/admin/pricing/settings">
             <div style="margin:10px 0"><input type="checkbox" id="geo-enabled" name="geo_pricing_enabled" value="1" ${settings.geo_pricing_enabled !== "0" ? "checked" : ""} style="width:auto">
             <label for="geo-enabled" style="display:inline;font-weight:500;margin:0">Geo/PPP pricing enabled</label></div>
@@ -130,7 +136,7 @@ export function registerAdminPricingLicenses(admin: Admin): void {
           </form>
         </div>
         ${ruleForm}
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Pricing rules</h2>
+        <div class="card" style="margin-top:18px" data-tab-panel="rules"><h2 style="margin-top:0">Pricing rules</h2>
         <table><tr><th scope="col">Scope</th><th scope="col">Group</th><th scope="col">Price</th><th scope="col">Charm</th><th scope="col">Active</th><th scope="col"></th></tr>
         ${rules.results.map((r) => `<tr>
           <td>${r.product_id ? esc(r.product_title ?? r.product_id) : "<strong>Store-wide</strong>"}</td>
@@ -138,13 +144,13 @@ export function registerAdminPricingLicenses(admin: Admin): void {
           <td>${r.mode === "explicit" && r.price_minor !== null ? fmtMoney(r.price_minor, r.currency) : `${r.percent_off}% off (${esc(r.currency)})`}</td>
           <td>${esc(r.charm_rounding)}</td>
           <td>${r.active ? badge("active") : badge("off", "grey")}</td>
-          <td><a href="/admin/pricing?edit=${r.id}">Edit</a>
+          <td><a href="/admin/pricing?tab=rules&edit=${r.id}">Edit</a>
             <form method="post" action="/admin/pricing/rules/${r.id}/toggle" style="display:inline;margin-left:8px"><button class="btn secondary small" type="submit">${r.active ? "Disable" : "Enable"}</button></form>
             <form method="post" action="/admin/pricing/rules/${r.id}/delete" style="display:inline;margin-left:8px" data-confirm="Delete this pricing rule? Buyers in that group fall back to the next rule or base price."><button class="btn danger small" type="submit">Delete</button></form>
           </td></tr>`).join("") || '<tr><td colspan="6" class="muted">No rules yet. Every buyer pays the product base price until you add one.</td></tr>'}
         </table></div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Exchange rates</h2>
-        <p class="muted">Used when a buyer switches currency (or a percent rule is priced in another currency) and no explicit regional price exists. The converted price is the charged price. Rates are yours to maintain — there is no live FX feed, so review them when markets move. Reverse pairs are derived automatically.</p>
+        <div class="card" data-tab-panel="rates"><h2 style="margin-top:0">Exchange rates</h2>
+        <p class="muted">Your rates, no live FX feed. Reverse pairs are derived automatically.</p>
         <form method="post" action="/admin/pricing/rates">
           <div class="grid cols2">
             <div><label for="rate-from">From</label><select id="rate-from" name="from_currency">${currencyOptions("USD")}</select></div>
@@ -350,12 +356,12 @@ export function registerAdminPricingLicenses(admin: Admin): void {
          LEFT JOIN license_assignments a
            ON a.license_key_id = k.id AND a.revoked_at IS NULL
          LEFT JOIN orders o ON o.id = a.order_id
-         WHERE (? = '' OR k.key_last4 LIKE ? OR a.email LIKE ?
-                OR o.order_number LIKE ? OR p.title LIKE ?)
+         WHERE (? = '' OR k.key_last4 LIKE ? ESCAPE '\\' OR a.email LIKE ? ESCAPE '\\'
+                OR o.order_number LIKE ? ESCAPE '\\' OR p.title LIKE ? ESCAPE '\\')
            AND (? = '' OR k.status = ?)
          ORDER BY k.created_at DESC, k.rowid DESC LIMIT 200`,
       )
-        .bind(q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, statusFilter, statusFilter)
+        .bind(q, `%${escapeLike(q)}%`, `%${escapeLike(q)}%`, `%${escapeLike(q)}%`, `%${escapeLike(q)}%`, statusFilter, statusFilter)
         .all<{
           id: string; product_id: string; product_title: string;
           key_last4: string; status: string; source: string;
@@ -376,12 +382,17 @@ export function registerAdminPricingLicenses(admin: Admin): void {
       adminPage({
         title: "License keys",
         active: "licenses",
-        body: `${error ? `<p class="badge bad" role="alert">${esc(error)}</p>` : ""}
-        ${saved ? `<p class="badge">${esc(saved)}</p>` : ""}
-        <p class="muted">Enable license delivery per product on its edit page (seats, expiry, prefix, auto-generate). Keys are assigned automatically on paid orders — one per unit — and delivered in the email + thank-you page. Full keys are stored encrypted and shown here as last-4 only; revealing one is audit-logged. Buyers activate via <code>POST /api/licenses/activate</code> (validate/deactivate alongside). A full refund revokes the order's keys; a partial refund leaves them live.</p>
+        body: `${error ? `<div class="flash error" role="alert">${esc(error)}</div>` : ""}
+        ${saved ? `<div class="flash success" role="status">${esc(saved)}</div>` : ""}
+        ${adminTabs({ base: "/admin/licenses", current: "keys", label: "License sections", tabs: [
+          { key: "keys", label: "Keys", count: keys.results.length },
+          { key: "pools", label: "Pools" },
+          { key: "add", label: "Generate / import" },
+        ] })}
+        <p class="muted">Keys assign automatically on paid orders; full keys are encrypted, shown as last-4, reveal is audit-logged.</p>
         ${(pending?.n ?? 0) > 0 ? `<p class="badge warn" role="alert">${pending!.n} paid order slot(s) are waiting for a key (pool empty, auto-generate off). Generate or import keys below and they fill automatically.</p>` : ""}
         ${products.results.length ? `
-        <div class="grid cols2">
+        <div class="grid cols2" data-tab-panel="add">
           <div class="card"><h2 style="margin-top:0">Generate pool keys</h2>
             <form method="post" action="/admin/licenses/generate">
               <label for="gen-product">Product</label><select id="gen-product" name="product_id">${productOptions}</select>
@@ -401,12 +412,12 @@ export function registerAdminPricingLicenses(admin: Admin): void {
             </form>
           </div>
         </div>
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Pools</h2>
+        <div class="card" data-tab-panel="pools"><h2 style="margin-top:0">Pools</h2>
           <table><tr><th scope="col">Product</th><th scope="col">Seats</th><th scope="col">Available</th><th scope="col">Assigned</th><th scope="col">Revoked</th><th scope="col">Auto-generate</th></tr>
           ${products.results.map((p) => `<tr><td><strong>${esc(p.title)}</strong></td><td>${p.license_seats === 0 ? "unlimited" : p.license_seats}</td><td>${countFor(p.id, "available")}</td><td>${countFor(p.id, "assigned")}</td><td>${countFor(p.id, "revoked")}</td><td>${p.license_auto_generate ? "on" : "off"}</td></tr>`).join("")}
           </table></div>` : `<div class="card"><p>No product has license delivery enabled yet. Open a product's edit page and turn on <strong>License keys</strong>.</p></div>`}
-        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Keys</h2>
-          <form method="get" action="/admin/licenses" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+        <div class="card" data-tab-panel="keys"><h2 style="margin-top:0">Keys</h2>
+          <form method="get" action="/admin/licenses" class="filter-bar"><input type="hidden" name="tab" value="keys">
             <div><label for="lic-q">Search (last 4, buyer email, order number, product)</label>
             <input id="lic-q" name="q" value="${esc(q)}"></div>
             <div><label for="lic-status">Status</label><select id="lic-status" name="status">
