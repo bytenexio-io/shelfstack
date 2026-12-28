@@ -34,6 +34,8 @@ import {
 import { convertLeadsForOrder } from "./leads";
 import { ensureWatermarkJobs } from "./watermark";
 import { emitOrderEvent } from "./outbound";
+import { redeemOrderPromotions } from "./promotions";
+import { commitStock } from "./inventory";
 import {
   ensureFunnelSession,
   funnelUrl,
@@ -49,6 +51,7 @@ export {
 } from "./paypal";
 export {
   razorpayCreateOrder,
+  razorpayFetchPayment,
   razorpayVerifyPaymentSignature,
   razorpayVerifyWebhook,
 } from "./razorpay";
@@ -98,6 +101,9 @@ export interface OrderRow {
   utm_medium: string;
   utm_campaign: string;
   parent_order_id: string | null;
+  needs_attention: number;
+  needs_attention_reason: string;
+  grant_mint_count: number;
   funnel_step: string;
   variant: string;
   refunded_minor: number;
@@ -256,12 +262,35 @@ export async function watermarkFilesForOrder(
   return out;
 }
 
+// Download grant minting is capped per order: thank-you reloads and
+// resends mint fresh grants, so without a cap one signed link would
+// be an unlimited-download oracle. 20 mint events (initial delivery,
+// thank-you visits, buyer/admin resends) is generous for a real
+// buyer; beyond it no new grants or email are produced and the order
+// is flagged for the owner, who can still see the order in admin.
+export const MAX_GRANT_MINTS_PER_ORDER = 20;
+
 export async function createGrantsAndEmail(
   env: Env,
   order: OrderRow,
   origin: string,
   idempotencySuffix: string,
 ): Promise<Array<{ filename: string; url: string }>> {
+  const claim = await env.DB.prepare(
+    `UPDATE orders SET grant_mint_count = grant_mint_count + 1
+     WHERE id = ? AND grant_mint_count < ?`,
+  )
+    .bind(order.id, MAX_GRANT_MINTS_PER_ORDER)
+    .run()
+    .catch(() => null);
+  if (!claim || (claim.meta.changes ?? 0) === 0) {
+    await flagNeedsAttention(
+      env,
+      order.id,
+      `Download grant mint cap (${MAX_GRANT_MINTS_PER_ORDER}) reached; no new links issued.`,
+    ).catch(() => undefined);
+    return [];
+  }
   const items = await env.DB.prepare(
     "SELECT id, product_id, title_snapshot FROM order_items WHERE order_id = ?",
   )
@@ -439,7 +468,111 @@ export interface SavedInstrument {
   paypalVaultId?: string;
 }
 
+// Flag an order for the owner (Admin -> Ops "Needs attention") and
+// leave an audit + structured log trail. Never throws into callers
+// that are mid-webhook if the flag write itself fails.
+export async function flagNeedsAttention(
+  env: Env,
+  orderId: string,
+  reason: string,
+): Promise<void> {
+  console.log(
+    JSON.stringify({
+      level: "warn",
+      event: "needs_attention",
+      order_id: orderId,
+      reason: reason.slice(0, 300),
+    }),
+  );
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE orders SET needs_attention = 1, needs_attention_reason = ?,
+         updated_at = datetime('now') WHERE id = ?`,
+    ).bind(reason.slice(0, 500), orderId),
+    env.DB.prepare(
+      "INSERT INTO audit_log (id, actor, action, detail) VALUES (?, 'system', 'needs_attention', ?)",
+    ).bind(crypto.randomUUID(), `${orderId}: ${reason.slice(0, 400)}`),
+  ]);
+}
+
+// What the gateway actually proved was paid, extracted by the caller
+// from a signature-verified webhook, a server-side capture/status
+// call, or a server-initiated charge response. Amount is in
+// Shelfstack minor units (hundredths); null means the gateway
+// payload carried no amount, which never completes a real order.
+export interface VerifiedPayment {
+  amountMinor: number | null;
+  currency: string;
+  // Gateway-side order/session id, checked against the stored
+  // gateway_order_id when both are known.
+  gatewayOrderId?: string;
+  // Order reference echoed by the gateway (custom_id, metadata
+  // order_id, merchantOrderId, receipt...): must be this order's id
+  // or order number when present.
+  orderReference?: string;
+}
+
+export const REAL_GATEWAYS = new Set([
+  "paypal",
+  "razorpay",
+  "stripe",
+  "phonepe",
+]);
+
+// Returns a mismatch reason, or "" when the verified payment binds
+// exactly to the pending order. This is the cheap-payment
+// substitution defence: paying for a $1 order (or a different
+// currency / different order) can never complete a $100 order.
+export function paymentBindingMismatch(
+  order: OrderRow,
+  gateway: string,
+  verified: VerifiedPayment | undefined,
+): string {
+  if (gateway === "test") {
+    return order.gateway === "test"
+      ? ""
+      : `TEST gateway cannot complete a ${order.gateway || "unknown"}-gateway order`;
+  }
+  if (gateway === "coupon") {
+    return order.total_minor === 0
+      ? ""
+      : "Coupon/free completion on a non-zero order";
+  }
+  if (!REAL_GATEWAYS.has(gateway)) return `Unknown gateway ${gateway}`;
+  if (order.gateway === "test") {
+    return `${gateway} payment cannot complete a TEST-gateway order`;
+  }
+  if (!verified) return `No verified amount supplied for ${gateway} completion`;
+  if (verified.amountMinor === null || !Number.isFinite(verified.amountMinor)) {
+    return `${gateway} payload carried no paid amount`;
+  }
+  if (verified.amountMinor !== order.total_minor) {
+    return `Amount mismatch: paid ${verified.amountMinor} vs order total ${order.total_minor} (${order.currency}) via ${gateway}`;
+  }
+  if ((verified.currency || "").toUpperCase() !== order.currency.toUpperCase()) {
+    return `Currency mismatch: paid ${verified.currency || "(none)"} vs order ${order.currency} via ${gateway}`;
+  }
+  if (
+    verified.gatewayOrderId &&
+    order.gateway_order_id &&
+    verified.gatewayOrderId !== order.gateway_order_id
+  ) {
+    return `Gateway order mismatch: paid against ${verified.gatewayOrderId}, order expects ${order.gateway_order_id} via ${gateway}`;
+  }
+  if (
+    verified.orderReference &&
+    verified.orderReference !== order.id &&
+    verified.orderReference !== order.order_number
+  ) {
+    return `Order reference mismatch: gateway echoed ${verified.orderReference}, expected ${order.order_number} via ${gateway}`;
+  }
+  return "";
+}
+
 // Idempotent: safe to call from return URL, webhook, funnel and retries.
+// Completion is an atomic CAS pending -> paid; only the winner runs
+// delivery side effects. A binding mismatch never completes or
+// delivers: the order stays pending and is flagged needs-attention.
 export async function completeOrder(
   env: Env,
   orderId: string,
@@ -447,9 +580,22 @@ export async function completeOrder(
   gatewayPaymentId: string,
   origin: string,
   saved: SavedInstrument = {},
-): Promise<{ alreadyPaid: boolean; order: OrderRow | null }> {
+  verified?: VerifiedPayment,
+): Promise<{
+  alreadyPaid: boolean;
+  order: OrderRow | null;
+  mismatch?: string;
+}> {
   const order = await getOrder(env, orderId);
   if (!order) return { alreadyPaid: false, order: null };
+  // Duplicate delivery for an already-paid order is a no-op, whatever
+  // gateway repeats it (webhook retries, replay, return+webhook race).
+  if (order.status === "paid") return { alreadyPaid: true, order };
+  const mismatch = paymentBindingMismatch(order, gateway, verified);
+  if (mismatch) {
+    await flagNeedsAttention(env, order.id, mismatch).catch(() => undefined);
+    return { alreadyPaid: order.status === "paid", order, mismatch };
+  }
   if (order.status === "paid") {
     // Still record saved-instrument IDs learned late (e.g. webhook
     // after return URL) so one-click stays available.
@@ -463,38 +609,117 @@ export async function completeOrder(
     return { alreadyPaid: true, order: (await getOrder(env, orderId)) ?? order };
   }
 
-  const now = new Date().toISOString().replace("T", " ").slice(0, 19);
-  await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE orders SET status = 'paid', gateway = ?, gateway_payment_id = ?,
-         paid_at = ?, updated_at = datetime('now') WHERE id = ? AND status != 'paid'`,
-    ).bind(gateway, gatewayPaymentId, now, order.id),
-    env.DB.prepare(
-      `INSERT INTO payments (id, order_id, gateway, gateway_payment_id, status, amount_minor, currency)
-       VALUES (?, ?, ?, ?, 'paid', ?, ?)`,
-    ).bind(
-      crypto.randomUUID(),
-      order.id,
-      gateway,
-      gatewayPaymentId,
-      order.total_minor,
-      order.currency,
-    ),
-  ]);
+  if (order.status !== "pending") {
+    // Refunded/failed/cancelled orders never silently complete; a
+    // genuine late payment here needs a human decision.
+    const reason = `Payment received for ${order.status} order via ${gateway}; not completed automatically.`;
+    await flagNeedsAttention(env, order.id, reason).catch(() => undefined);
+    return { alreadyPaid: false, order, mismatch: reason };
+  }
 
-  // Customer upsert + totals.
-  const existing = await env.DB.prepare(
-    "SELECT id FROM customers WHERE email = ?",
+  // Record the payment first: the unique (gateway, gateway_payment_id)
+  // and idempotency indexes make one gateway transaction settle at
+  // most one order, even under concurrent webhook + return races.
+  // The CAS below then decides which caller runs delivery effects;
+  // losers remove nothing (the winner's row stands) and return
+  // alreadyPaid. Coupon/test ids are per-order by construction.
+  const paymentRowId = crypto.randomUUID();
+  const idempotencyKey =
+    gateway === "coupon" || gateway === "test"
+      ? `${gateway}:${order.id}`
+      : `${gateway}:${gatewayPaymentId}`;
+  try {
+    await env.DB.prepare(
+      `INSERT INTO payments (id, order_id, gateway, gateway_payment_id, status, amount_minor, currency, idempotency_key)
+       VALUES (?, ?, ?, ?, 'paid', ?, ?, ?)`,
+    )
+      .bind(
+        paymentRowId,
+        order.id,
+        gateway,
+        gatewayPaymentId,
+        order.total_minor,
+        order.currency,
+        idempotencyKey,
+      )
+      .run();
+  } catch {
+    // Unique conflict: either this order already has its payment row
+    // (concurrent completion won) or the same gateway transaction was
+    // already used to settle a different order (substitution attempt).
+    const existingPayment = await env.DB.prepare(
+      "SELECT order_id FROM payments WHERE idempotency_key = ?",
+    )
+      .bind(idempotencyKey)
+      .first<{ order_id: string }>()
+      .catch(() => null);
+    if (existingPayment && existingPayment.order_id !== order.id) {
+      const reason = `Gateway transaction ${gatewayPaymentId} already settled another order; refusing to complete this one via ${gateway}.`;
+      await flagNeedsAttention(env, order.id, reason).catch(() => undefined);
+      return { alreadyPaid: false, order, mismatch: reason };
+    }
+    const fresh = await getOrder(env, order.id);
+    if (fresh?.status === "paid") {
+      return { alreadyPaid: true, order: fresh };
+    }
+    // Same-order payment row exists but order still pending: a prior
+    // attempt crashed between insert and CAS. Fall through and let
+    // the CAS finish the job exactly once.
+    if (!existingPayment) throw new Error("Payment record failed");
+  }
+
+  const now = new Date().toISOString().replace("T", " ").slice(0, 19);
+  const cas = await env.DB.prepare(
+    `UPDATE orders SET status = 'paid', gateway = ?, gateway_payment_id = ?,
+       paid_at = ?, updated_at = datetime('now')
+     WHERE id = ? AND status = 'pending'`,
   )
+    .bind(gateway, gatewayPaymentId, now, order.id)
+    .run();
+  if ((cas.meta.changes ?? 0) === 0) {
+    const fresh = await getOrder(env, order.id);
+    if (fresh?.status === "paid") return { alreadyPaid: true, order: fresh };
+    const reason = `Completion race lost: order is ${fresh?.status ?? "missing"}, not pending.`;
+    await flagNeedsAttention(env, order.id, reason).catch(() => undefined);
+    return { alreadyPaid: false, order: fresh ?? order, mismatch: reason };
+  }
+
+  // Discount + inventory settlement (v0.13.0): redeem reserved
+  // promotions (TEST orders release instead, never consuming
+  // limits) and commit reserved stock. Late payment after a
+  // reservation expired re-claims when possible; when limits/stock
+  // are gone the order is flagged paid_needs_attention for the
+  // owner instead of silently fulfilling.
+  const promoSettlement = await redeemOrderPromotions(env, order.id, {
+    isTestOrder: gateway === "test",
+  }).catch(() => ({ needsAttention: "" }));
+  const stockSettlement = await commitStock(env, order.id).catch(
+    () => ({ needsAttention: "" }),
+  );
+  const settlementAttention =
+    promoSettlement.needsAttention || stockSettlement.needsAttention;
+  if (settlementAttention) {
+    await flagNeedsAttention(env, order.id, settlementAttention).catch(
+      () => undefined,
+    );
+  }
+
+  // Customer upsert + totals. TEST-gateway orders are segregated:
+  // they never touch customer spend totals, coupon redemptions,
+  // purchase analytics or server-side ad events.
+  const isTestOrder = gateway === "test";
+  // Customer row always (buyer stays findable/exportable), but TEST
+  // orders never inflate lifetime totals.
+  const existing = await env.DB.prepare("SELECT id FROM customers WHERE email = ?")
     .bind(order.email)
     .first<{ id: string }>();
   if (existing) {
     await env.DB.prepare(
-      `UPDATE customers SET orders_count = orders_count + 1,
+      `UPDATE customers SET orders_count = orders_count + ?,
          total_spent_minor = total_spent_minor + ?, updated_at = datetime('now')
        WHERE id = ?`,
     )
-      .bind(order.total_minor, existing.id)
+      .bind(isTestOrder ? 0 : 1, isTestOrder ? 0 : order.total_minor, existing.id)
       .run();
     await env.DB.prepare("UPDATE orders SET customer_id = ? WHERE id = ?")
       .bind(existing.id, order.id)
@@ -503,8 +728,8 @@ export async function completeOrder(
     const customerId = crypto.randomUUID();
     await env.DB.batch([
       env.DB.prepare(
-        "INSERT INTO customers (id, email, orders_count, total_spent_minor) VALUES (?, ?, 1, ?)",
-      ).bind(customerId, order.email, order.total_minor),
+        "INSERT INTO customers (id, email, orders_count, total_spent_minor) VALUES (?, ?, ?, ?)",
+      ).bind(customerId, order.email, isTestOrder ? 0 : 1, isTestOrder ? 0 : order.total_minor),
       env.DB.prepare("UPDATE orders SET customer_id = ? WHERE id = ?").bind(
         customerId,
         order.id,
@@ -513,12 +738,25 @@ export async function completeOrder(
   }
   await saveInstrumentIds(env, order, saved);
 
-  if (order.coupon_code) {
-    await env.DB.prepare(
-      "UPDATE coupons SET redemptions = redemptions + 1 WHERE code = ?",
+  if (order.coupon_code && !isTestOrder) {
+    // Migrated coupons are counted by redeemOrderPromotions (which
+    // mirrors into coupons.redemptions). This fallback covers
+    // orders created before migration 0013 that have no redemption
+    // rows, so their coupon still counts exactly once.
+    const redemptionRows = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM promotion_redemptions WHERE order_id = ?",
     )
-      .bind(order.coupon_code)
-      .run();
+      .bind(order.id)
+      .first<{ n: number }>()
+      .catch(() => null);
+    if (!redemptionRows || redemptionRows.n === 0) {
+      await env.DB.prepare(
+        "UPDATE coupons SET redemptions = redemptions + 1 WHERE code = ?",
+      )
+        .bind(order.coupon_code)
+        .run()
+        .catch(() => undefined);
+    }
   }
   if (order.checkout_session_id) {
     await env.DB.prepare(
@@ -536,8 +774,14 @@ export async function completeOrder(
   await createGrantsAndEmail(env, paidOrder, origin, "initial");
   const compliance = await getComplianceSettings(env);
   const analyticsAllowed =
+    !isTestOrder &&
+    (!compliance.consentBannerEnabled || paidOrder.consent_given === 1);
+  // Purchase event is recorded for TEST orders too, tagged
+  // gateway=test in meta; every revenue/funnel aggregation excludes
+  // those rows, so test purchases never count as revenue.
+  const purchaseEventAllowed =
     !compliance.consentBannerEnabled || paidOrder.consent_given === 1;
-  if (analyticsAllowed) {
+  if (purchaseEventAllowed) {
     await recordEvent(env, {
       event_type: "purchase",
       order_id: order.id,
@@ -569,7 +813,7 @@ export async function completeOrder(
     )
       .bind(order.id, order.recovered_from_session_id)
       .run();
-    if ((recovered.meta.changes ?? 0) > 0 && analyticsAllowed) {
+    if ((recovered.meta.changes ?? 0) > 0 && purchaseEventAllowed) {
       await recordEvent(env, {
         event_type: "abandoned_recovered",
         order_id: order.id,
@@ -581,6 +825,9 @@ export async function completeOrder(
   }
   // Server-side Purchase: Meta CAPI + GA4 Measurement Protocol,
   // consent-gated, deduped, health-logged (lib/integrations.ts).
+  // Lead conversion/sequence stop applies to TEST orders too (CRM
+  // behaviour); server purchase dispatch self-gates: in test mode /
+  // for TEST-gateway orders it logs test_mode and sends nothing.
   await convertLeadsForOrder(env, paidOrder).catch(() => undefined);
   await dispatchServerPurchase(env, paidOrder).catch(() => undefined);
   // Outbound webhook (Increment I): fresh transition only; the emit

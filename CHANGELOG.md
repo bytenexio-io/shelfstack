@@ -3,6 +3,204 @@
 All notable changes to Shelfstack are documented here. The project is in
 early public development; versions are pre-1.0 and may change without notice.
 
+## 0.13.0 — Discount engine v1 + light inventory v1 (Phase Next core)
+
+Migration `0013_discount_inventory.sql`. Smoke suite extended
+to 589 checks (589/589).
+
+- **Promotions (Admin → Promotions)**: one model for automatic
+  offers and discount codes. When/Then/Limits/Stacking builder with
+  templates (percent code, spend tiers, payment offer), duplicate /
+  archive, conflict and 100%-off warnings, and a simulator that runs
+  the exact checkout pipeline and explains every applied and
+  rejected rule. Conditions: products, bump exclusion, minimum
+  eligible subtotal, currency, country/group, gateway, payment
+  instrument, first paid order, new/returning, email domain.
+  Actions: percent (basis points), fixed amount per currency, spend
+  tiers, max-discount cap, minimum remaining payable. Schedule
+  (UTC), priority, total + per-email limits.
+- **Deterministic evaluation, server-side only**: geo/PPP price →
+  automatic rules → manual code → gateway/payment rules last;
+  priority/specificity/id ordering; `stackable` compounds on the
+  remaining balance, `exclusive` blocks lower rules in its scope,
+  `best_of` compares against the same starting balance. Integer
+  minor units, round half-up once per rule, largest-remainder line
+  allocation, never negative, zero-decimal currencies quantised.
+  Applied rules snapshot into `order_discounts` (+ per-line
+  allocation on `order_items`); `orders.discount_minor` /
+  `coupon_code` remain summaries.
+- **Coupons keep working**: existing coupons migrated in as
+  exclusive manual-code promotions; the Coupons page, REST API,
+  backup import, exit-intent and demo coupon mirror into the engine
+  on every write. Evaluation reads promotions only, so precedence
+  is unambiguous.
+- **Atomic redemption reservation**: limited promotions are
+  reserved at order creation (conditional counter updates, total +
+  per-email, 30-minute expiry), released on failure/abandonment/
+  expiry (cron + lazy sweep), redeemed on payment. Concurrent
+  checkouts cannot oversell a limited offer. TEST orders release
+  instead of consuming limits. Late payment after expiry re-claims
+  or flags the order needs-attention.
+- **Signed quote fingerprint**: quotes bind lines, gateway, code,
+  currency, country and totals (HMAC, 15-minute expiry). Checkout
+  verifies the submitted fingerprint and returns a review response
+  with the new quote when prices moved — never a silent requote.
+  Invalid codes get one generic error; failed code attempts are
+  throttled separately.
+- **Payment-method truth**: gateway-level offers (e.g. 5% via
+  Razorpay) apply because the order is bound to that gateway.
+  Instrument-level rules (UPI vs card inside one gateway) are saved
+  with an admin warning but do not apply until gateway sessions can
+  be restricted to the instrument — no discount a buyer could take
+  and then pay another way.
+- **Light inventory (Admin → Inventory, opt-in per product)**:
+  SKU (unique, case-insensitive), GTIN/UPC/EAN (8/12/13/14 digits +
+  check digit, unique), track stock, on hand / reserved, low-stock
+  threshold, backorders, optional available-count display.
+  `stock_reservations` + append-only `stock_movements` ledger;
+  order items snapshot SKU/GTIN. Checkout reserves before the
+  gateway session (30-minute TTL, atomic per item); failure
+  releases and returns sold-out with no payment created. Payment
+  commits (CAS), failure/cancel/expiry releases, late payment
+  re-reserves or flags `paid_needs_attention`. Bumps and funnel
+  offers reserve independently. Low stock: dashboard alert + one
+  email per downward threshold crossing. Sold out disables PDP
+  purchase with schema.org `OutOfStock`; SKU/GTIN in structured
+  data. No locations, variants, purchase orders or POS.
+
+## 0.12.0 — P0 hardening (payment binding, setup defence, step-up auth)
+
+Security/correctness release. Migration `0012_p0_hardening.sql`.
+Smoke suite extended to 558 checks.
+
+- **Payment amount-binding**: every completion path (PayPal capture +
+  webhook, Razorpay verify + webhook, Stripe return + webhook,
+  PhonePe return + callback, funnel one-click charges) now verifies
+  the gateway-proved paid amount, currency and order reference
+  exactly match the pending order before completing. A mismatch
+  (e.g. a cheap payment substituted for an expensive order) never
+  completes or delivers; the order is flagged needs-attention with
+  the reason in Admin → Ops. Razorpay verify now also fetches the
+  payment server-side. The TEST gateway can only complete
+  TEST-gateway orders, and real gateways cannot complete TEST orders.
+- **Atomic completion**: pending → paid is a compare-and-swap; unique
+  indexes on payment transaction + idempotency key mean one gateway
+  transaction settles at most one order. Webhook deliveries are
+  deduplicated by gateway event id. Double-complete is smoke-tested
+  concurrently.
+- **Setup takeover defence**: set a `SETUP_TOKEN` secret before first
+  visit and setup requires it. Without a token, setup is only open
+  for 30 minutes after first boot (recorded in KV + D1), rate-limited,
+  with an on-page warning; after that it locks until `SETUP_TOKEN` is
+  set. Exactly one admin can ever be created (unique index).
+- **TEST gateway guard**: enabling TEST MODE while a live gateway is
+  configured requires an explicit confirmation checkbox, with a
+  warning that anyone could then check out free. TEST orders are
+  segregated everywhere: dashboard/analytics/CSV revenue excludes
+  them, customer lifetime totals ignore them, and the orders list
+  filters/badges them (`?gateway=test`).
+- **Sensitive pages**: custom code, GTM, preset/custom pixels and
+  theme custom JS/CSS are stripped from checkout, thank-you, funnel,
+  download-confirmation and admin pages, and CSP is tightened per
+  surface (tracker origins and integration extras only on the
+  storefront; checkout keeps only the gateway/Turnstile origins it
+  needs).
+- **Step-up auth**: sensitive admin actions (gateway/email secret or
+  config changes, custom code, backup/data exports + import, API key
+  create/revoke, webhook secrets, refunds, password/2FA changes)
+  require the password to have been proved within 10 minutes;
+  otherwise a re-entry page (or `x-stepup-password` header for API
+  calls) gates the action.
+- **Download hardening**: grant redemption is an atomic conditional
+  update (concurrent downloads cannot exceed the cap), download
+  grants are mint-capped per order (thank-you reload farming stops
+  and flags the order), and signed thank-you links reject
+  far-future expiries as well as expired ones.
+- **Health endpoint**: public `GET /api/health` is now shallow
+  (`{ok, version}` only, no D1 reads — safe for external uptime
+  checks). Detailed health (migration level, configured summary)
+  requires an admin session or a `HEALTH_TOKEN` secret via
+  `x-health-token` / Bearer, at `/api/health?detail=1`.
+- **Ops needs-attention**: Admin → Ops opens with a needs-attention
+  panel — flagged orders with reasons, verified-but-unprocessed
+  webhooks, failed/stuck email outbox, cron heartbeat with staleness
+  warning. Queue/DLQ depth is not readable from inside the Worker;
+  the panel says so and points at the Cloudflare dashboard, and
+  poison queue messages are logged to the error log on their final
+  attempt. Every response carries `X-Request-Id`; structured JSON
+  request/error logs include it, and the error log shows it.
+- **Cache**: steady-state home/PDP cache HITs do zero D1 reads (KV
+  mirrors for cache version, setup state, demo flag, CSP extras and
+  geo rules; PDP early-HIT fast path) and say so via
+  `X-Shelfstack-D1: 0`. Personalised (geo/currency/preview) requests
+  still bypass.
+- **Password hashing**: PBKDF2-SHA256 raised to 600,000 iterations
+  with a versioned hash format; legacy 100k hashes still log in and
+  are rehashed transparently. Login/step-up only — expect a
+  noticeable but one-off CPU cost there (Workers Paid recommended
+  if login latency matters).
+- **CI**: GitHub Actions workflow (secret scan, typecheck, docs
+  check, migrations-from-scratch, full smoke against a local
+  Worker). One lean job, no artifacts — see the minutes/storage
+  caution in `docs/DEPLOYMENT.md`.
+- Version is single-sourced from code + `package.json`; the
+  `APP_VERSION` var in `wrangler.jsonc` is ignored so fork syncs
+  never conflict on it.
+
+Known limits: PayPal webhook verification calls PayPal's API, so a
+signed fake PayPal webhook cannot be smoked locally (binding is
+covered via the shared completion path + capture extraction; test
+against PayPal sandbox before relying on it). DLQ depth needs the
+Cloudflare dashboard. Dispute/chargeback handling and settlement
+reconciliation are not in this release — see `docs/ROADMAP.md`.
+
+## 0.11.0 — World-class UI/UX overhaul v2 ("independent shop counter")
+
+- Design language in `docs/UI-AUDIT-V2.md` (24 expert lenses): warm
+  paper/ink/deep-ochre tokens, shelf-amber highlights only, logo mark
+  (three shelf planks + amber book) with favicon, lowercase wordmark,
+  Georgia serif display on storefront/docs, 4pt spacing, one SVG icon
+  system (no emoji anywhere in UI), motion tokens with hover gating
+  and reduced-motion support, `emptyState` component.
+- Admin: light 240px sidebar with collapsible Configure/System,
+  pending-orders badge + setup-incomplete dot, 56px topbar with
+  store identity, Live/Test pill, Cmd+K command palette (all 22 pages
+  + actions, keyboard + aria), tri-state dark mode
+  (system/light/dark cookie, server-rendered, no FOUC), mobile
+  5-slot bottom nav + drawer sheet (scrim/inert/focus trap).
+- Dashboard: fixed 4-KPI hero band (net revenue/orders/AOV/
+  conversion) with 7/30/90-day period, previous-period deltas and
+  sparklines; revenue chart with gridlines, y ticks, previous-period
+  dashed line and tooltips; onboarding next-step with required/
+  optional split; zero-state ghost preview; exception banners only;
+  "kept 100%" platform-fee-avoided estimate from real paid orders.
+- Product editor: two-column main + 320px rail (segmented status,
+  type, `/p/` slug + copy, SEO preview, at-a-glance), pricing with
+  currency prefix + discount hint, deliverables promoted,
+  funnel/advanced in collapsed sections with status chips, sticky
+  dirty save bar, header Preview/Save.
+- Lists: server-GET search/filter + pagination counts for
+  products/orders/customers, sticky thead, tabular numerics, status
+  dot-pills, mobile card rows. Settings: left subnav covering every
+  section (scroll-snap + scroll-spy on mobile), danger zone, secret
+  saved-status outside the placeholder with show-typed toggle,
+  dirty-only save bar, 44px check rows.
+- Storefront: creator header (avatar/logo, serif name, bio),
+  featured first product wide card, whole-card links with price
+  pill and one discount signal; PDP mobile-first order, 380px
+  sticky buy panel with spec rows, guarantee line above CTA,
+  single countdown placement, sticky bar only after CTA scrolls
+  out (mobile), closing CTA; checkout with minimal chrome,
+  server-rendered totals + "Pay {total}", collapsible mobile
+  summary + sticky pay bar, payment-method cards with consequence
+  sublabels and dynamic CTA, collapsed coupon, email blur
+  validation with typo suggestion, trust stack; thank-you
+  download/copy-key/resend trio (signed-link buyer resend).
+- All features/behaviour preserved: CSP nonce, owner theme colours,
+  consent gating, terms-consent checkbox, AA contrast, server
+  rendering. Smoke extended with palette/dark/bottom-nav/KPI/
+  editor/table/checkout/PDP/budget/no-emoji assertions.
+
 ## 0.10.0 — UI/UX redesign: grouped admin, password UX, storefront polish
 
 - Deep UI/UX audit in `docs/UI-AUDIT.md` (findings ranked by impact).

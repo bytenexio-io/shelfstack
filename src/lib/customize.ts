@@ -9,12 +9,17 @@
 
 import {
   Env,
+  KV_MIRROR_KEYS,
   esc,
   getSettings,
+  HTML_CACHE_BUILD,
   hmacSha256Hex,
+  kvMirrorGet,
+  kvMirrorSet,
   sha256Hex,
   timingSafeEqual,
 } from "./core";
+import { getIntegrations, integrationCspExtras } from "./integrations";
 
 // ---------- theme ----------
 
@@ -318,7 +323,9 @@ export function ratingSummary(rows: TestimonialRow[]): RatingSummary {
 
 export function starsHtml(stars: number): string {
   const full = Math.max(0, Math.min(5, Math.round(stars)));
-  return `<span role="img" aria-label="${full} out of 5 stars" style="color:#b45309;letter-spacing:2px">${"★".repeat(full)}<span style="color:#d6d3d1">${"★".repeat(5 - full)}</span></span>`;
+  const star = (on: boolean) =>
+    `<svg class="${on ? "" : "off"}" viewBox="0 0 24 24" fill="${on ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>`;
+  return `<span class="stars" role="img" aria-label="${full} out of 5 stars">${star(true).repeat(full)}${star(false).repeat(5 - full)}</span>`;
 }
 
 export function testimonialsSectionHtml(
@@ -619,21 +626,75 @@ export const COUNTDOWN_SCRIPT = `<script>
 // own); no purge API call is needed and it works on workers.dev too.
 export async function bumpCacheVersion(env: Env): Promise<void> {
   try {
-    await env.DB.prepare(
+    const row = await env.DB.prepare(
       `INSERT INTO settings (key, value) VALUES ('cache_version', '2')
        ON CONFLICT(key) DO UPDATE SET
          value = CAST(CAST(settings.value AS INTEGER) + 1 AS TEXT),
-         updated_at = datetime('now')`,
-    ).run();
+         updated_at = datetime('now')
+       RETURNING value`,
+    ).first<{ value: string }>();
+    if (row?.value) {
+      await kvMirrorSet(env, KV_MIRROR_KEYS.cacheVersion, row.value);
+    }
+    await refreshChromeMirrors(env);
   } catch {
     // Cache invalidation must never break the write it follows; the
     // short TTL + stale-while-revalidate bounds staleness anyway.
   }
 }
 
+// Refresh the KV mirrors the zero-D1 HIT path reads (demo banner,
+// integration CSP extras, geo personalisation possibility). Called
+// on every cache-version bump, which already follows every admin
+// write that can change these.
+export async function refreshChromeMirrors(env: Env): Promise<void> {
+  try {
+    const s = await getSettings(env, [
+      "demo_active",
+      "geo_pricing_enabled",
+      "currency_switcher_enabled",
+      "geo_default_charm",
+      "test_mode",
+    ]);
+    const [extras, ruleGroups] = await Promise.all([
+      getIntegrations(env)
+        .then((cfg) => integrationCspExtras(cfg))
+        .catch(() => ({})),
+      env.DB.prepare(
+        "SELECT DISTINCT country_group FROM geo_pricing_rules WHERE active = 1",
+      )
+        .all<{ country_group: string }>()
+        .then((r) => r.results.map((x) => x.country_group))
+        .catch(() => [] as string[]),
+    ]);
+    await Promise.all([
+      kvMirrorSet(env, KV_MIRROR_KEYS.demoActive, s.demo_active === "1" ? "1" : "0"),
+      kvMirrorSet(env, KV_MIRROR_KEYS.cspExtras, JSON.stringify(extras)),
+      kvMirrorSet(
+        env,
+        KV_MIRROR_KEYS.geo,
+        JSON.stringify({
+          enabled: s.geo_pricing_enabled !== "0",
+          switcherEnabled: s.currency_switcher_enabled !== "0",
+          defaultCharm: s.geo_default_charm || "none",
+          testMode: s.test_mode === "1",
+          hasActiveRules: ruleGroups.length > 0,
+          activeRuleGroups: ruleGroups,
+        }),
+      ),
+    ]);
+  } catch {
+    // Mirrors are an optimisation; readers fall back to D1.
+  }
+}
+
 export async function cacheVersion(env: Env): Promise<string> {
+  const mirrored = await kvMirrorGet(env, KV_MIRROR_KEYS.cacheVersion);
+  if (mirrored) return mirrored;
   const s = await getSettings(env, ["cache_version"]);
-  return s.cache_version || "1";
+  const version = s.cache_version || "1";
+  await kvMirrorSet(env, KV_MIRROR_KEYS.cacheVersion, version);
+  return version;
 }
 
 // Cache-safety rules (documented in docs/SETTINGS.md, asserted in
@@ -670,7 +731,7 @@ function edgeCache(): Cache | null {
 
 export function pageCacheKey(version: string, path: string): Request {
   return new Request(
-    `https://cache.shelfstack.internal/v${encodeURIComponent(version)}${path}`,
+    `https://cache.shelfstack.internal/b${HTML_CACHE_BUILD}/v${encodeURIComponent(version)}${path}`,
   );
 }
 
@@ -797,6 +858,8 @@ export function productJsonLd(opts: {
   url: string;
   imageUrl?: string;
   sku: string;
+  gtin?: string;
+  availability?: "InStock" | "OutOfStock" | "PreOrder";
   priceMinor: number;
   currency: string;
   rating: RatingSummary;
@@ -814,10 +877,15 @@ export function productJsonLd(opts: {
       url: opts.url,
       priceCurrency: opts.currency,
       price: (opts.priceMinor / 100).toFixed(2),
-      availability: "https://schema.org/InStock",
+      availability: "https://schema.org/" + (opts.availability ?? "InStock"),
     },
   };
   if (opts.imageUrl) data.image = opts.imageUrl;
+  if (opts.gtin) {
+    // schema.org GTIN property by length: 8/12/13/14.
+    const key = ({ 8: "gtin8", 12: "gtin12", 13: "gtin13", 14: "gtin14" } as Record<number, string>)[opts.gtin.length];
+    if (key) data[key] = opts.gtin;
+  }
   if (opts.aggregateRatingEnabled && opts.rating.count > 0) {
     data.aggregateRating = {
       "@type": "AggregateRating",

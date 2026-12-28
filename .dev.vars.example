@@ -2,3 +2,12 @@
 # Encrypts payment gateway and email credentials stored in settings.
 # Do not change after setup.
 MASTER_ENCRYPTION_KEY=
+
+# Optional but recommended before first visit to a fresh deployment:
+# when set, first-run setup requires this token (otherwise setup is
+# only open for 30 minutes after first boot). See docs/DEPLOYMENT.md.
+# SETUP_TOKEN=
+
+# Optional: enables detailed /api/health?detail=1 via x-health-token
+# header without an admin session. Public /api/health stays shallow.
+# HEALTH_TOKEN=

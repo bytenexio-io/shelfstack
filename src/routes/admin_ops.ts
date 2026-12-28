@@ -15,8 +15,10 @@ import {
   randomToken,
   slugify,
   timingSafeEqual,
+  verifyPassword,
 } from "../lib/core";
 import { adminPage, passwordField } from "../lib/html";
+import { syncCouponPromotion } from "../lib/promotions";
 import {
   audit,
   decryptTotpSecret,
@@ -28,6 +30,7 @@ import {
   verifyTotp,
 } from "../lib/security";
 import { processWebhookPayload } from "../lib/webhooks";
+import { appVersion } from "../lib/updates";
 import { cleanRichTextForSave } from "../lib/richtext";
 import {
   bumpCacheVersion,
@@ -151,8 +154,9 @@ export function registerAdminOps(admin: Admin): void {
       .bind(me.id)
       .first<{ password_hash: string; password_salt: string }>();
     if (!user) return c.redirect("/admin/security");
-    const currentOk = timingSafeEqual(
-      await hashPassword(current, user.password_salt),
+    const currentOk = await verifyPassword(
+      current,
+      user.password_salt,
       user.password_hash,
     );
     if (!currentOk) {
@@ -277,8 +281,9 @@ export function registerAdminOps(admin: Admin): void {
       totp_secret_enc: string | null; totp_last_counter: number;
     }>();
     if (!user) return c.redirect("/admin/security");
-    const passwordOk = timingSafeEqual(
-      await hashPassword(password, user.password_salt),
+    const passwordOk = await verifyPassword(
+      password,
+      user.password_salt,
       user.password_hash,
     );
     let codeOk = false;
@@ -401,7 +406,7 @@ export function registerAdminOps(admin: Admin): void {
       format: "shelfstack-backup",
       version: 1,
       exported_at: new Date().toISOString(),
-      app_version: c.env.APP_VERSION,
+      app_version: appVersion(c.env),
       products: products.results.map((p) => {
         let bundleSlugs: string[] = [];
         try {
@@ -708,6 +713,7 @@ export function registerAdminOps(admin: Admin): void {
         cp.max_redemptions === null || cp.max_redemptions === undefined ? null : int(cp.max_redemptions),
         cp.expires_at ? str(cp.expires_at, 32) : null,
       ];
+      let couponId = existing?.id ?? "";
       if (existing) {
         // Redemptions count is live data: never overwritten by import.
         await c.env.DB.prepare(
@@ -716,12 +722,15 @@ export function registerAdminOps(admin: Admin): void {
         ).bind(...fields, code).run();
         counts.couponsUpdated++;
       } else {
+        couponId = crypto.randomUUID();
         await c.env.DB.prepare(
           `INSERT INTO coupons (id, code, kind, value, currency, active, max_redemptions, expires_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(crypto.randomUUID(), code, ...fields).run();
+        ).bind(couponId, code, ...fields).run();
         counts.couponsCreated++;
       }
+      // Mirror into the discount engine.
+      await syncCouponPromotion(c.env, couponId).catch(() => undefined);
     }
     // Testimonials (optional in older backups): deduped by content
     // key, same as CSV import, so re-import never doubles reviews.
@@ -1080,15 +1089,67 @@ export function registerAdminOps(admin: Admin): void {
        ORDER BY o.created_at DESC LIMIT 50`,
     ).all<Record<string, string | number>>();
     const errors = await c.env.DB.prepare(
-      "SELECT message, path, method, status, created_at FROM error_log ORDER BY created_at DESC, rowid DESC LIMIT 50",
-    ).all<{ message: string; path: string; method: string; status: number; created_at: string }>();
+      "SELECT message, path, method, status, request_id, created_at FROM error_log ORDER BY created_at DESC, rowid DESC LIMIT 50",
+    ).all<{ message: string; path: string; method: string; status: number; request_id: string; created_at: string }>();
+    // Needs-attention basics (v0.12.0): flagged orders (payment
+    // mismatches etc.), failed/unprocessed verified webhooks, stuck
+    // or failed email outbox, cron heartbeat. DLQ depth is not
+    // readable from the Worker (no DLQ consumer binding); poison
+    // messages are logged to the error log on their final attempt
+    // and the queue/DLQ depths live in the Cloudflare dashboard.
+    const attentionOrders = await c.env.DB.prepare(
+      `SELECT id, order_number, email, status, total_minor, currency, gateway,
+              needs_attention_reason, created_at
+       FROM orders WHERE needs_attention = 1
+       ORDER BY created_at DESC LIMIT 50`,
+    ).all<Record<string, string | number>>().catch(() => ({ results: [] as Record<string, string | number>[] }));
+    const failedWebhooks = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM webhook_log
+       WHERE verified = 1 AND processed = 0`,
+    ).first<{ n: number }>().catch(() => null);
+    const outbox = await c.env.DB.prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM email_outbox WHERE status = 'failed') AS failed,
+         (SELECT COUNT(*) FROM email_outbox WHERE status = 'queued' AND created_at < datetime('now', '-15 minutes')) AS stuck_queued,
+         (SELECT COUNT(*) FROM email_outbox WHERE status = 'sending' AND (claimed_at IS NULL OR claimed_at < datetime('now', '-10 minutes'))) AS stuck_sending,
+         (SELECT MIN(created_at) FROM email_outbox WHERE status IN ('queued','sending')) AS oldest`,
+    ).first<{ failed: number; stuck_queued: number; stuck_sending: number; oldest: string | null }>()
+      .catch(() => null);
+    const cronLast = await getSetting(c.env, "cron_last_run_at").catch(() => null);
+    const cronStatus = await getSetting(c.env, "cron_last_status").catch(() => null);
+    const cronAgeMin = cronLast
+      ? Math.max(0, Math.round((Date.now() - Date.parse(`${cronLast.replace(" ", "T")}Z`)) / 60000))
+      : null;
+    const cronStale = cronAgeMin === null || cronAgeMin > 30;
+    const attentionCount =
+      attentionOrders.results.length +
+      (failedWebhooks?.n ?? 0) +
+      (outbox?.failed ?? 0) +
+      (outbox?.stuck_queued ?? 0) +
+      (outbox?.stuck_sending ?? 0) +
+      (cronStale ? 1 : 0);
     const replayed = c.req.query("replayed");
     return c.html(
       adminPage({
         title: "Ops",
         active: "ops",
         body: `${replayed ? `<p class="badge">Webhook replay: ${esc(replayed)}</p>` : ""}
-        <div class="card"><h2 style="margin-top:0">Order reconciliation</h2>
+        <div class="card"><h2 style="margin-top:0">Needs attention (${attentionCount})</h2>
+          ${attentionCount === 0 ? '<p class="muted">Nothing needs attention: no flagged orders, failed webhooks, stuck email, and the cron heartbeat is fresh.</p>' : ""}
+          <ul class="health-list">
+            <li><span>Flagged orders (payment mismatches, grant cap, late payments)</span><strong>${attentionOrders.results.length}</strong></li>
+            <li><span>Verified webhooks not processed</span><strong>${failedWebhooks?.n ?? 0}</strong></li>
+            <li><span>Email outbox failed</span><strong>${outbox?.failed ?? 0}</strong></li>
+            <li><span>Email outbox stuck (queued &gt;15m / sending &gt;10m)</span><strong>${(outbox?.stuck_queued ?? 0) + (outbox?.stuck_sending ?? 0)}</strong></li>
+            <li><span>Oldest queued email</span><strong>${esc(outbox?.oldest ?? "—")}</strong></li>
+            <li><span>Cron heartbeat (every 15m)</span><strong>${cronLast ? `${esc(cronLast)} UTC (${cronAgeMin}m ago, ${esc(cronStatus || "ok")})` : "never recorded"}${cronStale ? ' <span class="badge bad">stale</span>' : ""}</strong></li>
+            <li><span>Queue / DLQ depth</span><strong>Cloudflare dashboard</strong></li>
+          </ul>
+          <p class="muted">Queue and dead-letter depths are not readable from inside the Worker; check Workers → Queues in the Cloudflare dashboard. Poison queue messages are written to the error log below on their final attempt instead of vanishing.</p>
+          ${attentionOrders.results.length ? `<table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Reason</th></tr>
+            ${attentionOrders.results.map((o) => `<tr><td><a href="/admin/orders/${o.id}">${esc(String(o.order_number))}</a></td><td>${esc(String(o.email))}</td><td>${esc(String(o.status))}</td><td>${esc(String(o.needs_attention_reason || "flagged"))}</td></tr>`).join("")}</table>` : ""}
+        </div>
+        <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Order reconciliation</h2>
           <p class="muted">Pending orders older than <strong>${staleHours} hour(s)</strong> (Settings → Security) and paid orders whose payment rows do not add up to the order total. A stale pending order usually means the buyer abandoned payment or a webhook was missed — replay the webhook below or check the gateway dashboard before fulfilling manually.</p>
           <h3>Stale pending orders (${stalePending.results.length})</h3>
           ${stalePending.results.length ? `<table><tr><th scope="col">Order</th><th scope="col">Email</th><th scope="col">Total</th><th scope="col">Gateway</th><th scope="col">Created</th></tr>
@@ -1114,8 +1175,8 @@ export function registerAdminOps(admin: Admin): void {
         </div>
         <div class="card" style="margin-top:18px"><h2 style="margin-top:0">Error log</h2>
           <p class="muted">Unhandled server errors, captured automatically (kept 90 days).</p>
-          <table><tr><th scope="col">When</th><th scope="col">Method</th><th scope="col">Path</th><th scope="col">Status</th><th scope="col">Message</th></tr>
-          ${errors.results.map((e) => `<tr><td>${esc(e.created_at)}</td><td>${esc(e.method)}</td><td>${esc(e.path)}</td><td>${e.status}</td><td>${esc(e.message)}</td></tr>`).join("") || '<tr><td colspan="5" class="muted">No errors logged. </td></tr>'}
+          <table><tr><th scope="col">When</th><th scope="col">Method</th><th scope="col">Path</th><th scope="col">Status</th><th scope="col">Request ID</th><th scope="col">Message</th></tr>
+          ${errors.results.map((e) => `<tr><td>${esc(e.created_at)}</td><td>${esc(e.method)}</td><td>${esc(e.path)}</td><td>${e.status}</td><td>${esc((e.request_id || "—").slice(0, 8))}</td><td>${esc(e.message)}</td></tr>`).join("") || '<tr><td colspan="6" class="muted">No errors logged. </td></tr>'}
           </table>
         </div>`,
       }),

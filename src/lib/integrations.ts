@@ -633,6 +633,7 @@ export interface PurchaseOrder {
   currency: string;
   consent_given: number | null;
   ga_client_id?: string;
+  gateway?: string;
 }
 
 // Server-side Purchase to Meta CAPI (deduped with the browser Pixel
@@ -653,7 +654,7 @@ export async function dispatchServerPurchase(
   const compliance = await getComplianceSettings(env);
   const consentOk = !compliance.consentBannerEnabled || order.consent_given === 1;
   const settings = await getSettings(env, ["test_mode", "meta_capi_token", "ga4_api_secret"]);
-  const testMode = settings.test_mode === "1";
+  const testMode = settings.test_mode === "1" || order.gateway === "test";
 
   const items = await env.DB.prepare(
     "SELECT product_id, title_snapshot, price_minor, quantity FROM order_items WHERE order_id = ?",

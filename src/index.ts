@@ -2,15 +2,21 @@ import { Hono } from "hono";
 import {
   AppEnv,
   Env,
+  KV_MIRROR_KEYS,
   adminCount,
   getSettings,
   hashPassword,
+  kvMirrorGet,
+  kvMirrorSet,
+  sessionAdmin,
+  timingSafeEqual,
   toHex,
 } from "./lib/core";
 import {
   RATE_LIMITS,
   csrfTokenForSession,
   cspNonce,
+  cspSurfaceForPath,
   ipHash,
   logError,
   rateLimit,
@@ -18,7 +24,7 @@ import {
   securityHeaders,
   turnstileConfig,
 } from "./lib/security";
-import { passwordField, simplePage } from "./lib/html";
+import { BASE_CSS, CSS_VERSION, passwordField, simplePage } from "./lib/html";
 import { processOutboxMessage } from "./lib/email";
 import { processWatermarkJob, runWatermarkSweep } from "./lib/watermark";
 import {
@@ -34,6 +40,8 @@ import { runAbandonedRecovery } from "./lib/abandoned";
 import { runLeadSequences } from "./lib/leads";
 import { getIntegrations, integrationCspExtras } from "./lib/integrations";
 import { runAnalyticsRollup } from "./lib/analytics";
+import { expirePromotionReservations } from "./lib/promotions";
+import { expireStockReservations } from "./lib/inventory";
 import { store } from "./routes/store";
 import { admin } from "./routes/admin";
 import { apiV1 } from "./routes/api_v1";
@@ -52,13 +60,27 @@ const app = new Hono<AppEnv>();
 // hidden _csrf field into every POST form plus a csrf-token <meta>
 // for fetch() calls. The token is HMAC-derived from the session
 // cookie, so injection only happens for authenticated admin pages.
+function redactedPath(path: string): string {
+  // Route-template-ish path for logs: never log tokens/ids from URLs.
+  return path
+    .split("/")
+    .map((seg) =>
+      /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(seg) || /^[0-9a-f]{32,}$/i.test(seg)
+        ? ":id"
+        : seg,
+    )
+    .join("/");
+}
+
 app.use("*", async (c, next) => {
   const nonce = cspNonce();
   c.set("nonce", nonce);
+  const requestId = crypto.randomUUID();
+  const startedAt = Date.now();
   try {
     await next();
   } catch (err) {
-    await logError(c.env, err, c.req.path, c.req.method);
+    await logError(c.env, err, redactedPath(c.req.path), c.req.method, 500, requestId);
     c.res = c.req.path.startsWith("/api/") || c.req.path.startsWith("/admin/api/")
       ? c.json({ error: "Something went wrong. The error has been logged." }, 500)
       : c.html(
@@ -76,15 +98,30 @@ app.use("*", async (c, next) => {
   const earlyContentType = c.res.headers.get("content-type") ?? "";
   if (
     earlyContentType.includes("text/html") &&
-    !c.req.path.startsWith("/admin") &&
-    c.req.path !== "/setup"
+    cspSurfaceForPath(c.req.path) === "storefront"
   ) {
-    try {
-      cspExtras = integrationCspExtras(await getIntegrations(c.env));
-    } catch {
-      cspExtras = {};
+    // KV mirror first: zero D1 on the edge-cache HIT path.
+    const mirrored = await kvMirrorGet(c.env, KV_MIRROR_KEYS.cspExtras);
+    if (mirrored) {
+      try {
+        cspExtras = JSON.parse(mirrored);
+      } catch {
+        cspExtras = {};
+      }
+    } else {
+      try {
+        cspExtras = integrationCspExtras(await getIntegrations(c.env));
+        await kvMirrorSet(
+          c.env,
+          KV_MIRROR_KEYS.cspExtras,
+          JSON.stringify(cspExtras),
+        );
+      } catch {
+        cspExtras = {};
+      }
     }
   }
+  c.header("X-Request-Id", requestId);
   for (const [key, value] of Object.entries(securityHeaders(nonce, c.req.url, cspExtras))) {
     c.header(key, value);
   }
@@ -115,8 +152,13 @@ app.use("*", async (c, next) => {
     // seed/remove also bump the cache version.
     if (c.req.path !== "/setup") {
       try {
-        const demoSettings = await getSettings(c.env, ["demo_active"]);
-        if (demoSettings.demo_active === "1") {
+        let demoActive = await kvMirrorGet(c.env, KV_MIRROR_KEYS.demoActive);
+        if (demoActive === null) {
+          const demoSettings = await getSettings(c.env, ["demo_active"]);
+          demoActive = demoSettings.demo_active === "1" ? "1" : "0";
+          await kvMirrorSet(c.env, KV_MIRROR_KEYS.demoActive, demoActive);
+        }
+        if (demoActive === "1") {
           const isAdmin = c.req.path.startsWith("/admin");
           const banner = `<div role="note" style="background:#b45309;color:#fff;text-align:center;padding:10px 16px;font-weight:700;font-size:14px">DEMO STORE — sample data is active and test mode is on. No real money moves.${isAdmin ? ' <a href="/admin/demo" style="color:#fff;text-decoration:underline">Manage / remove demo data</a>' : ""}</div>`;
           html = html.replace(/(<body\b[^>]*>)/, `$1${banner}`);
@@ -125,7 +167,57 @@ app.use("*", async (c, next) => {
         // Banner is best-effort; never break pages for it.
       }
     }
+    if (c.req.path.startsWith("/admin")) {
+      // v0.11 admin theme: tri-state cookie, server-rendered so there
+      // is no flash of the wrong theme. theme-color follows suit.
+      const themeCookie = (c.req.header("cookie") ?? "").match(
+        /(?:^|; )shelfstack_admin_theme=(system|light|dark)/,
+      )?.[1] ?? "system";
+      html = html.replace('data-theme="system"', `data-theme="${themeCookie}"`);
+      if (themeCookie === "dark") {
+        html = html.replace(
+          '<meta name="theme-color" content="#FAF7F0">',
+          '<meta name="theme-color" content="#171410">',
+        );
+      }
+    }
     if (c.req.path.startsWith("/admin") && c.req.path !== "/admin/login") {
+      // Live/Test mode pill + cheap nav badges (pending orders,
+      // setup-incomplete dot), injected per request like the demo
+      // banner so every admin page carries them.
+      try {
+        const shellSettings = await getSettings(c.env, [
+          "test_mode", "email_from_address",
+          "paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled",
+        ]);
+        const testMode = shellSettings.test_mode === "1";
+        html = html.replace(
+          "<!--ss-mode-pill-->",
+          `<span class="mode-pill${testMode ? " test" : ""}" title="${testMode ? "Test mode: no real money moves" : "Live store"}"><span class="dot" aria-hidden="true"></span>${testMode ? "Test" : "Live"}</span>`,
+        );
+        const pending = await c.env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM orders WHERE status = 'pending'",
+        ).first<{ n: number }>().catch(() => null);
+        if (pending && pending.n > 0) {
+          html = html.replace(
+            '<span data-nav-badge="orders"></span>',
+            `<span class="nav-badge" aria-label="${pending.n} pending orders">${pending.n > 99 ? "99+" : pending.n}</span>`,
+          );
+        }
+        const setupIncomplete =
+          !shellSettings.email_from_address ||
+          !["paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled"].some(
+            (k) => shellSettings[k] === "1",
+          );
+        if (setupIncomplete) {
+          html = html.replace(
+            '<span data-nav-badge="settings"></span>',
+            '<span class="nav-dot" aria-label="Setup incomplete"></span>',
+          );
+        }
+      } catch {
+        // Shell chrome is best-effort; never break admin pages for it.
+      }
       // Update banner (from the KV cache only — no network on page
       // loads) + version footer. A stale cache refreshes in the
       // background, at most once a day.
@@ -168,18 +260,38 @@ app.use("*", async (c, next) => {
     for (const [key, value] of Object.entries(securityHeaders(nonce, c.req.url, cspExtras))) {
       c.header(key, value);
     }
+    c.header("X-Request-Id", requestId);
   }
+  console.log(
+    JSON.stringify({
+      level: c.res.status >= 500 ? "error" : "info",
+      event: "request",
+      request_id: requestId,
+      method: c.req.method,
+      path: redactedPath(c.req.path),
+      status: c.res.status,
+      duration_ms: Date.now() - startedAt,
+      cache: c.res.headers.get("x-shelfstack-cache") ?? undefined,
+    }),
+  );
 });
 
 // Before setup completes, everything funnels to the setup wizard
 // (except health + the wizard itself).
 app.use("*", async (c, next) => {
   const path = c.req.path;
-  if (path === "/api/health" || path === "/setup" || path === "/api/setup") {
+  if (path === "/api/health" || path === "/setup" || path === "/api/setup" || path === "/assets/shelfstack.css") {
     return next();
   }
   try {
-    if ((await adminCount(c.env.DB)) === 0) return c.redirect("/setup");
+    if ((await kvMirrorGet(c.env, KV_MIRROR_KEYS.setupDone)) === "1") {
+      return next();
+    }
+    if ((await adminCount(c.env.DB)) === 0) {
+      await recordFirstBoot(c.env).catch(() => undefined);
+      return c.redirect("/setup");
+    }
+    await kvMirrorSet(c.env, KV_MIRROR_KEYS.setupDone, "1");
   } catch {
     // Database not migrated yet; health endpoint reports the problem.
     if (path.startsWith("/api/") || path.startsWith("/admin")) {
@@ -190,7 +302,100 @@ app.use("*", async (c, next) => {
   return next();
 });
 
+
+// Versioned base stylesheet (see lib/html.ts CSS_VERSION). Immutable
+// when the version matches the deployed CSS; a stale version gets a
+// short cache so an old tab recovers after a deploy.
+app.get("/assets/shelfstack.css", (c) => {
+  const version = c.req.query("v") ?? "";
+  c.header("Content-Type", "text/css; charset=utf-8");
+  c.header(
+    "Cache-Control",
+    version === CSS_VERSION
+      ? "public, max-age=31536000, immutable"
+      : "public, max-age=300",
+  );
+  return c.body(BASE_CSS);
+});
+
+
+// ---------- setup takeover defence ----------
+// Strongest UX-compatible gate: when the SETUP_TOKEN secret is set,
+// setup always requires it (deploy now, set up later, safely). When
+// it is not set, setup is only open for 30 minutes after first boot
+// (recorded in D1 + KV on first sight of a fresh instance); after
+// that the wizard locks and tells the owner to set SETUP_TOKEN.
+// Either way a single admin is enforced atomically by the
+// idx_admin_users_singleton unique index (migration 0012).
+const SETUP_WINDOW_MS = 30 * 60_000;
+
+async function recordFirstBoot(env: Env): Promise<number> {
+  const mirrored = await kvMirrorGet(env, KV_MIRROR_KEYS.setupFirstBootAt);
+  if (mirrored && Number.isFinite(Number(mirrored))) return Number(mirrored);
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value) VALUES ('setup_first_boot_at', ?)
+     ON CONFLICT(key) DO UPDATE SET value = CASE
+       WHEN settings.value = '' THEN excluded.value ELSE settings.value END`,
+  )
+    .bind(String(now))
+    .run()
+    .catch(() => undefined);
+  const row = await env.DB.prepare(
+    "SELECT value FROM settings WHERE key = 'setup_first_boot_at'",
+  )
+    .first<{ value: string }>()
+    .catch(() => null);
+  const firstBoot = Number(row?.value) || now;
+  await kvMirrorSet(env, KV_MIRROR_KEYS.setupFirstBootAt, String(firstBoot));
+  return firstBoot;
+}
+
+async function setupGate(
+  env: Env,
+  providedToken: string,
+): Promise<{ open: boolean; tokenRequired: boolean; reason: string }> {
+  const required = (env.SETUP_TOKEN ?? "").trim();
+  if (required) {
+    const ok =
+      providedToken.length === required.length &&
+      timingSafeEqual(providedToken, required);
+    return {
+      open: ok,
+      tokenRequired: true,
+      reason: ok ? "" : "A valid setup token is required.",
+    };
+  }
+  const firstBoot = await recordFirstBoot(env);
+  const open = Date.now() - firstBoot <= SETUP_WINDOW_MS;
+  return {
+    open,
+    tokenRequired: false,
+    reason: open
+      ? ""
+      : "The 30-minute first-run setup window has closed. Set the SETUP_TOKEN secret on the Worker (see docs/DEPLOYMENT.md), redeploy, and reload this page.",
+  };
+}
+
 app.get("/api/health", async (c) => {
+  // Shallow public liveness: ok + version only, no D1/KV/R2 reads,
+  // no configuration disclosure. External uptime checks keep working
+  // exactly as before (HTTP 200 + ok:true). Detail requires an admin
+  // session or the HEALTH_TOKEN secret.
+  if (c.req.query("detail") !== "1") {
+    return c.json({ ok: true, version: appVersion(c.env) });
+  }
+  const healthToken = (c.env.HEALTH_TOKEN ?? "").trim();
+  const provided =
+    c.req.header("x-health-token") ??
+    (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const tokenOk =
+    healthToken.length > 0 &&
+    provided.length === healthToken.length &&
+    timingSafeEqual(provided, healthToken);
+  if (!tokenOk && !(await sessionAdmin(c.env, c.req.header("cookie")))) {
+    return c.json({ error: "Detailed health requires admin auth." }, 401);
+  }
   const checks: Record<string, string> = {};
   try {
     await c.env.DB.prepare("SELECT 1").first();
@@ -302,6 +507,21 @@ app.get("/api/__test/error", async (c) => {
 
 app.get("/setup", async (c) => {
   if ((await adminCount(c.env.DB)) > 0) return c.redirect("/");
+  const gate = await setupGate(c.env, "");
+  if (!gate.open && !gate.tokenRequired) {
+    return c.html(
+      simplePage(
+        "Setup locked",
+        `<span class="badge">First-run setup</span>
+         <h1 style="margin-top:14px">Setup window closed</h1>
+         <p>${gate.reason}</p>
+         <p class="muted">This lock stops the first visitor to a fresh
+         workers.dev URL from claiming your store. Setting SETUP_TOKEN
+         is the recommended path for every deploy.</p>`,
+      ),
+      403,
+    );
+  }
   return c.html(
     simplePage(
       "Set up your store",
@@ -309,7 +529,11 @@ app.get("/setup", async (c) => {
        <h1 style="margin-top:14px">Set up your store</h1>
        <p>Create the admin account and name your store. Email and payment
        gateways are configured next, inside the admin panel.</p>
+       ${gate.tokenRequired
+         ? '<p class="muted">This instance requires the setup token you set as the SETUP_TOKEN secret when deploying.</p>'
+         : '<p class="muted"><strong>Complete setup now:</strong> without a SETUP_TOKEN secret, this wizard only stays open for 30 minutes after first deploy, so nobody else can claim the store.</p>'}
        <form id="f">
+         ${gate.tokenRequired ? '<label for="setupToken">Setup token</label><input id="setupToken" type="password" required autocomplete="off" placeholder="The SETUP_TOKEN secret from deploy">' : ""}
          <label for="storeName">Store name</label>
          <input id="storeName" required maxlength="80" placeholder="The Everyday Shelf">
          <label for="currency">Default currency</label>
@@ -353,6 +577,7 @@ app.get("/setup", async (c) => {
                email: document.getElementById('email').value,
                password: document.getElementById('password').value,
                confirmPassword: document.getElementById('confirmPassword').value,
+               setupToken: document.getElementById('setupToken')?.value ?? '',
              }),
              });
            } catch (networkError) {
@@ -402,11 +627,19 @@ app.post("/api/setup", async (c) => {
     email?: string;
     password?: string;
     confirmPassword?: string;
+    setupToken?: string;
   };
   try {
     body = await c.req.json();
   } catch {
     return c.json({ error: "Invalid request." }, 400);
+  }
+  const gate = await setupGate(
+    c.env,
+    String(body.setupToken ?? c.req.header("x-setup-token") ?? ""),
+  );
+  if (!gate.open) {
+    return c.json({ error: gate.reason }, 403);
   }
   const storeName = (body.storeName ?? "").trim();
   const email = (body.email ?? "").trim().toLowerCase();
@@ -441,7 +674,8 @@ app.post("/api/setup", async (c) => {
   const passwordHash = await hashPassword(password, saltHex);
   const adminId = crypto.randomUUID();
 
-  await c.env.DB.batch([
+  try {
+    await c.env.DB.batch([
     c.env.DB.prepare(
       "INSERT INTO admin_users (id, email, password_hash, password_salt) VALUES (?, ?, ?, ?)",
     ).bind(adminId, email, passwordHash, saltHex),
@@ -451,8 +685,12 @@ app.post("/api/setup", async (c) => {
     c.env.DB.prepare(
       "INSERT INTO audit_log (id, actor, action, detail) VALUES (?, ?, 'setup_completed', ?)",
     ).bind(crypto.randomUUID(), email, storeName),
-  ]);
-
+    ]);
+  } catch {
+    // Singleton unique index: a concurrent setup won the race.
+    return c.json({ error: "Setup is already complete." }, 409);
+  }
+  await kvMirrorSet(c.env, KV_MIRROR_KEYS.setupDone, "1");
   return c.json({ ok: true });
 });
 
@@ -519,8 +757,24 @@ export default {
         } else {
           message.ack();
         }
-      } catch {
-        message.retry({ delaySeconds: 120 });
+      } catch (err) {
+        // Poison messages must not vanish into the DLQ silently:
+        // log structured + error_log on the final attempt. (DLQ
+        // depth itself is only visible in the Cloudflare dashboard;
+        // the Worker has no DLQ consumer binding — see Ops panel.)
+        if (message.attempts >= 5) {
+          await logError(
+            env,
+            err,
+            `/queue/${message.body.type ?? "email"}`,
+            "QUEUE",
+            500,
+            message.id,
+          ).catch(() => undefined);
+          message.ack();
+        } else {
+          message.retry({ delaySeconds: 120 });
+        }
       }
     }
   },
@@ -530,10 +784,13 @@ export default {
   // the site_url setting), prune expired sessions, purge analytics
   // events past the retention setting (0 days = keep forever).
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    const cronStarted = Date.now();
+    let cronStatus = "ok";
     try {
       const stuck = await env.DB.prepare(
         `SELECT id FROM email_outbox
-         WHERE status = 'queued' AND created_at < datetime('now', '-10 minutes')
+         WHERE (status = 'queued' AND created_at < datetime('now', '-10 minutes'))
+            OR (status = 'sending' AND (claimed_at IS NULL OR claimed_at < datetime('now', '-10 minutes')))
          LIMIT 50`,
       ).all<{ id: string }>();
       for (const row of stuck.results) {
@@ -595,10 +852,36 @@ export default {
       await runLeadSequences(env, "").catch(() => undefined);
       await runAnalyticsRollup(env).catch(() => undefined);
       await runWatermarkSweep(env).catch(() => undefined);
+      // Discount/inventory reservation expiry (also swept lazily on
+      // quote): release limited-promotion slots and tracked stock
+      // held by orders that never paid within the 30-minute TTL.
+      await expirePromotionReservations(env).catch(() => undefined);
+      await expireStockReservations(env).catch(() => undefined);
       // Update check: KV-cached, so this hits GitHub at most daily.
       await checkForUpdate(env).catch(() => undefined);
-    } catch {
+    } catch (err) {
+      cronStatus = "error";
+      await logError(env, err, "/cron", "CRON").catch(() => undefined);
       // Cron failures must not crash the Worker; next run retries.
     }
+    // Heartbeat for Admin -> Ops (stale heartbeat = cron broken).
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO settings (key, value) VALUES ('cron_last_run_at', datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value = datetime('now'), updated_at = datetime('now')`,
+      ),
+      env.DB.prepare(
+        `INSERT INTO settings (key, value) VALUES ('cron_last_status', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+      ).bind(cronStatus),
+    ]).catch(() => undefined);
+    console.log(
+      JSON.stringify({
+        level: cronStatus === "ok" ? "info" : "error",
+        event: "cron",
+        status: cronStatus,
+        duration_ms: Date.now() - cronStarted,
+      }),
+    );
   },
 };

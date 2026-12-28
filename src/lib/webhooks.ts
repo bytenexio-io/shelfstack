@@ -31,11 +31,12 @@ export async function logWebhook(
   processed: boolean,
   payload: string,
   error = "",
+  dedupeKey = "",
 ): Promise<string> {
   const id = crypto.randomUUID();
   await env.DB.prepare(
-    `INSERT INTO webhook_log (id, gateway, event_type, external_id, verified, processed, payload_json, error)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO webhook_log (id, gateway, event_type, external_id, verified, processed, payload_json, error, dedupe_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       id,
@@ -46,9 +47,69 @@ export async function logWebhook(
       processed ? 1 : 0,
       payload.slice(0, 8000),
       error.slice(0, 500),
+      dedupeKey,
     )
     .run();
   return id;
+}
+
+// Stable per-event dedupe key for verified deliveries (webhook inbox
+// uniqueness, migration 0012). Empty when the payload carries no
+// event id we trust; those deliveries rely on completeOrder's CAS +
+// payment uniqueness instead.
+export function webhookDedupeKey(
+  gateway: string,
+  headers: Headers,
+  raw: string,
+): string {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (gateway === "stripe" || gateway === "paypal") {
+      return parsed.id ? `${gateway}:${String(parsed.id)}` : "";
+    }
+    if (gateway === "razorpay") {
+      const eventId = headers.get("x-razorpay-event-id") ?? "";
+      if (eventId) return `razorpay:${eventId}`;
+      const entity = (
+        parsed.payload as
+          | { payment?: { entity?: { id?: string } } }
+          | undefined
+      )?.payment?.entity;
+      return entity?.id
+        ? `razorpay:${String(parsed.event ?? "")}:${entity.id}`
+        : "";
+    }
+    if (gateway === "phonepe") {
+      if (typeof parsed.response === "string") {
+        const decoded = JSON.parse(base64DecodeUtf8(parsed.response)) as {
+          code?: string;
+          data?: { transactionId?: string; merchantTransactionId?: string };
+        };
+        const txn = decoded.data?.transactionId ?? "";
+        return txn ? `phonepe:${decoded.code ?? ""}:${txn}` : "";
+      }
+      const inner = (parsed.payload ?? {}) as Record<string, unknown>;
+      const ref = String(inner.merchantOrderId ?? inner.orderId ?? "");
+      return ref ? `phonepe:${String(parsed.event ?? "")}:${ref}` : "";
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+export async function webhookAlreadySeen(
+  env: Env,
+  dedupeKey: string,
+): Promise<boolean> {
+  if (!dedupeKey) return false;
+  const row = await env.DB.prepare(
+    "SELECT id FROM webhook_log WHERE dedupe_key = ?",
+  )
+    .bind(dedupeKey)
+    .first<{ id: string }>()
+    .catch(() => null);
+  return Boolean(row);
 }
 
 export interface WebhookOutcome {
@@ -68,7 +129,13 @@ export async function processWebhookPayload(
   if (gateway === "paypal") {
     let event: {
       event_type?: string;
-      resource?: { id?: string; custom_id?: string; status?: string };
+      resource?: {
+        id?: string;
+        custom_id?: string;
+        status?: string;
+        amount?: { currency_code?: string; value?: string };
+        supplementary_data?: { related_ids?: { order_id?: string } };
+      };
     } = {};
     try {
       event = JSON.parse(raw);
@@ -80,15 +147,29 @@ export async function processWebhookPayload(
     if (event.event_type === "PAYMENT.CAPTURE.COMPLETED") {
       const orderId = event.resource?.custom_id ?? "";
       if (orderId) {
-        const { order } = await completeOrder(
+        const amount = event.resource?.amount;
+        const { order, mismatch } = await completeOrder(
           env,
           orderId,
           "paypal",
           event.resource?.id ?? "",
           origin,
+          {},
+          {
+            amountMinor:
+              amount?.value !== undefined &&
+              Number.isFinite(Number(amount.value))
+                ? Math.round(Number(amount.value) * 100)
+                : null,
+            currency: (amount?.currency_code ?? "").toUpperCase(),
+            gatewayOrderId:
+              event.resource?.supplementary_data?.related_ids?.order_id ?? "",
+            orderReference: orderId,
+          },
         );
-        processed = Boolean(order);
+        processed = Boolean(order) && !mismatch;
         if (!order) error = `Order ${orderId} not found`;
+        else if (mismatch) error = mismatch;
       } else {
         error = "No order id (custom_id) in payload";
       }
@@ -108,7 +189,14 @@ export async function processWebhookPayload(
       event?: string;
       payload?: {
         payment?: {
-          entity?: { id?: string; order_id?: string; notes?: { order_id?: string } };
+          entity?: {
+            id?: string;
+            order_id?: string;
+            amount?: number;
+            currency?: string;
+            status?: string;
+            notes?: { order_id?: string };
+          };
         };
       };
     } = {};
@@ -131,15 +219,24 @@ export async function processWebhookPayload(
         orderId = row?.id ?? "";
       }
       if (orderId) {
-        const { order } = await completeOrder(
+        const { order, mismatch } = await completeOrder(
           env,
           orderId,
           "razorpay",
           entity?.id ?? "",
           origin,
+          {},
+          {
+            amountMinor:
+              typeof entity?.amount === "number" ? entity.amount : null,
+            currency: (entity?.currency ?? "").toUpperCase(),
+            gatewayOrderId: entity?.order_id ?? "",
+            orderReference: entity?.notes?.order_id ?? orderId,
+          },
         );
-        processed = Boolean(order);
+        processed = Boolean(order) && !mismatch;
         if (!order) error = `Order ${orderId} not found`;
+        else if (mismatch) error = mismatch;
       } else {
         error = "No matching order for payment";
       }
@@ -197,12 +294,26 @@ export async function processWebhookPayload(
               paymentMethodId = info.paymentMethodId;
             }
           }
-          const { order } = await completeOrder(env, orderId, "stripe", paymentIntentId, origin, {
-            stripeCustomerId: customerId,
-            stripePaymentMethodId: paymentMethodId,
-          });
-          processed = Boolean(order);
+          const currency = String(obj.currency ?? "").toUpperCase();
+          const { order, mismatch } = await completeOrder(
+            env, orderId, "stripe", paymentIntentId, origin,
+            {
+              stripeCustomerId: customerId,
+              stripePaymentMethodId: paymentMethodId,
+            },
+            {
+              amountMinor:
+                typeof obj.amount_total === "number"
+                  ? fromStripeAmount(obj.amount_total, currency)
+                  : null,
+              currency,
+              gatewayOrderId: String(obj.id ?? ""),
+              orderReference: orderId,
+            },
+          );
+          processed = Boolean(order) && !mismatch;
           if (!order) error = `Order ${orderId} not found`;
+          else if (mismatch) error = mismatch;
         } else {
           processed = true; // unpaid/expired session: nothing to fulfil
         }
@@ -211,7 +322,14 @@ export async function processWebhookPayload(
         const orderId = metadata?.order_id ?? "";
         if (orderId) {
           const pm = obj.payment_method as string | { id?: string } | undefined;
-          const { order } = await completeOrder(
+          const currency = String(obj.currency ?? "").toUpperCase();
+          const received =
+            typeof obj.amount_received === "number"
+              ? obj.amount_received
+              : typeof obj.amount === "number"
+                ? obj.amount
+                : null;
+          const { order, mismatch } = await completeOrder(
             env,
             orderId,
             "stripe",
@@ -222,9 +340,16 @@ export async function processWebhookPayload(
               stripePaymentMethodId:
                 typeof pm === "string" ? pm : (pm?.id ?? ""),
             },
+            {
+              amountMinor:
+                received === null ? null : fromStripeAmount(received, currency),
+              currency,
+              orderReference: orderId,
+            },
           );
-          processed = Boolean(order);
+          processed = Boolean(order) && !mismatch;
           if (!order) error = `Order ${orderId} not found`;
+          else if (mismatch) error = mismatch;
         } else {
           processed = true;
         }
@@ -314,20 +439,25 @@ export async function processWebhookPayload(
             .first<{ id: string; total_minor: number }>();
           if (!row) {
             error = `Order ${merchantTxnId} not found`;
-          } else if (
-            typeof decoded.data?.amount === "number" &&
-            decoded.data.amount !== row.total_minor
-          ) {
-            error = `Amount mismatch: callback ${decoded.data.amount} vs order ${row.total_minor}`;
           } else {
-            const { order } = await completeOrder(
+            const { order, mismatch } = await completeOrder(
               env,
               row.id,
               "phonepe",
               externalId,
               origin,
+              {},
+              {
+                amountMinor:
+                  typeof decoded.data?.amount === "number"
+                    ? decoded.data.amount
+                    : null,
+                currency: "INR",
+                orderReference: merchantTxnId,
+              },
             );
-            processed = Boolean(order);
+            processed = Boolean(order) && !mismatch;
+            if (mismatch) error = mismatch;
           }
         } else {
           processed = true;
@@ -346,20 +476,22 @@ export async function processWebhookPayload(
               .first<{ id: string; total_minor: number }>();
             if (!row) {
               error = `Order ${merchantOrderId} not found`;
-            } else if (
-              status.amountMinor !== null &&
-              status.amountMinor !== row.total_minor
-            ) {
-              error = `Amount mismatch: status ${status.amountMinor} vs order ${row.total_minor}`;
             } else {
-              const { order } = await completeOrder(
+              const { order, mismatch } = await completeOrder(
                 env,
                 row.id,
                 "phonepe",
                 status.transactionId,
                 origin,
+                {},
+                {
+                  amountMinor: status.amountMinor,
+                  currency: "INR",
+                  orderReference: merchantOrderId,
+                },
               );
-              processed = Boolean(order);
+              processed = Boolean(order) && !mismatch;
+              if (mismatch) error = mismatch;
             }
           } else {
             error = `Status API says ${status.state}; not completing`;

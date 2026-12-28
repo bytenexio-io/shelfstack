@@ -75,6 +75,38 @@ export async function razorpayVerifyPaymentSignature(
   return timingSafeEqual(expected, signature);
 }
 
+// Server-side payment fetch: the checkout signature only proves the
+// payment belongs to a Razorpay order, not how much was paid. The
+// verify return binds amount/currency/order from this response.
+export async function razorpayFetchPayment(
+  env: Env,
+  paymentId: string,
+): Promise<{
+  status: string;
+  amountMinor: number | null;
+  currency: string;
+  gatewayOrderId: string;
+  orderReference: string;
+}> {
+  const s = await getSettings(env, RAZORPAY_SETTING_KEYS);
+  const { status, data } = await razorpayApi(
+    s,
+    "GET",
+    `/v1/payments/${encodeURIComponent(paymentId)}`,
+  );
+  if (status >= 300) {
+    throw new Error(`Razorpay payment fetch failed: ${razorpayError(data, status)}`);
+  }
+  const notes = data.notes as { order_id?: string } | undefined;
+  return {
+    status: String(data.status ?? ""),
+    amountMinor: typeof data.amount === "number" ? data.amount : null,
+    currency: String(data.currency ?? "").toUpperCase(),
+    gatewayOrderId: String(data.order_id ?? ""),
+    orderReference: notes?.order_id ?? "",
+  };
+}
+
 export async function razorpayVerifyWebhook(
   env: Env,
   rawBody: string,

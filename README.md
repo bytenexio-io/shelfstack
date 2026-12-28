@@ -40,12 +40,21 @@ speed & conversion + Milestone E editor, images, integrations &
 analytics + Increment F geo/PPP pricing & license keys +
 Increment G lead magnet funnel + Increment H PDF watermark &
 update notice + Increment I docs site, demo store, REST API &
-outbound webhooks (v0.10.0):
+outbound webhooks (v0.11.0):
 
+- Shopify-calibre admin (Cmd+K palette, dark mode, KPI dashboard
+  with period deltas, mobile bottom nav) and a creator-store
+  storefront — see `docs/UI-AUDIT-V2.md` for the design language
 - Digital products with signed, expiring download delivery (72h, 5 downloads)
 - Premium section-based product page (benefits, FAQ, guarantee, sticky buy bar)
 - Order bump at checkout, charged in the same payment
-- Coupons (percent / fixed, expiry, redemption caps), totals recomputed server-side
+- Discount engine (Admin → Promotions): automatic offers and codes,
+  spend tiers, payment-gateway offers, country/first-order conditions,
+  exclusive/stackable/best-of stacking, atomic total + per-email
+  limits, simulator with applied/rejected explanations, signed quotes.
+  Legacy coupons keep working as exclusive code rules
+- Light inventory (opt-in per product): SKU/GTIN, stock reservations
+  at checkout, low-stock alerts, sold-out product pages; no POS
 - Your own gateways: PayPal (Orders API, sandbox/live), Razorpay (UPI/cards),
   Stripe (hosted Checkout, saved card for one-click), PhonePe (INR, current
   OAuth checkout + legacy salt flow); signature-verified webhooks,
@@ -140,7 +149,7 @@ outbound webhooks (v0.10.0):
   announcement/PDP/sticky/checkout placements, expiry behaviour, and
   an optional sale price that reverts server-side when a fixed timer
   ends. No timer exists until you create one
-- Speed: edge caching (Cache API + stale-while-revalidate + ETag/304)
+- Speed: edge caching (Cache API + stale-while-revalidate; versioned immutable CSS asset)
   for home/PDP/policy/sitemap/robots with version-bump invalidation,
   KV catalog cache, immutable media caching, preconnect only for
   configured pixel/gateway domains, deferred gateway scripts, inline
@@ -240,7 +249,32 @@ outbound webhooks (v0.10.0):
   status/HTTP code/attempts, replay and test ping. Payloads never
   contain secrets, gateway payment IDs or license keys
 
-Roadmap: Gmail API OAuth, affiliates.
+Roadmap: see `docs/ROADMAP.md` (blueprint status, next/later).
+
+## Releasing (maintainers)
+
+The admin update notice compares the running version against the
+latest GitHub **release** of the configured repo, so releases must be
+tagged — a push to `main` alone never triggers the banner. For the
+first release (and every release after):
+
+1. Bump the version in `package.json` **and** `FALLBACK_APP_VERSION`
+   in `src/lib/updates.ts` (keep them identical; `wrangler.jsonc` is
+   deliberately not versioned so fork syncs stay conflict-free).
+2. Add the `CHANGELOG.md` entry.
+3. Verify: `npm run typecheck`, fresh migrations, `npm run smoke`,
+   `npm run secret-scan`, `npm run check-docs`.
+4. Push to `main`, then create the release, e.g.
+   `gh release create v0.13.0 --title "Shelfstack v0.13.0" --notes-file <changelog excerpt>`
+   (tag format `vX.Y.Z`, matching `package.json`).
+5. Deployed stores see the banner within a day (or via Settings →
+   Updates → Check now) and update by syncing their fork.
+
+First-run safety: set a `SETUP_TOKEN` secret before sharing a fresh
+deployment URL, or finish setup within 30 minutes of first boot —
+see `docs/DEPLOYMENT.md`. Public `/api/health` is shallow
+(ok/version) for uptime checks; detailed health needs admin auth or
+`HEALTH_TOKEN`.
 
 ## Architecture
 

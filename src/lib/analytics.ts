@@ -133,7 +133,7 @@ export async function analyticsReport(
     `SELECT date(COALESCE(paid_at, created_at)) AS day, currency,
        COUNT(*) AS orders, COALESCE(SUM(total_minor),0) AS revenue
      FROM orders
-     WHERE status = 'paid' AND COALESCE(paid_at, created_at) >= ?
+     WHERE status = 'paid' AND gateway != 'test' AND COALESCE(paid_at, created_at) >= ?
        AND COALESCE(paid_at, created_at) <= ?
      GROUP BY day, currency ORDER BY day LIMIT 400`,
   )
@@ -157,8 +157,8 @@ export async function analyticsReport(
        utm_medium AS medium, utm_campaign AS campaign,
        SUM(CASE WHEN event_type IN ('page_view','view_product') THEN 1 ELSE 0 END) AS views,
        SUM(CASE WHEN event_type = 'checkout_start' THEN 1 ELSE 0 END) AS checkouts,
-       SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS purchases,
-       COALESCE(SUM(CASE WHEN event_type = 'purchase' THEN value_minor ELSE 0 END),0) AS revenue,
+       SUM(CASE WHEN event_type = 'purchase' AND meta_json NOT LIKE '%"gateway":"test"%' THEN 1 ELSE 0 END) AS purchases,
+       COALESCE(SUM(CASE WHEN event_type = 'purchase' AND meta_json NOT LIKE '%"gateway":"test"%' THEN value_minor ELSE 0 END),0) AS revenue,
        MAX(currency) AS currency
      FROM events
      WHERE created_at >= ? AND created_at <= ?
@@ -198,7 +198,7 @@ export async function analyticsReport(
 
   const totalsRow = await env.DB.prepare(
     `SELECT COUNT(*) AS orders, COALESCE(SUM(total_minor),0) AS revenue
-     FROM orders WHERE status = 'paid' AND currency = ?
+     FROM orders WHERE status = 'paid' AND gateway != 'test' AND currency = ?
        AND COALESCE(paid_at, created_at) >= ? AND COALESCE(paid_at, created_at) <= ?`,
   )
     .bind(chartCurrency, fromTs, toTs)
@@ -297,7 +297,7 @@ export async function analyticsCsv(env: Env, range: DateRange): Promise<string> 
     `SELECT date(COALESCE(paid_at, created_at)) AS day, currency,
        COUNT(*) AS orders, COALESCE(SUM(total_minor),0) AS revenue
      FROM orders
-     WHERE status = 'paid' AND COALESCE(paid_at, created_at) >= ?
+     WHERE status = 'paid' AND gateway != 'test' AND COALESCE(paid_at, created_at) >= ?
        AND COALESCE(paid_at, created_at) <= ?
      GROUP BY day, currency ORDER BY day LIMIT 1000`,
   )

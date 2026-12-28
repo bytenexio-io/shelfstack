@@ -20,6 +20,7 @@ import { authenticateApiKey } from "../lib/api_keys";
 import { rateLimit } from "../lib/security";
 import { bumpCacheVersion } from "../lib/customize";
 import { audit } from "../lib/security";
+import { syncCouponPromotion } from "../lib/promotions";
 
 export const apiV1 = new Hono<AppEnv>();
 
@@ -474,6 +475,7 @@ apiV1.post("/api/v1/coupons", async (c) => {
       expiresAt,
     )
     .run();
+  await syncCouponPromotion(c.env, id).catch(() => undefined);
   await audit(c.env, c.get("admin")?.email ?? "api", "api_coupon_created", code);
   const row = await c.env.DB.prepare("SELECT * FROM coupons WHERE id = ?")
     .bind(id)

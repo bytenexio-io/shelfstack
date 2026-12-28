@@ -50,6 +50,10 @@
 // (subscription + test ping to a local capture server, signature
 // verified, order.created/paid delivery, dedupe, replay, retry row on
 // a failing endpoint), backup excludes API keys/webhook secrets.
+// v0.13.0: discount engine (tiers, gateway/instrument, country,
+// first-order, stacking x3, atomic limits, simulator, signed quote,
+// coupon compat) + light inventory (GTIN, reserve/commit, oversell,
+// backorder, low-stock, sold-out PDP).
 // Milestone A: policy pages + footer links + admin edit, terms acceptance
 // (rejection + recorded version/hash), cookie-consent gating (banner
 // markup, pixel loader, server event drop), tax math both modes with exact
@@ -154,10 +158,18 @@ function totpCode(secretBase32, offsetSteps = 0) {
   return String(binary % 1000000).padStart(6, "0");
 }
 
-// Health + setup
+// Health + setup. Public health is shallow (ok + version only);
+// setup state is detected via /setup redirect, detail needs auth.
 const health = await (await req("/api/health", { auth: false })).json();
-check("health endpoint", health.ok === true, JSON.stringify(health.checks));
-if (!health.setupDone) {
+check("health endpoint shallow: ok + version, no config disclosure",
+  health.ok === true && health.version === "0.13.0" &&
+  !("checks" in health) && !("configured" in health) &&
+  !("setupDone" in health), JSON.stringify(health));
+const healthDetailAnon = await req("/api/health?detail=1", { auth: false });
+check("detailed health requires admin auth", healthDetailAnon.status === 401);
+const setupProbe = await req("/setup", { auth: false });
+await setupProbe.text();
+if (setupProbe.status === 200) {
   const bad = await req("/api/setup", {
     auth: false, method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ storeName: "Smoke Store", email: "bad", password: "short" }),
@@ -260,10 +272,10 @@ check("security headers present (nosniff, frame, referrer, permissions)",
   homeRes.headers.get("x-frame-options") === "DENY" &&
   (homeRes.headers.get("referrer-policy") ?? "").length > 0 &&
   (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
-const health2 = await (await req("/api/health", { auth: false })).json();
-check("extended health: migration level + configured summary, no secrets",
-  health2.ok === true && String(health2.migrationLevel).includes("0011") &&
-  health2.version === "0.10.0" &&
+const health2 = await (await req("/api/health?detail=1")).json();
+check("extended health (admin): migration level + configured summary, no secrets",
+  health2.ok === true && String(health2.migrationLevel).includes("0013") &&
+  health2.version === "0.13.0" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -344,12 +356,19 @@ check("consent banner present with accept/decline, pixel gated behind consent",
   home.includes('id="shelfstack-consent"') && home.includes("shelfstack-consent-accept") &&
   home.includes("shelfstack-consent-decline") && home.includes("__shelfstackPixel") &&
   home.includes("if (consentAccepted()) loadPixel();"));
+const cssAssetPath = home.match(/href="(\/assets\/shelfstack\.css\?v=[^"]+)"/)?.[1] ?? "";
+const cssAssetRes = cssAssetPath ? await req(cssAssetPath, { auth: false }) : null;
+const cssAsset = cssAssetRes ? await cssAssetRes.text() : "";
 check("accessibility: skip link, main landmark, focus-visible styles",
-  home.includes('class="skip-link"') && home.includes('id="main"') && home.includes(":focus-visible"));
+  home.includes('class="skip-link"') && home.includes('id="main"') && cssAsset.includes(":focus-visible"));
+check("versioned stylesheet asset: immutable cache + design tokens",
+  cssAssetRes?.status === 200 &&
+  (cssAssetRes.headers.get("cache-control") ?? "").includes("immutable") &&
+  cssAsset.includes("--paper:#FAF7F0") && cssAsset.includes(".admin-bottom-nav"));
 const pdpRes = await req(`/p/cookbook-${runId}?ref=smoke-reel`, { auth: false });
 const pdp = await pdpRes.text();
 check("PDP renders price, sale, benefits, FAQ, guarantee",
-  pdpRes.status === 200 && pdp.includes("$14.99") && pdp.includes("SAVE 25%") &&
+  pdpRes.status === 200 && pdp.includes("$14.99") && pdp.includes("Save 25%") &&
   pdp.includes("Easy recipes") && pdp.includes("Format?") && pdp.includes("money-back"));
 check("PDP uses product image alt text",
   pdp.includes('alt="Cover of the smoke cookbook with a bowl of soup"'));
@@ -522,7 +541,7 @@ check("repeat completion is idempotent", completeAgain.status === 302);
 // Admin: order detail, analytics attribution, dashboard
 const orderPage = await (await req(`/admin/orders/${create.orderId}`)).text();
 check("order detail shows paid, bump item, email outbox",
-  orderPage.includes("paid") && orderPage.includes("bump") && orderPage.includes("Emails"));
+  orderPage.includes("Paid") && orderPage.includes("bump") && orderPage.includes("Emails"));
 check("order records terms acceptance (version+hash), tax and consent",
   orderPage.includes("Terms: accepted") && orderPage.includes("policy v1") &&
   orderPage.includes("hash ") && orderPage.includes("GST (10%, included in prices)") &&
@@ -576,7 +595,7 @@ check("unsubscribe POST confirms", unsubPost.status === 200 && (await unsubPost.
 await req(`/admin/orders/${create.orderId}/resend`, { method: "POST" });
 const orderAfterUnsub = await (await req(`/admin/orders/${create.orderId}`)).text();
 check("suppression integration: email to unsubscribed address is suppressed",
-  orderAfterUnsub.includes("suppressed"));
+  orderAfterUnsub.includes("Suppressed"));
 
 // Anonymisation: scrubbed everywhere, totals retained
 const anon = await req(`/admin/customers/${custMatch[1]}/anonymise`, { method: "POST" });
@@ -632,10 +651,10 @@ check("webhook log shows unverified razorpay webhook as not replayable",
 
 // Verified webhook + replay (success and failed), idempotent
 await saveSettingsPartial({ razorpay_webhook_secret: "smoke-webhook-secret" });
-async function razorpayWebhook(orderId, paymentId) {
+async function razorpayWebhook(orderId, paymentId, amount = 2068, currency = "USD") {
   const payload = JSON.stringify({
     event: "payment.captured",
-    payload: { payment: { entity: { id: paymentId, order_id: "order_smoke", notes: { order_id: orderId } } } },
+    payload: { payment: { entity: { id: paymentId, order_id: "order_smoke", amount, currency, status: "captured", notes: { order_id: orderId } } } },
   });
   const signature = createHmac("sha256", "smoke-webhook-secret").update(payload).digest("hex");
   return req("/webhooks/razorpay", {
@@ -947,7 +966,7 @@ const ordersAfterAccept = await (await req("/admin/orders")).text();
 const childOrderId = ordersAfterAccept.match(/\/admin\/orders\/([0-9a-f-]{36})/)?.[1] ?? "";
 const childPage = await (await req(`/admin/orders/${childOrderId}`)).text();
 check("upsell child order is paid, linked to parent, delivery email queued",
-  childPage.includes("paid") && childPage.includes("Funnel add-on (upsell)") &&
+  childPage.includes("Paid") && childPage.includes("Funnel add-on (upsell)") &&
   childPage.includes("parent order") && childPage.includes("Emails"));
 const funnelPage2 = await (await req(afterAccept1, { auth: false })).text();
 check("after upsell accept, second upsell shows (downsell skipped)",
@@ -1036,10 +1055,13 @@ check("bundle thank-you delivers own + included files",
   bundleThankYou.includes(`bundle-${runId}.txt`) &&
   bundleThankYou.includes(`bundle-a-${runId}.txt`) &&
   bundleThankYou.includes(`bundle-b-${runId}.txt`));
-const compDl = bundleThankYou.match(new RegExp(`href="(?:https?://[^"]+)?(/download/[a-f0-9]+)"[^>]*>⬇ Download bundle-a-${runId}\\.txt`));
+const compDl = [...bundleThankYou.matchAll(/<a[^>]*href="(?:https?:\/\/[^"]+)?(\/download\/[a-f0-9]+)"[^>]*>([\s\S]*?)<\/a>/g)]
+  .find((m) => m[2].includes(`Download bundle-a-${runId}.txt`));
 const compDlRes = compDl ? await req(compDl[1], { auth: false }) : null;
+const compDlBody = compDlRes ? await compDlRes.text() : "";
 check("included product file downloads with correct content",
-  compDlRes?.status === 200 && (await compDlRes.text()) === "BUNDLE PART A CONTENT");
+  compDlRes?.status === 200 && compDlBody === "BUNDLE PART A CONTENT",
+  `href ${compDl?.[1] ?? "none"} status ${compDlRes?.status} body ${JSON.stringify(compDlBody.slice(0, 60))}`);
 const nestedBundle = await createProduct({
   title: `Nested Bundle ${runId}`, slug: `nested-${runId}`,
   description: "Should be rejected.", price: "29.99", currency: "USD", status: "active",
@@ -1078,7 +1100,7 @@ const fullRefund = await req(`/admin/orders/${refundBuy.create.orderId}/refund`,
 });
 const orderAfterFull = await (await req(`/admin/orders/${refundBuy.create.orderId}`)).text();
 check("full refund flips order to refunded",
-  fullRefund.status === 302 && orderAfterFull.includes("refunded") &&
+  fullRefund.status === 302 && orderAfterFull.includes("Refunded") &&
   orderAfterFull.includes("$9.99"));
 const dlAfterFull = await req(refundDl, { auth: false });
 check("download revoked after full refund", dlAfterFull.status === 403);
@@ -1245,7 +1267,7 @@ check("stripe/phonepe secrets are masked in settings API",
   !maskedGateways.phonepe_salt_key.includes("smoke-salt") &&
   !maskedGateways.phonepe_client_secret.includes("smoke-client") &&
   maskedGateways.stripe_enabled === "1" && maskedGateways.phonepe_enabled === "1");
-const healthGateways = await (await req("/api/health", { auth: false })).json();
+const healthGateways = await (await req("/api/health?detail=1")).json();
 check("health reports stripe + phonepe configured",
   healthGateways.configured.payments.stripe === true &&
   healthGateways.configured.payments.phonepe === true);
@@ -1260,15 +1282,22 @@ check("INR checkout offers PhonePe", checkoutInr.includes("PhonePe"));
 
 // Stripe webhook signature verification with a fake secret: valid,
 // forged and stale deliveries against a pending order.
-const stripePending = await unpaidCheckout(`cookbook-${runId}`, "stripe-buyer@example.com");
+const stripePending = await (await req("/api/__test/gateway-helpers", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ action: "pending-order", payload: {
+    slug: `cookbook-${runId}`, email: "stripe-buyer@example.com", gateway: "stripe",
+  } }),
+})).json();
 function stripeSigned(payload, secret, timestamp) {
   const sig = createHmac("sha256", secret).update(`${timestamp}.${payload}`).digest("hex");
   return `t=${timestamp},v1=${sig}`;
 }
 const stripePayload = JSON.stringify({
   type: "checkout.session.completed",
+  id: "evt_smoke_stripe_1",
   data: { object: {
     id: "cs_smoke_fake", payment_status: "paid",
+    amount_total: 1499, currency: "usd",
     client_reference_id: stripePending.orderId,
     metadata: { order_id: stripePending.orderId },
     customer: "cus_smoke_fake",
@@ -1299,11 +1328,16 @@ const stripeHook = await req("/webhooks/stripe", {
 check("valid stripe webhook accepted", stripeHook.status === 200);
 const stripeOrderPage = await (await req(`/admin/orders/${stripePending.orderId}`)).text();
 check("stripe webhook completes order and saves card reference",
-  stripeOrderPage.includes("paid") && stripeOrderPage.includes("stripe") &&
+  stripeOrderPage.includes("Paid") && stripeOrderPage.includes("stripe") &&
   stripeOrderPage.includes("Saved card on file"));
 
 // PhonePe v1 checksum construction + signed callback completion.
-const phonepePending = await unpaidCheckout(`inr-${runId}`, "phonepe-buyer@example.com");
+const phonepePending = await (await req("/api/__test/gateway-helpers", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ action: "pending-order", payload: {
+    slug: `inr-${runId}`, email: "phonepe-buyer@example.com", gateway: "phonepe",
+  } }),
+})).json();
 const phonepeOrderPage0 = await (await req(`/admin/orders/${phonepePending.orderId}`)).text();
 const phonepeOrderNumber = phonepeOrderPage0.match(/Order (SS-[A-Z0-9-]+)/)?.[1] ?? "";
 const checksumProbe = await (await req("/api/__test/gateway-helpers", {
@@ -1349,7 +1383,7 @@ const phonepeHook = await req("/webhooks/phonepe", {
 check("valid phonepe callback accepted", phonepeHook.status === 200, `order ${phonepeOrderNumber}`);
 const phonepeOrderPage = await (await req(`/admin/orders/${phonepePending.orderId}`)).text();
 check("phonepe callback completes the INR order",
-  phonepeOrderPage.includes("paid") && phonepeOrderPage.includes("phonepe"));
+  phonepeOrderPage.includes("Paid") && phonepeOrderPage.includes("phonepe"));
 
 // Backup still secret-free with new gateway credentials saved.
 const backup2Text = await (await req("/admin/data/export.json")).text();
@@ -1644,8 +1678,8 @@ const pdpCd = await (await fetch(`${base}/p/design-${runId}`)).text();
 check("fixed countdown markup: mode, ends-at, placements, accessible timer",
   pdpCd.includes("data-countdown") && pdpCd.includes('data-mode="fixed"') &&
   /data-ends-at="\d{13}"/.test(pdpCd) &&
-  pdpCd.includes('data-placement="pdp"') && pdpCd.includes('data-placement="sticky"') &&
-  pdpCd.includes('data-placement="announcement"') &&
+  pdpCd.includes('data-placement="pdp"') &&
+  (pdpCd.match(/data-placement=/g) ?? []).length === 1 &&
   pdpCd.includes('aria-live="off"') && pdpCd.includes(`Offer ends soon ${runId}`));
 check("countdown sale price is the displayed price (base struck through)",
   pdpCd.includes("$12.00") && pdpCd.includes('<span class="compare">$20.00</span>'));
@@ -1731,15 +1765,16 @@ check("second PDP request served from edge cache",
 const cache304 = await fetch(`${base}/p/design-${runId}`, {
   headers: { "if-none-match": pdpEtag },
 });
-check("PDP If-None-Match returns 304", cache304.status === 304);
+check("PDP If-None-Match never 304 (CSP nonce pairing bug)",
+  cache304.status === 200 && (await cache304.text()).includes("/assets/shelfstack.css?v="));
 const homeCache = await fetch(`${base}/`);
 await homeCache.text();
 const home304 = await fetch(`${base}/`, {
   headers: { "if-none-match": homeCache.headers.get("etag") ?? "" },
 });
-check("home cached with ETag/304",
+check("home cached with ETag; revalidation never 304",
   (homeCache.headers.get("cache-control") ?? "").includes("public") &&
-  home304.status === 304);
+  home304.status === 200);
 const policyCache = await fetch(`${base}/policies/privacy`);
 await policyCache.text();
 check("policy page cached + themed",
@@ -1781,7 +1816,7 @@ check("sitemap lists home, products, policies with lastmod",
 const sitemap304 = await fetch(`${base}/sitemap.xml`, {
   headers: { "if-none-match": sitemapRes.headers.get("etag") ?? "" },
 });
-check("sitemap ETag/304", sitemap304.status === 304);
+check("sitemap revalidation never 304", sitemap304.status === 200);
 const robots = await (await fetch(`${base}/robots.txt`)).text();
 check("robots.txt disallows admin/api and points at sitemap",
   robots.includes("Disallow: /admin") && robots.includes("Disallow: /api/") &&
@@ -1794,8 +1829,8 @@ check("custom robots.txt served with sitemap line appended",
 await saveTheme({ robots_txt: "", aggregate_rating_enabled: "1", custom_js_ack: "1" });
 
 // Reorder link from the delivery email (via customer export).
-const customersHtml = await (await req("/admin/customers")).text();
-const custRow = customersHtml.split("<tr>").find((r) => r.includes("d-buyer@example.com")) ?? "";
+const customersHtml = await (await req("/admin/customers?q=d-buyer@example.com")).text();
+const custRow = customersHtml.split("<tr>").find((r) => r.includes("<strong>d-buyer@example.com</strong>")) ?? "";
 const dCustId = custRow.match(/\/admin\/customers\/([0-9a-f-]{36})\/export/)?.[1] ?? "";
 const dExport = await (await req(`/admin/customers/${dCustId}/export`)).json();
 const reorderMatch = JSON.stringify(dExport.emails_sent)
@@ -1805,7 +1840,7 @@ const reorderRes = await fetch(`${base}${reorderMatch[0]}`, { redirect: "manual"
 const reorderLoc = reorderRes.headers.get("location") ?? "";
 check("reorder link redirects to prefilled checkout",
   reorderRes.status === 302 && reorderLoc.includes(`/checkout/design-${runId}`) &&
-  reorderLoc.includes("reorder="));
+  reorderLoc.includes("reorder="), `status ${reorderRes.status} loc ${reorderLoc}`);
 const reorderCheckout = await (await fetch(`${base}${reorderLoc}`)).text();
 check("reorder checkout prefills buyer email",
   reorderCheckout.includes('value="d-buyer@example.com"') &&
@@ -2196,10 +2231,11 @@ const eComplete = await req("/api/checkout/test-complete", {
 });
 const eThankYouPath = eComplete.headers.get("location") ?? "";
 const eThankYou = await (await req(eThankYouPath, { auth: false })).text();
-check("thank-you fires purchase event with transaction_id/items + advanced-matching hash",
+check("thank-you queues purchase event; no pixel/advanced-matching on sensitive page",
   eThankYou.includes("__shelfstackEvent('purchase'") &&
   eThankYou.includes("transaction_id") &&
-  eThankYou.includes("__shelfstackMetaEmailHash"));
+  !eThankYou.includes("__shelfstackMetaEmailHash") &&
+  !eThankYou.includes("GTM-FAKE123"));
 const integrationsPage = await (await req("/admin/integrations")).text();
 check("integration health panel shows configured + test_mode server events",
   integrationsPage.includes("Integration health") &&
@@ -3006,7 +3042,7 @@ async function freshDownloadPath(thankYouPath) {
 const settingsPageH = await (await req("/admin/settings")).text();
 check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
   settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
-  settingsPageH.includes("Shelfstack v0.10.0") &&
+  settingsPageH.includes("Shelfstack v0.13.0") &&
   settingsPageH.includes("shinchan1907/shelfstack") &&
   settingsPageH.includes("Workers Paid is recommended") &&
   settingsPageH.includes("Check for updates now"));
@@ -3204,10 +3240,10 @@ check("backup re-import preserves pdf_watermark_enabled",
 
 // ---------- Update notice ----------
 const healthH = await (await req("/api/health", { auth: false })).json();
-check("health reports current version 0.10.0", healthH.version === "0.10.0");
+check("health reports current version 0.13.0", healthH.version === "0.13.0");
 const adminHomeH = await (await req("/admin")).text();
 check("admin footer shows current version",
-  adminHomeH.includes("Shelfstack v0.10.0") && adminHomeH.includes("Check for updates"));
+  adminHomeH.includes("Shelfstack v0.13.0") && adminHomeH.includes("Check for updates"));
 
 async function updateCheck(body) {
   const res = await req("/admin/api/updates/check", {
@@ -3250,8 +3286,8 @@ check("tags fallback picks highest semver tag, ignores junk",
 const newerRel = await updateCheck({
   testPayload: {
     release: {
-      tag_name: "v0.11.0", name: "Next increment",
-      html_url: "https://example.com/releases/v0.11.0",
+      tag_name: "v0.14.0", name: "Next increment",
+      html_url: "https://example.com/releases/v0.14.0",
       body: "Changelog notes",
     },
   },
@@ -3259,20 +3295,20 @@ const newerRel = await updateCheck({
 check("injected newer release reports update available",
   newerRel.json.update?.status === "ok" &&
   newerRel.json.update?.updateAvailable === true &&
-  newerRel.json.update?.latestVersion === "0.11.0" &&
-  newerRel.json.update?.currentVersion === "0.10.0");
+  newerRel.json.update?.latestVersion === "0.14.0" &&
+  newerRel.json.update?.currentVersion === "0.13.0");
 const bannerPage = await (await req("/admin")).text();
 check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
-  bannerPage.includes("Shelfstack 0.11.0 is available") &&
-  bannerPage.includes("https://example.com/releases/v0.11.0") &&
+  bannerPage.includes("Shelfstack 0.14.0 is available") &&
+  bannerPage.includes("https://example.com/releases/v0.14.0") &&
   bannerPage.includes("Sync fork") &&
   bannerPage.includes("/admin/updates/dismiss"));
-await postForm("/admin/updates/dismiss", { version: "0.11.0" });
+await postForm("/admin/updates/dismiss", { version: "0.14.0" });
 const dismissedPage = await (await req("/admin")).text();
 const settingsDismissed = await (await req("/admin/settings")).text();
 check("dismiss hides banner for that version; settings still shows it dismissed",
-  !dismissedPage.includes("Shelfstack 0.11.0 is available") &&
-  settingsDismissed.includes("0.11.0 is available") &&
+  !dismissedPage.includes("Shelfstack 0.14.0 is available") &&
+  settingsDismissed.includes("0.14.0 is available") &&
   settingsDismissed.includes("dismissed"));
 
 // Check failure: settings-only "could not check", no banner.
@@ -3304,7 +3340,7 @@ await saveSettingsPartial({ test_mode: "1", _checkbox_test_mode: "1" });
 
 // Leave update state clean: latest == current, no dismissal.
 await updateCheck({
-  testPayload: { release: { tag_name: "v0.10.0", html_url: "https://example.com/releases/v0.10.0" } },
+  testPayload: { release: { tag_name: "v0.13.0", html_url: "https://example.com/releases/v0.13.0" } },
 });
 await saveSettingsPartial({ update_dismissed_version: "" });
 const cleanAdmin = await (await req("/admin")).text();
@@ -3741,6 +3777,795 @@ const checkoutUi = await (await req(`/checkout/cookbook-${runId}`, { auth: false
 check("checkout steps + summary card",
   checkoutUi.includes("steps") && checkoutUi.includes("summary-card"));
 check("no emoji trust badges on PDP", !pdpUi.includes("🔒") && !pdpUi.includes("⚡"));
+
+// ---------- v0.11.0 UI/UX overhaul v2 ----------
+check("command palette markup: trigger, dialog, all pages + actions",
+  dashUi.includes("data-cmdk-open") && dashUi.includes("data-cmdk-input") &&
+  (dashUi.match(/data-cmdk-item/g) ?? []).length >= 28 &&
+  dashUi.includes("New product") && dashUi.includes("Log out"));
+check("admin shell: light sidebar brand, mode pill, bottom nav",
+  dashUi.includes("admin-bottom-nav") && dashUi.includes("mode-pill") &&
+  dashUi.includes("shelfstack") && dashUi.includes("data-theme-toggle"));
+const darkUi = await (await req("/admin", { auth: false, headers: { cookie: cookie + "; shelfstack_admin_theme=dark" } })).text();
+check("dark theme cookie server-rendered with theme-color",
+  darkUi.includes('data-theme="dark"') && darkUi.includes('content="#171410"'));
+const lightUi = await (await req("/admin", { auth: false, headers: { cookie: cookie + "; shelfstack_admin_theme=light" } })).text();
+check("light theme cookie server-rendered",
+  lightUi.includes('data-theme="light"') && lightUi.includes('content="#FAF7F0"'));
+const dash7 = await (await req("/admin?days=7")).text();
+check("dashboard KPI band with delta, sparkline, period switch",
+  dash7.includes("kpi-band") && dash7.includes("kpi-delta") &&
+  dash7.includes("sparkline") && dash7.includes("/admin?days=90") &&
+  dash7.includes("Net revenue") && dash7.includes("Average order value"));
+check("dashboard chart has previous-period legend",
+  dashUi.includes("chart-legend") && dashUi.includes("Previous 30 days"));
+const prodSearch = await (await req(`/admin/products?q=cookbook-${runId}`)).text();
+const editorId = prodSearch.match(/\/admin\/products\/([0-9a-f-]{36})/)?.[1] ?? "";
+check("products search filter finds the smoke product", editorId !== "");
+const prodNoMatch = await (await req("/admin/products?q=zzz-no-such-product")).text();
+check("products empty state on no match", prodNoMatch.includes("No products match"));
+const ordersPaid = await (await req("/admin/orders?status=paid")).text();
+check("orders status filter + pagination counts",
+  ordersPaid.includes("Showing") && ordersPaid.includes("table-cards"));
+const customersSearch = await (await req("/admin/customers?q=example")).text();
+check("customers search renders", customersSearch.includes("Search customers"));
+const editorUi = editorId ? await (await req(`/admin/products/${editorId}`)).text() : "";
+check("product editor rail: status seg, slug copy, SEO preview, adv sections",
+  editorUi.includes("editor-rail") && editorUi.includes("slug-field") &&
+  editorUi.includes("seo-preview") && editorUi.includes('class="adv"') &&
+  editorUi.includes("data-dirty-bar") && editorUi.includes('name="status"'));
+check("settings subnav covers all sections + secret status + danger zone",
+  ["#razorpay", "#stripe", "#phonepe", "#funnel", "#meta", "#turnstile", "#watermark", "#updates", "#danger"]
+    .every((a) => settingsUi.includes(a)) &&
+  settingsUi.includes("secret-status") && settingsUi.includes("data-secret-show"));
+check("home creator head + price pill + whole-card links",
+  homeUi.includes("creator-head") && homeUi.includes("price-pill") &&
+  homeUi.includes("product-card"));
+check("PDP mobile-first order, spec rows, closing CTA, sticky buy",
+  pdpUi.indexOf('<div class="pdp-mobile-head">') > -1 &&
+  pdpUi.indexOf('<div class="pdp-mobile-head">') < pdpUi.indexOf('<div class="pdp-media">') &&
+  pdpUi.includes("spec-rows") && pdpUi.includes("closing-cta") &&
+  pdpUi.includes("data-sticky-buy"));
+check("PDP countdown single in-page placement",
+  (pdpUi.match(/data-placement=/g) ?? []).length <= 1,
+  `placements ${(pdpUi.match(/data-placement=/g) ?? []).length}`);
+check("checkout server totals, payment cards, coupon, mobile summary",
+  checkoutUi.includes("data-total-due") && checkoutUi.includes("Total due") &&
+  !checkoutUi.includes("Calculating your total") &&
+  checkoutUi.includes("pay-methods") && checkoutUi.includes("coupon-box") &&
+  checkoutUi.includes("mobile-summary") && checkoutUi.includes("checkout-sticky-pay") &&
+  checkoutUi.includes('inputmode="email"'));
+const resendBad = await req("/thank-you/nope/resend?exp=1&sig=bad", { auth: false, method: "POST" });
+await resendBad.text();
+check("thank-you resend rejects bad signature", resendBad.status === 403);
+const cssBytes = cssAsset.length;
+const jsBytes = [...dashUi.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
+  .reduce((sum, m) => sum + m[1].length, 0);
+check("admin CSS budget", cssBytes > 0 && cssBytes < 85000, `css ${cssBytes} bytes`);
+check("admin inline JS budget", jsBytes > 0 && jsBytes < 34000, `js ${jsBytes} bytes`);
+const pdpCssBytes = cssAsset.length;
+check("PDP links versioned stylesheet (no inline base CSS)",
+  pdpUi.includes("/assets/shelfstack.css?v=") && !pdpUi.includes(".admin-bottom-nav{"));
+check("storefront CSS budget", pdpCssBytes > 0 && pdpCssBytes < 85000, `css ${pdpCssBytes} bytes`);
+const emojiRe = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+// Regression (27 Dec): unstyled PDP after admin save. Root cause was
+// ETag 304 revalidation pairing a fresh CSP nonce header with the
+// cached body (old nonce), blocking inline styles.
+await saveSettingsPartial({ store_name: "Smoke Store" });
+const pdpAfterSaveRes = await req(`/p/cookbook-${runId}`, { auth: false });
+const pdpAfterSave = await pdpAfterSaveRes.text();
+const pdpEtag2 = pdpAfterSaveRes.headers.get("etag") ?? "";
+check("PDP styled after admin save: stylesheet link + cache headers",
+  pdpAfterSaveRes.status === 200 &&
+  pdpAfterSave.includes("/assets/shelfstack.css?v=") &&
+  pdpAfterSave.includes("buy-box") &&
+  (pdpAfterSaveRes.headers.get("cache-control") ?? "").includes("public"));
+const pdpRevalRes = await req(`/p/cookbook-${runId}`, {
+  auth: false, headers: { "if-none-match": pdpEtag2 },
+});
+const pdpReval = await pdpRevalRes.text();
+const cspNonceMatch = (pdpRevalRes.headers.get("content-security-policy") ?? "")
+  .match(/style-src[^;]*'nonce-([^']+)'/);
+const styleNonces = [...pdpReval.matchAll(/<style nonce="([^"]+)"/g)].map((m) => m[1]);
+check("PDP revalidation never 304; style nonces match CSP nonce",
+  pdpRevalRes.status === 200 && pdpReval.length > 1000 &&
+  styleNonces.every((n) => n === cspNonceMatch?.[1]),
+  `status ${pdpRevalRes.status} etag ${pdpEtag2}`);
+const homeAfterSave = await (await req("/", { auth: false })).text();
+const checkoutAfterSave = await (await req(`/checkout/cookbook-${runId}`, { auth: false })).text();
+check("home + checkout styled after admin save",
+  homeAfterSave.includes("/assets/shelfstack.css?v=") &&
+  checkoutAfterSave.includes("/assets/shelfstack.css?v="));
+check("no emoji in key pages",
+  ![dashUi, settingsUi, homeUi, pdpUi, checkoutUi, editorUi].some((html) => emojiRe.test(html)));
+
+
+
+// ---------- v0.12.0 P0 hardening ----------
+// Fresh session so step-up checks start from a known auth age.
+await doLogin();
+
+async function pendingOrder(gateway, slug, email) {
+  return (await req("/api/__test/gateway-helpers", {
+    auth: false, method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "pending-order", payload: { slug, email, gateway } }),
+  })).json();
+}
+async function p0OrderPage(id) {
+  return (await req(`/admin/orders/${id}`)).text();
+}
+let hookSeq = 0;
+async function p0RazorpayHook(orderId, paymentId, amount, currency = "USD") {
+  const payload = JSON.stringify({
+    event: "payment.captured",
+    payload: { payment: { entity: {
+      id: paymentId, order_id: "order_smoke", amount, currency,
+      status: "captured", notes: { order_id: orderId },
+    } } },
+  });
+  const signature = createHmac("sha256", "smoke-webhook-secret").update(payload).digest("hex");
+  return req("/webhooks/razorpay", {
+    auth: false, method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-razorpay-signature": signature,
+      "x-razorpay-event-id": `evt_smoke_${runId}_${++hookSeq}`,
+    },
+    body: payload,
+  });
+}
+async function p0StripeHook(orderId, amount, currency = "usd") {
+  const payload = JSON.stringify({
+    type: "checkout.session.completed",
+    id: `evt_smoke_p0_${runId}_${++hookSeq}`,
+    data: { object: {
+      id: `cs_smoke_p0_${hookSeq}`, payment_status: "paid",
+      amount_total: amount, currency,
+      client_reference_id: orderId,
+      metadata: { order_id: orderId },
+      payment_intent: `pi_smoke_p0_${hookSeq}`,
+    } },
+  });
+  const now = Math.floor(Date.now() / 1000);
+  return req("/webhooks/stripe", {
+    auth: false, method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "stripe-signature": stripeSigned(payload, "whsec_smoke_fake_secret", now),
+    },
+    body: payload,
+  });
+}
+async function p0PhonepeHook(orderNumber, amount, txn) {
+  const callback = Buffer.from(JSON.stringify({
+    success: true, code: "PAYMENT_SUCCESS",
+    data: { merchantTransactionId: orderNumber, transactionId: txn, amount },
+  })).toString("base64");
+  const checksum = createHash("sha256")
+    .update(callback + "smoke-salt-key-value").digest("hex") + "###1";
+  return req("/webhooks/phonepe", {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/json", "x-verify": checksum },
+    body: JSON.stringify({ response: callback }),
+  });
+}
+
+// Cache: warm home + PDP, second hit is a zero-D1 cache HIT.
+await (await req("/", { auth: false })).text();
+const homeHit = await req("/", { auth: false });
+await homeHit.text();
+check("home cache HIT is zero-D1",
+  homeHit.headers.get("x-shelfstack-cache") === "HIT" &&
+  homeHit.headers.get("x-shelfstack-d1") === "0",
+  `${homeHit.headers.get("x-shelfstack-cache")}/${homeHit.headers.get("x-shelfstack-d1")}`);
+await (await req(`/p/cookbook-${runId}`, { auth: false })).text();
+const pdpHit = await req(`/p/cookbook-${runId}`, { auth: false });
+await pdpHit.text();
+check("PDP cache HIT is zero-D1",
+  pdpHit.headers.get("x-shelfstack-cache") === "HIT" &&
+  pdpHit.headers.get("x-shelfstack-d1") === "0",
+  `${pdpHit.headers.get("x-shelfstack-cache")}/${pdpHit.headers.get("x-shelfstack-d1")}`);
+check("responses carry a request id",
+  Boolean(homeHit.headers.get("x-request-id")));
+
+// Sensitive pages: custom code + GTM on storefront, OFF checkout /
+// thank-you / admin, with tightened CSP.
+await postForm("/admin/integrations", {
+  custom_code_enabled: "1", _checkbox_custom_code_enabled: "1",
+  custom_code_ack: "1",
+  custom_code_consent_category: "necessary",
+  custom_code_head: `<script>window.__ssHeadCode = 1;</script>`,
+});
+const homeSens = await (await req("/", { auth: false })).text();
+check("custom code + GTM present on storefront home",
+  homeSens.includes("__ssHeadCode") && homeSens.includes("GTM-FAKE123"));
+const checkoutSensRes = await req(`/checkout/cookbook-${runId}`, { auth: false });
+const checkoutSens = await checkoutSensRes.text();
+const checkoutCsp = checkoutSensRes.headers.get("content-security-policy") ?? "";
+check("custom code/GTM/pixel OFF checkout; CSP has no tracker origins",
+  !checkoutSens.includes("__ssHeadCode") &&
+  !checkoutSens.includes("GTM-FAKE123") &&
+  !checkoutSens.includes("1234567890") &&
+  !checkoutCsp.includes("googletagmanager") &&
+  !checkoutCsp.includes("facebook") &&
+  checkoutCsp.includes("checkout.razorpay.com"));
+const sensBuy = await buyTest(`companion-${runId}`, "sens-buyer@example.com");
+const thankSens = await (await req(sensBuy.location, { auth: false })).text();
+check("custom code/GTM OFF thank-you page",
+  !thankSens.includes("__ssHeadCode") && !thankSens.includes("GTM-FAKE123"));
+const adminSensRes = await req("/admin");
+const adminSens = await adminSensRes.text();
+const adminCsp = adminSensRes.headers.get("content-security-policy") ?? "";
+check("custom code/GTM OFF admin; admin CSP tightened",
+  !adminSens.includes("__ssHeadCode") && !adminSens.includes("GTM-FAKE123") &&
+  !adminCsp.includes("googletagmanager") && !adminCsp.includes("facebook"));
+await postForm("/admin/integrations", { _checkbox_custom_code_enabled: "1" });
+
+// Payment amount-binding: cheap-payment substitution per gateway.
+const rzCheap = await pendingOrder("razorpay", `cookbook-${runId}`, "rz-cheap@example.com");
+await (await p0RazorpayHook(rzCheap.orderId, `pay_cheap_${runId}`, 100)).text();
+const rzCheapPage = await p0OrderPage(rzCheap.orderId);
+check("razorpay cheap payment (100 vs 1499) does not complete; flagged",
+  rzCheapPage.includes("Pending") && rzCheapPage.includes("Needs attention") &&
+  rzCheapPage.includes("Amount mismatch"));
+await (await p0RazorpayHook(rzCheap.orderId, `pay_full_${runId}`, 1499)).text();
+check("razorpay exact-amount webhook completes",
+  (await p0OrderPage(rzCheap.orderId)).includes("Paid"));
+const rzWrongCur = await pendingOrder("razorpay", `cookbook-${runId}`, "rz-cur@example.com");
+await (await p0RazorpayHook(rzWrongCur.orderId, `pay_cur_${runId}`, 1499, "EUR")).text();
+check("razorpay wrong-currency webhook does not complete",
+  (await p0OrderPage(rzWrongCur.orderId)).includes("Pending"));
+
+const stCheap = await pendingOrder("stripe", `cookbook-${runId}`, "st-cheap@example.com");
+await (await p0StripeHook(stCheap.orderId, 100)).text();
+const stCheapPage = await p0OrderPage(stCheap.orderId);
+check("stripe cheap payment does not complete; flagged",
+  stCheapPage.includes("Pending") && stCheapPage.includes("Needs attention"));
+await (await p0StripeHook(stCheap.orderId, 1499)).text();
+check("stripe exact-amount webhook completes",
+  (await p0OrderPage(stCheap.orderId)).includes("Paid"));
+
+const ppCheap = await pendingOrder("phonepe", `inr-${runId}`, "pp-cheap@example.com");
+await (await p0PhonepeHook(ppCheap.orderNumber, 10000, `txn_cheap_${runId}`)).text();
+const ppCheapPage = await p0OrderPage(ppCheap.orderId);
+check("phonepe cheap callback does not complete; flagged",
+  ppCheapPage.includes("Pending") && ppCheapPage.includes("Needs attention"));
+await (await p0PhonepeHook(ppCheap.orderNumber, 49900, `txn_full_${runId}`)).text();
+check("phonepe exact-amount callback completes",
+  (await p0OrderPage(ppCheap.orderId)).includes("Paid"));
+
+// PayPal webhook verification calls PayPal's API, so a signed fake
+// cannot be smoked locally; binding is covered by the shared
+// completeOrder path above plus capture/return extraction. What we
+// can prove: the TEST gateway cannot complete a PayPal order.
+const ppalOrder = await pendingOrder("paypal", `cookbook-${runId}`, "ppal@example.com");
+const testOnPaypal = await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ orderId: ppalOrder.orderId }),
+});
+await testOnPaypal.text();
+check("TEST gateway cannot complete a PayPal order",
+  testOnPaypal.status === 403 &&
+  (await p0OrderPage(ppalOrder.orderId)).includes("Pending"));
+const testOnRazorpay = await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ orderId: rzWrongCur.orderId }),
+});
+await testOnRazorpay.text();
+check("TEST gateway cannot complete a Razorpay order",
+  testOnRazorpay.status === 403);
+
+// Atomic completion: concurrent double-complete + txn reuse.
+const dbl = await pendingOrder("razorpay", `cookbook-${runId}`, "dbl@example.com");
+const [dblA, dblB] = await Promise.all([
+  p0RazorpayHook(dbl.orderId, `pay_dbl_${runId}`, 1499),
+  p0RazorpayHook(dbl.orderId, `pay_dbl_${runId}`, 1499),
+]);
+await dblA.text(); await dblB.text();
+const dblPage = await p0OrderPage(dbl.orderId);
+check("concurrent double-complete settles once, no flag",
+  dblA.status === 200 && dblB.status === 200 &&
+  dblPage.includes("Paid") && !dblPage.includes("Needs attention"));
+const reuse = await pendingOrder("razorpay", `cookbook-${runId}`, "reuse@example.com");
+await (await p0RazorpayHook(reuse.orderId, `pay_dbl_${runId}`, 1499)).text();
+const reusePage = await p0OrderPage(reuse.orderId);
+check("same gateway transaction cannot settle a second order",
+  reusePage.includes("Pending") && reusePage.includes("Needs attention"));
+
+// Ops needs-attention panel.
+const opsP0 = await (await req("/admin/ops")).text();
+check("ops needs-attention: flagged orders, webhooks, outbox, cron, DLQ note",
+  opsP0.includes("Needs attention") &&
+  opsP0.includes("Verified webhooks not processed") &&
+  opsP0.includes("Email outbox") &&
+  opsP0.includes("Cron heartbeat") &&
+  opsP0.includes("Cloudflare dashboard") &&
+  opsP0.includes("rz-cheap@example.com"));
+
+// Download hardening: concurrent redemption respects the cap, grant
+// mint cap stops thank-you reload farming, signed link expiry.
+const dlBuy = await buyTest(`companion-${runId}`, "dl-cap@example.com");
+const dlPage = await (await req(dlBuy.location, { auth: false })).text();
+const dlPath = dlPage.match(/href="(?:https?:\/\/[^"]+)?(\/download\/[a-f0-9]+)"/)?.[1] ?? "";
+const dlResults = await Promise.all(
+  Array.from({ length: 8 }, () => req(dlPath, { auth: false })),
+);
+let dlOk = 0;
+for (const r of dlResults) { await r.text(); if (r.status === 200) dlOk++; }
+check("concurrent downloads never exceed grant cap (5)",
+  dlPath !== "" && dlOk >= 1 && dlOk <= 5, `ok=${dlOk}`);
+let lastThank = "";
+for (let i = 0; i < 22; i++) {
+  lastThank = await (await req(dlBuy.location, { auth: false })).text();
+}
+check("grant mint cap: thank-you reloads stop minting download links",
+  !/\/download\/[a-f0-9]+/.test(lastThank));
+const expiredThank = await req(
+  dlBuy.location.replace(/exp=\d+/, "exp=1000000000"), { auth: false });
+await expiredThank.text();
+check("expired thank-you signature rejected", expiredThank.status === 403);
+
+// TEST orders segregated: analytics CSV excludes them, orders list
+// filters/badges them.
+const segEmail = `seg-${runId}@example.com`;
+// Fresh client IP: the shared smoke IP is near the checkout limit by now.
+const segCreate = await (await req("/api/checkout/create", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.77" },
+  body: JSON.stringify({
+    slug: `companion-${runId}`, email: segEmail, gateway: "test",
+    termsAccepted: true, consent: "accepted",
+    idempotencyKey: `smoke-${runId}-seg`,
+  }),
+})).json();
+await (await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "203.0.113.77" },
+  body: new URLSearchParams({ orderId: segCreate.orderId }),
+})).text();
+const analyticsCsvP0 = await (await req("/admin/analytics/export.csv")).text();
+check("analytics CSV excludes TEST orders (never revenue)",
+  !analyticsCsvP0.includes(segEmail));
+const testOrdersPage = await (await req("/admin/orders?gateway=test")).text();
+check("orders list segregates TEST orders with badge",
+  testOrdersPage.includes(segEmail) && testOrdersPage.includes("badge test"),
+  `email=${testOrdersPage.includes(segEmail)} badge=${testOrdersPage.includes("badge test")}`);
+
+// Step-up auth: aged session must re-enter password for sensitive
+// actions (gateway settings, backup export, API key creation).
+async function ageSession() {
+  await (await req("/api/__test/gateway-helpers", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "age-session" }),
+  })).json();
+}
+await ageSession();
+const stepBlocked = await postForm("/admin/settings", {
+  stripe_publishable_key: "pk_test_smoke_fake",
+});
+const stepBlockedBody = await stepBlocked.text();
+check("aged session blocked from gateway settings change (step-up)",
+  stepBlocked.status === 401 && stepBlockedBody.includes("Confirm your password"));
+const stepWrong = await postForm("/admin/settings", {
+  stripe_publishable_key: "pk_test_smoke_fake",
+  _stepup_password: "wrong-password-123",
+});
+await stepWrong.text();
+check("step-up rejects wrong password", stepWrong.status === 401);
+const stepOk = await postForm("/admin/settings", {
+  stripe_publishable_key: "pk_test_smoke_fake",
+  _stepup_password: adminPassword,
+});
+await stepOk.text();
+check("step-up with correct password allows the change",
+  stepOk.status === 302, `status ${stepOk.status}`);
+await ageSession();
+const exportBlocked = await req("/admin/data/export.json");
+await exportBlocked.text();
+check("aged session blocked from backup export", exportBlocked.status === 401);
+const stepRedirect = await postForm("/admin/step-up", {
+  _stepup_password: adminPassword, return_to: "/admin/data/export.json",
+});
+await stepRedirect.text();
+const exportAfter = await req("/admin/data/export.json");
+await exportAfter.text();
+check("step-up page unlocks backup export",
+  stepRedirect.status === 302 && exportAfter.status === 200);
+await ageSession();
+const keyBlocked = await postForm("/admin/api-keys", {
+  name: `p0-${runId}`, scopes: "read",
+});
+await keyBlocked.text();
+check("aged session blocked from API key creation", keyBlocked.status === 401);
+const keyOk = await req("/admin/api-keys", {
+  method: "POST",
+  headers: {
+    "content-type": "application/x-www-form-urlencoded",
+    "x-stepup-password": adminPassword,
+  },
+  body: new URLSearchParams({ name: `p0-${runId}`, scopes: "read" }),
+});
+await keyOk.text();
+check("API key creation works with step-up header",
+  keyOk.status === 200 || keyOk.status === 302, `status ${keyOk.status}`);
+
+// TEST gateway cannot be enabled over a live gateway without
+// explicit confirmation.
+await saveSettingsPartial({ _checkbox_test_mode: "1" });
+await saveSettingsPartial({
+  stripe_publishable_key: "pk_" + "live_fake_smoke",
+  stripe_secret_key: "sk_" + "live_fake_smoke_secret",
+});
+const testModeBlocked = await postForm("/admin/settings", {
+  test_mode: "1", _checkbox_test_mode: "1",
+});
+const testModeBlockedBody = await testModeBlocked.text();
+const settingsAfterBlock = await (await req("/admin/api/settings")).json();
+check("enabling TEST MODE over live gateway blocked without confirm",
+  testModeBlocked.status === 400 &&
+  testModeBlockedBody.includes("TEST MODE not enabled") &&
+  settingsAfterBlock.test_mode !== "1");
+const testModeConfirmed = await postForm("/admin/settings", {
+  test_mode: "1", _checkbox_test_mode: "1",
+  confirm_test_mode_with_live: "1",
+});
+await testModeConfirmed.text();
+const settingsAfterConfirm = await (await req("/admin/api/settings")).json();
+check("explicit confirmation enables TEST MODE",
+  testModeConfirmed.status === 302 && settingsAfterConfirm.test_mode === "1");
+const settingsWarnPage = await (await req("/admin/settings")).text();
+check("settings shows TEST MODE warning + confirmation",
+  settingsWarnPage.includes("anyone can complete a simulated checkout for free") &&
+  settingsWarnPage.includes("confirm_test_mode_with_live"));
+await saveSettingsPartial({
+  stripe_publishable_key: "pk_test_smoke_fake",
+  stripe_secret_key: "sk_test_smoke_fake_secret",
+});
+
+// PBKDF2: versioned hash, legacy hash still logs in and rehashes.
+async function hashFormat() {
+  return (await (await req("/api/__test/gateway-helpers", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "password-hash-format" }),
+  })).json()).format;
+}
+check("password hash is versioned v2 (600k iterations)",
+  (await hashFormat()) === "v2");
+await (await req("/api/__test/gateway-helpers", {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    action: "legacy-password-hash",
+    payload: { password: adminPassword },
+  }),
+})).json();
+check("hash downgraded to legacy for rehash test",
+  (await hashFormat()) === "legacy");
+await doLogout();
+const legacyWrong = await doLogin("wrong-password-123");
+await legacyWrong.text();
+check("legacy hash rejects wrong password", legacyWrong.status !== 302);
+const legacyLogin = await doLogin();
+await legacyLogin.text();
+check("legacy hash login succeeds and rehashes to v2",
+  legacyLogin.status === 302 && (await hashFormat()) === "v2");
+
+
+
+// ---------- v0.13.0 discount engine + light inventory ----------
+await saveSettingsPartial({ tax_rate_percent: "0", _checkbox_tax_prices_include_tax: "1" });
+let promoIpSeq = 10;
+async function promoQuote(slug, body = {}, qs = "") {
+  const res = await req(`/api/checkout/quote${qs}`, {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": `203.0.113.${promoIpSeq++}` },
+    body: JSON.stringify({ slug, bump: false, ...body }),
+  });
+  return { status: res.status, json: await res.json().catch(() => ({})) };
+}
+async function promoCheckout(slug, body = {}) {
+  const res = await req("/api/checkout/create", {
+    auth: false, method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": `203.0.113.${promoIpSeq++}` },
+    body: JSON.stringify({
+      slug, email: `promo-${runId}-${promoIpSeq}@example.com`, bump: false,
+      gateway: "test", termsAccepted: true, consent: "accepted",
+      idempotencyKey: `promo-${runId}-${promoIpSeq}-${Date.now()}`,
+      ...body,
+    }),
+  });
+  return { status: res.status, json: await res.json().catch(() => ({})) };
+}
+async function createPromotion(fields) {
+  const res = await req("/admin/promotions", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      name: "Smoke promotion", trigger_type: "automatic", code: "",
+      status: "active", priority: "100", stacking_policy: "stackable",
+      stack_group: "", action_type: "percent_bp", percent: "10",
+      fixed_amount: "", fixed_currency: "USD", tiers: "",
+      ...fields,
+    }),
+  });
+  const loc = res.headers.get("location") ?? "";
+  return { status: res.status, id: loc.split("/").pop() };
+}
+async function promoProduct(suffix, price = "100.00", extra = {}) {
+  return createProduct({
+    title: `Promo ${suffix} ${runId}`, slug: `promo-${suffix}-${runId}`,
+    description: "Promotion smoke product.", price, currency: "USD",
+    status: "active", ...extra,
+  }, "PROMO FILE");
+}
+
+// Spend tiers: highest qualifying tier wins (USD 100 -> 20%).
+const tierProduct = await promoProduct("tiers");
+const tierPromo = await createPromotion({
+  name: `Tiers ${runId}`, tiers: "USD 50 10%\nUSD 100 20%",
+  product_ids: tierProduct.id,
+});
+check("promotion created via admin builder", tierPromo.status === 302 && Boolean(tierPromo.id));
+const tierQuote = await promoQuote(`promo-tiers-${runId}`);
+check("spend tiers: $100 cart gets the 20% tier",
+  tierQuote.json.discount === 2000 && tierQuote.json.total === 8000,
+  JSON.stringify(tierQuote.json.discounts));
+const tierQuoteLow = await promoQuote(`promo-tiers-${runId}`, {});
+check("quote carries signed fingerprint + discount lines",
+  typeof tierQuoteLow.json.quoteFingerprint === "string" &&
+  tierQuoteLow.json.quoteFingerprint.includes(".") &&
+  tierQuoteLow.json.discounts?.[0]?.stage === "automatic");
+
+// Gateway payment offer runs last and only for that gateway;
+// instrument (UPI) rules never apply without session restriction.
+const payProduct = await promoProduct("pay");
+await createPromotion({
+  name: `Test gateway 5% ${runId}`, percent: "5",
+  gateways: "test", product_ids: payProduct.id,
+});
+const payQuoteTest = await promoQuote(`promo-pay-${runId}`, { gateway: "test" });
+const payQuoteStripe = await promoQuote(`promo-pay-${runId}`, { gateway: "stripe" });
+check("gateway offer applies only for the chosen gateway",
+  payQuoteTest.json.discount === 500 && payQuoteStripe.json.discount === 0,
+  JSON.stringify([payQuoteTest.json.discount, payQuoteStripe.json.discount]));
+const upiProduct = await promoProduct("upi");
+await createPromotion({
+  name: `UPI 5% ${runId}`, percent: "5",
+  payment_methods: "upi", product_ids: upiProduct.id,
+});
+const upiQuote = await promoQuote(`promo-upi-${runId}`, { gateway: "razorpay" });
+check("instrument discount not applied without session restriction",
+  upiQuote.json.discount === 0, JSON.stringify(upiQuote.json.discounts));
+const upiSim = await (await req(
+  `/admin/promotions/simulator?product=${upiProduct.id}&gateway=razorpay`,
+)).text();
+check("simulator explains instrument rejection",
+  upiSim.includes("not enforceable") && upiSim.includes("Rejected"));
+
+// Country condition.
+const countryProduct = await promoProduct("country");
+await createPromotion({
+  name: `India 10% ${runId}`, countries: "IN", product_ids: countryProduct.id,
+});
+const inQuote = await promoQuote(`promo-country-${runId}`, {}, "?country=IN");
+const usQuote = await promoQuote(`promo-country-${runId}`, {}, "?country=US");
+check("country condition applies in IN, not US",
+  inQuote.json.discount === 1000 && usQuote.json.discount === 0,
+  JSON.stringify([inQuote.json.discount, usQuote.json.discount]));
+
+// First paid order + 100% code completes free and then counts.
+const firstProduct = await promoProduct("first");
+const firstCode = `FIRST${runId.toUpperCase()}`;
+await createPromotion({
+  name: `First order ${runId}`, trigger_type: "code", code: firstCode,
+  percent: "100", first_paid_order: "1", product_ids: firstProduct.id,
+});
+const firstEmail = `first-${runId}@example.com`;
+const firstQuote = await promoQuote(`promo-first-${runId}`, { coupon: firstCode, email: firstEmail });
+check("first-order 100% code applies for a new buyer",
+  firstQuote.json.discount === 10000 && firstQuote.json.total === 0,
+  JSON.stringify(firstQuote.json));
+const firstOrder = await promoCheckout(`promo-first-${runId}`, {
+  coupon: firstCode, email: firstEmail,
+});
+check("100% code order completes free",
+  firstOrder.status === 200 && (firstOrder.json.redirectUrl ?? "").includes("/thank-you/"),
+  JSON.stringify(firstOrder.json));
+const firstQuoteAgain = await promoQuote(`promo-first-${runId}`, { coupon: firstCode, email: firstEmail });
+check("first-order code rejected after a paid order (generic error)",
+  firstQuoteAgain.json.discount === 0 &&
+  firstQuoteAgain.json.couponError === "That code is not valid for this order.",
+  JSON.stringify(firstQuoteAgain.json.couponError));
+
+// Stacking: stackable compounds, exclusive blocks, best_of picks max.
+const stackProduct = await promoProduct("stack");
+await createPromotion({
+  name: `Auto stack ${runId}`, percent: "10", product_ids: stackProduct.id,
+});
+const stackCode = `STACK${runId.toUpperCase()}`;
+await createPromotion({
+  name: `Code stack ${runId}`, trigger_type: "code", code: stackCode,
+  percent: "10", product_ids: stackProduct.id,
+});
+const stackQuote = await promoQuote(`promo-stack-${runId}`, { coupon: stackCode });
+check("stackable rules compound on remaining balance (1000 + 900)",
+  stackQuote.json.discount === 1900, JSON.stringify(stackQuote.json.discounts));
+
+const exclProduct = await promoProduct("excl");
+await createPromotion({
+  name: `Exclusive 10 ${runId}`, percent: "10", priority: "10",
+  stacking_policy: "exclusive", stack_group: `excl-${runId}`,
+  product_ids: exclProduct.id,
+});
+await createPromotion({
+  name: `Blocked 20 ${runId}`, percent: "20", priority: "20",
+  stack_group: `excl-${runId}`, product_ids: exclProduct.id,
+});
+const exclQuote = await promoQuote(`promo-excl-${runId}`);
+check("exclusive rule blocks lower rules in its scope",
+  exclQuote.json.discount === 1000, JSON.stringify(exclQuote.json.discounts));
+
+const bestProduct = await promoProduct("best");
+await createPromotion({
+  name: `Best 10pct ${runId}`, percent: "10", priority: "10",
+  stacking_policy: "best_of", stack_group: `best-${runId}`,
+  product_ids: bestProduct.id,
+});
+await createPromotion({
+  name: `Best fixed15 ${runId}`, action_type: "fixed", percent: "",
+  fixed_amount: "15.00", priority: "20",
+  stacking_policy: "best_of", stack_group: `best-${runId}`,
+  product_ids: bestProduct.id,
+});
+const bestQuote = await promoQuote(`promo-best-${runId}`);
+check("best_of applies only the larger discount",
+  bestQuote.json.discount === 1500 && bestQuote.json.discounts?.length === 1,
+  JSON.stringify(bestQuote.json.discounts));
+const bestSim = await (await req(
+  `/admin/promotions/simulator?product=${bestProduct.id}`,
+)).text();
+check("simulator shows applied + best-of rejection explanation",
+  bestSim.includes("Applied") && bestSim.includes("best-of"));
+
+// Atomic total limit under concurrent checkout creation.
+const limitProduct = await promoProduct("limit");
+const limitCode = `LIMIT${runId.toUpperCase()}`;
+await createPromotion({
+  name: `Limited ${runId}`, trigger_type: "code", code: limitCode,
+  percent: "10", total_limit: "1", product_ids: limitProduct.id,
+});
+const [limitA, limitB] = await Promise.all([
+  promoCheckout(`promo-limit-${runId}`, { coupon: limitCode, email: `limit-a-${runId}@example.com` }),
+  promoCheckout(`promo-limit-${runId}`, { coupon: limitCode, email: `limit-b-${runId}@example.com` }),
+]);
+const limitStatuses = [limitA.status, limitB.status].sort();
+const limitLoser = limitA.status === 200 ? limitB : limitA;
+check("total limit reserved atomically: one concurrent checkout wins",
+  limitStatuses[0] === 200 && [400, 409].includes(limitStatuses[1]) &&
+  limitLoser.json.error === "That code is not valid for this order.",
+  JSON.stringify([limitA.status, limitB.status, limitA.json, limitB.json]));
+
+// Signed quote tamper / price change -> review, not silent requote.
+const tamperQuote = await promoQuote(`promo-tiers-${runId}`, { gateway: "test" });
+const tamperedQuote = await promoCheckout(`promo-tiers-${runId}`, {
+  quoteFingerprint: `${tamperQuote.json.quoteFingerprint.slice(0, -2)}ff`,
+});
+check("tampered quote fingerprint returns review response",
+  tamperedQuote.status === 409 && tamperedQuote.json.review === true &&
+  Boolean(tamperedQuote.json.quote?.quoteFingerprint),
+  JSON.stringify(tamperedQuote.json).slice(0, 200));
+const honestQuote = await promoCheckout(`promo-tiers-${runId}`, {
+  quoteFingerprint: tamperQuote.json.quoteFingerprint,
+});
+check("honest quote fingerprint checks out at the quoted total",
+  honestQuote.status === 200, JSON.stringify(honestQuote.json));
+
+// Coupon backward compat: legacy coupon still quotes + the
+// promotions list shows it as an exclusive code rule.
+const legacyQuote = await promoQuote(`cookbook-${runId}`, { coupon: couponCode, bump: true });
+check("legacy coupon still applies through the promotion engine",
+  legacyQuote.json.discount > 0 &&
+  (legacyQuote.json.discounts ?? []).some((d) => d.code === couponCode),
+  JSON.stringify(legacyQuote.json.discounts));
+const promotionsPage = await (await req("/admin/promotions")).text();
+check("admin promotions lists rules, templates, simulator, legacy coupon",
+  promotionsPage.includes("Spend tiers") && promotionsPage.includes("Simulator") &&
+  promotionsPage.includes(couponCode) && promotionsPage.includes("exclusive"));
+
+// ---------- light inventory ----------
+// GTIN validation: bad check digit rejected, valid accepted.
+const badGtin = await createProduct({
+  title: `Bad GTIN ${runId}`, slug: `bad-gtin-${runId}`,
+  description: "x", price: "10.00", currency: "USD", status: "draft",
+  _inventory_marker: "1", track_stock: "1", stock_on_hand: "1",
+  sku: `BAD-${runId}`, gtin: "4006381333932",
+}, null);
+check("invalid GTIN check digit rejected", badGtin.status === 400, `status ${badGtin.status}`);
+
+const invProduct = await createProduct({
+  title: `Inventory ${runId}`, slug: `inventory-${runId}`,
+  description: "Tracked stock product.", price: "20.00", currency: "USD",
+  status: "active", _inventory_marker: "1", track_stock: "1",
+  stock_on_hand: "1", low_stock_threshold: "1",
+  sku: `INV-${runId}`, gtin: "4006381333931", show_available_stock: "1",
+}, "INVENTORY FILE");
+check("tracked product created with SKU/GTIN", invProduct.status === 302 && Boolean(invProduct.id));
+const invPdp = await (await req(`/p/inventory-${runId}`, { auth: false })).text();
+check("PDP shows available count + SKU/GTIN structured data",
+  invPdp.includes("1 available") && invPdp.includes(`INV-${runId}`) &&
+  invPdp.includes("4006381333931") && invPdp.includes("InStock"));
+
+// Concurrent checkout for the last unit: one reserves, one sold out.
+const [stockA, stockB] = await Promise.all([
+  promoCheckout(`inventory-${runId}`, { email: `stock-a-${runId}@example.com` }),
+  promoCheckout(`inventory-${runId}`, { email: `stock-b-${runId}@example.com` }),
+]);
+const stockStatuses = [stockA.status, stockB.status].sort();
+check("oversell prevented: concurrent last-unit checkouts, one wins",
+  stockStatuses[0] === 200 && stockStatuses[1] === 409,
+  JSON.stringify([stockA.status, stockB.status]));
+const stockWinner = stockA.status === 200 ? stockA : stockB;
+// Reserved unit makes the PDP sold out before payment.
+const invPdpReserved = await (await req(`/p/inventory-${runId}`, { auth: false })).text();
+check("reserved last unit flips PDP to sold out + OutOfStock schema",
+  invPdpReserved.includes("Sold out") && invPdpReserved.includes("OutOfStock"));
+// Pay: stock commits (on hand 0), still sold out.
+const stockPay = await req("/api/checkout/test-complete", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ orderId: stockWinner.json.orderId }),
+});
+check("stock order payment completes", stockPay.status === 302);
+const inventoryPage = await (await req("/admin/inventory")).text();
+check("inventory page shows committed stock + movement ledger",
+  inventoryPage.includes(`Inventory ${runId}`) &&
+  inventoryPage.includes("commit") && inventoryPage.includes("reserve"));
+// Low-stock alert fired once for the downward crossing (email outbox
+// via ops page is indirect; dashboard banner is the visible alert).
+const dashLow = await (await req("/admin")).text();
+check("dashboard shows low-stock alert",
+  dashLow.includes("Low stock") && dashLow.includes(`Inventory ${runId}`));
+// Restock via inventory adjust: available again, PDP back in stock.
+await postForm(`/admin/inventory/${invProduct.id}/adjust`, {
+  set_on_hand: "5", reason: "smoke restock",
+});
+const invPdpRestocked = await (await req(`/p/inventory-${runId}`, { auth: false })).text();
+check("restock makes PDP purchasable again",
+  invPdpRestocked.includes("5 available") && !invPdpRestocked.includes("OutOfStock"));
+
+// Backorder: zero stock still sells.
+const backProduct = await createProduct({
+  title: `Backorder ${runId}`, slug: `backorder-${runId}`,
+  description: "Backorder product.", price: "20.00", currency: "USD",
+  status: "active", _inventory_marker: "1", track_stock: "1",
+  stock_on_hand: "0", allow_backorder: "1", sku: `BACK-${runId}`,
+}, "BACKORDER FILE");
+const backCheckout = await promoCheckout(`backorder-${runId}`, {
+  email: `back-${runId}@example.com`,
+});
+check("backorder product sells at zero stock", backCheckout.status === 200,
+  JSON.stringify(backCheckout.json));
+// Sold out without backorder: checkout refused, no payment.
+const soldProduct = await createProduct({
+  title: `Soldout ${runId}`, slug: `soldout-${runId}`,
+  description: "Sold out product.", price: "20.00", currency: "USD",
+  status: "active", _inventory_marker: "1", track_stock: "1",
+  stock_on_hand: "0", sku: `SOLD-${runId}`,
+}, "SOLDOUT FILE");
+const soldCheckout = await promoCheckout(`soldout-${runId}`, {
+  email: `sold-${runId}@example.com`,
+});
+check("sold-out checkout refused with 409",
+  soldCheckout.status === 409 && soldCheckout.json.soldOut === true,
+  JSON.stringify(soldCheckout.json));
+const soldPdp = await (await req(`/p/soldout-${runId}`, { auth: false })).text();
+check("sold-out PDP disables purchase",
+  soldPdp.includes("Sold out") && soldPdp.includes("disabled"));
+
+// Reserve -> release on gateway failure is covered by the atomic
+// limit path above; expiry sweep runs on quote (lazy) + cron.
+
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

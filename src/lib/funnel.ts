@@ -30,6 +30,7 @@ import {
 } from "./core";
 import { computeTax, getComplianceSettings } from "./compliance";
 import { emitOrderEvent } from "./outbound";
+import { releaseStock, reserveStock } from "./inventory";
 import { paypalChargeVault, paypalCreateOrder } from "./paypal";
 import { razorpayCreateOrder } from "./razorpay";
 import {
@@ -464,7 +465,24 @@ export async function createChildOrder(
   offer: FunnelOffer,
 ): Promise<ChildOrder> {
   const existing = await getChildOrder(env, parent.id, offer.step);
-  if (existing) return existing;
+  if (existing) {
+    // Retry of a pending child (e.g. after the 30-minute stock
+    // reservation expired): re-reserve independently before the
+    // caller charges. Sold out here means no charge is attempted.
+    if (existing.status === "pending") {
+      const item = await env.DB.prepare(
+        "SELECT id, product_id FROM order_items WHERE order_id = ? LIMIT 1",
+      ).bind(existing.id).first<{ id: string; product_id: string }>()
+        .catch(() => null);
+      if (item?.product_id) {
+        const reserved = await reserveStock(env, existing.id, [
+          { orderItemId: item.id, productId: item.product_id, quantity: 1 },
+        ]);
+        if (!reserved.ok) throw new Error("This add-on is sold out.");
+      }
+    }
+    return existing;
+  }
   const compliance = await getComplianceSettings(env);
   const { taxMinor, totalMinor } = computeTax(
     offer.priceMinor,
@@ -472,7 +490,12 @@ export async function createChildOrder(
     compliance.taxPricesIncludeTax,
   );
   const orderId = crypto.randomUUID();
+  const itemId = crypto.randomUUID();
   const orderNumber = `SS-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
+  const stockFields = await env.DB.prepare(
+    "SELECT sku, gtin FROM products WHERE id = ?",
+  ).bind(offer.product.id).first<{ sku: string | null; gtin: string | null }>()
+    .catch(() => null);
   try {
     await env.DB.batch([
       env.DB.prepare(
@@ -515,13 +538,17 @@ export async function createChildOrder(
         offer.pricingSource ?? "base",
       ),
       env.DB.prepare(
-        "INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump) VALUES (?, ?, ?, ?, ?, 0)",
+        `INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump,
+           sku_snapshot, gtin_snapshot)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
       ).bind(
-        crypto.randomUUID(),
+        itemId,
         orderId,
         offer.product.id,
         offer.product.title,
         offer.priceMinor,
+        stockFields?.sku ?? "",
+        stockFields?.gtin ?? "",
       ),
     ]);
   } catch {
@@ -529,13 +556,37 @@ export async function createChildOrder(
     if (raced) return raced;
     throw new Error("Could not create funnel order.");
   }
+  // Funnel offers reserve tracked stock independently, before any
+  // charge. Sold out fails the child order; no payment is created.
+  const reserved = await reserveStock(env, orderId, [
+    { orderItemId: itemId, productId: offer.product.id, quantity: 1 },
+  ]);
+  if (!reserved.ok) {
+    await env.DB.prepare(
+      "UPDATE orders SET status = 'failed', updated_at = datetime('now') WHERE id = ? AND status = 'pending'",
+    ).bind(orderId).run().catch(() => undefined);
+    throw new Error("This add-on is sold out.");
+  }
   // Outbound webhook (Increment I): funnel child orders are orders too.
   await emitOrderEvent(env, "order.created", orderId).catch(() => undefined);
   return (await getChildOrder(env, parent.id, offer.step))!;
 }
 
 export type ChargeOutcome =
-  | { kind: "paid"; gateway: string; paymentId: string }
+  | {
+      kind: "paid";
+      gateway: string;
+      paymentId: string;
+      // Amount binding for completeOrder (shape mirrors
+      // VerifiedPayment in lib/payments.ts; duplicated to avoid a
+      // circular import).
+      verified?: {
+        amountMinor: number | null;
+        currency: string;
+        gatewayOrderId?: string;
+        orderReference?: string;
+      };
+    }
   | { kind: "redirect"; url: string }
   | {
       kind: "razorpay";
@@ -570,13 +621,22 @@ export async function chargeChildOrder(
   if (gateway === "stripe") {
     if (parent.stripe_customer_id && parent.stripe_payment_method_id) {
       try {
-        const { paymentIntentId } = await stripeChargeSavedCard(
+        const charge = await stripeChargeSavedCard(
           env,
           child,
           parent.stripe_customer_id,
           parent.stripe_payment_method_id,
         );
-        return { kind: "paid", gateway: "stripe", paymentId: paymentIntentId };
+        return {
+          kind: "paid",
+          gateway: "stripe",
+          paymentId: charge.paymentIntentId,
+          verified: {
+            amountMinor: charge.amountMinor,
+            currency: charge.currency,
+            orderReference: charge.orderReference || child.id,
+          },
+        };
       } catch {
         // Decline / SCA: fall through to hosted checkout below.
       }
@@ -596,8 +656,18 @@ export async function chargeChildOrder(
   if (gateway === "paypal") {
     if (parent.paypal_vault_id) {
       try {
-        const { captureId } = await paypalChargeVault(env, child, parent.paypal_vault_id);
-        return { kind: "paid", gateway: "paypal", paymentId: captureId };
+        const charge = await paypalChargeVault(env, child, parent.paypal_vault_id);
+        return {
+          kind: "paid",
+          gateway: "paypal",
+          paymentId: charge.captureId,
+          verified: {
+            amountMinor: charge.amountMinor,
+            currency: charge.currency,
+            gatewayOrderId: charge.gatewayOrderId,
+            orderReference: charge.customId || child.id,
+          },
+        };
       } catch {
         // Vault charge refused: fall through to normal PayPal checkout.
       }
