@@ -162,7 +162,7 @@ function totpCode(secretBase32, offsetSteps = 0) {
 // setup state is detected via /setup redirect, detail needs auth.
 const health = await (await req("/api/health", { auth: false })).json();
 check("health endpoint shallow: ok + version, no config disclosure",
-  health.ok === true && health.version === "0.13.0" &&
+  health.ok === true && health.version === "0.13.1" &&
   !("checks" in health) && !("configured" in health) &&
   !("setupDone" in health), JSON.stringify(health));
 const healthDetailAnon = await req("/api/health?detail=1", { auth: false });
@@ -275,7 +275,7 @@ check("security headers present (nosniff, frame, referrer, permissions)",
 const health2 = await (await req("/api/health?detail=1")).json();
 check("extended health (admin): migration level + configured summary, no secrets",
   health2.ok === true && String(health2.migrationLevel).includes("0013") &&
-  health2.version === "0.13.0" &&
+  health2.version === "0.13.1" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -3042,7 +3042,7 @@ async function freshDownloadPath(thankYouPath) {
 const settingsPageH = await (await req("/admin/settings")).text();
 check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
   settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
-  settingsPageH.includes("Shelfstack v0.13.0") &&
+  settingsPageH.includes("Shelfstack v0.13.1") &&
   settingsPageH.includes("shinchan1907/shelfstack") &&
   settingsPageH.includes("Workers Paid is recommended") &&
   settingsPageH.includes("Check for updates now"));
@@ -3240,10 +3240,10 @@ check("backup re-import preserves pdf_watermark_enabled",
 
 // ---------- Update notice ----------
 const healthH = await (await req("/api/health", { auth: false })).json();
-check("health reports current version 0.13.0", healthH.version === "0.13.0");
+check("health reports current version 0.13.1", healthH.version === "0.13.1");
 const adminHomeH = await (await req("/admin")).text();
 check("admin footer shows current version",
-  adminHomeH.includes("Shelfstack v0.13.0") && adminHomeH.includes("Check for updates"));
+  adminHomeH.includes("Shelfstack v0.13.1") && adminHomeH.includes("Check for updates"));
 
 async function updateCheck(body) {
   const res = await req("/admin/api/updates/check", {
@@ -3296,7 +3296,7 @@ check("injected newer release reports update available",
   newerRel.json.update?.status === "ok" &&
   newerRel.json.update?.updateAvailable === true &&
   newerRel.json.update?.latestVersion === "0.14.0" &&
-  newerRel.json.update?.currentVersion === "0.13.0");
+  newerRel.json.update?.currentVersion === "0.13.1");
 const bannerPage = await (await req("/admin")).text();
 check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
   bannerPage.includes("Shelfstack 0.14.0 is available") &&
@@ -4225,13 +4225,21 @@ await saveSettingsPartial({
 });
 
 // PBKDF2: versioned hash, legacy hash still logs in and rehashes.
+// Regression (v0.13.1): Workers WebCrypto caps PBKDF2 at 100k
+// iterations; 600k threw on login rehash in production.
+{
+  const coreSrc = await (await import("node:fs/promises")).readFile(new URL("../src/lib/core.ts", import.meta.url), "utf8");
+  const m = coreSrc.match(/PBKDF2_ITERATIONS = ([0-9_]+)/);
+  check("PBKDF2 iterations within Workers cap (<=100000)",
+    !!m && Number(m[1].replaceAll("_", "")) <= 100000);
+}
 async function hashFormat() {
   return (await (await req("/api/__test/gateway-helpers", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ action: "password-hash-format" }),
   })).json()).format;
 }
-check("password hash is versioned v2 (600k iterations)",
+check("password hash is versioned v2 (Workers-safe <=100k iterations)",
   (await hashFormat()) === "v2");
 await (await req("/api/__test/gateway-helpers", {
   method: "POST", headers: { "content-type": "application/json" },
