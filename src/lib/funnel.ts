@@ -38,6 +38,7 @@ import {
   stripeCreateCheckoutSession,
 } from "./stripe";
 import { phonepeCreatePayment } from "./phonepe";
+import { cashfreeCreateOrder } from "./cashfree";
 import {
   CountryGroup,
   GeoContext,
@@ -115,6 +116,7 @@ export interface ParentOrder {
   stripe_customer_id: string;
   stripe_payment_method_id: string;
   paypal_vault_id: string;
+  customer_phone?: string;
   buyer_country?: string;
   country_group?: string;
   pricing_rule_id?: string | null;
@@ -443,6 +445,7 @@ export interface ChildOrder {
   currency: string;
   total_minor: number;
   gateway: string;
+  customer_phone?: string;
 }
 
 export async function getChildOrder(
@@ -505,8 +508,9 @@ export async function createChildOrder(
            terms_policy_hash, consent_given, gateway, ref, utm_source, utm_medium,
            utm_campaign, parent_order_id, funnel_step,
            stripe_customer_id, stripe_payment_method_id, paypal_vault_id,
-           buyer_country, country_group, pricing_rule_id, pricing_source)
-         VALUES (?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           buyer_country, country_group, pricing_rule_id, pricing_source,
+           customer_phone)
+         VALUES (?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         orderId,
         orderNumber,
@@ -536,6 +540,7 @@ export async function createChildOrder(
         parent.country_group ?? "",
         offer.pricingRuleId ?? null,
         offer.pricingSource ?? "base",
+        parent.customer_phone ?? "",
       ),
       env.DB.prepare(
         `INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump,
@@ -595,6 +600,11 @@ export type ChargeOutcome =
       amount: number;
       currency: string;
       email: string;
+    }
+  | {
+      kind: "cashfree";
+      paymentSessionId: string;
+      mode: "sandbox" | "production";
     };
 
 // Charge a funnel child order. One-click where a saved instrument
@@ -700,6 +710,21 @@ export async function chargeChildOrder(
       .bind(gatewayOrderId, child.id)
       .run();
     return { kind: "redirect", url: redirectUrl };
+  }
+
+  if (gateway === "cashfree") {
+    // No saved-instrument one-click: prefilled second checkout via
+    // the Cashfree.js drop-in, reusing the phone captured on the
+    // parent order. Return verification binds amount + reference.
+    const { gatewayOrderId, paymentSessionId, mode } = await cashfreeCreateOrder(
+      env,
+      { ...child, customer_phone: child.customer_phone ?? parent.customer_phone ?? "" },
+      origin,
+    );
+    await env.DB.prepare("UPDATE orders SET gateway_order_id = ? WHERE id = ?")
+      .bind(gatewayOrderId, child.id)
+      .run();
+    return { kind: "cashfree", paymentSessionId, mode };
   }
 
   throw new Error(

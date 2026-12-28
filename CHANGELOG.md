@@ -3,6 +3,37 @@
 All notable changes to Shelfstack are documented here. The project is in
 early public development; versions are pre-1.0 and may change without notice.
 
+## 0.15.0 — Shopify-grade admin UI + Cashfree gateway
+
+Migration `0014_cashfree.sql` adds `orders.customer_phone`
+(Cashfree requires a 10-digit Indian mobile number per order).
+Full pattern checklist: `docs/UI-AUDIT-V4.md`.
+
+- **Admin UI**: dark near-black sidebar with light text and a
+  subtle active pill, white content canvas on neutral gray,
+  black primary buttons, green only as a small success/status
+  accent (the v0.14 indigo/purple is gone), 13.5px type, dense
+  tables with status pills, search-and-filter bars, KPI row
+  with delta + sparkline, settings left-nav with grouped cards,
+  top search (Ctrl/Cmd+K), store-switcher-style header with
+  avatar initial. Patterns only — no Shopify assets or branding.
+- **Custom scrollbars everywhere**: thin rounded thumbs
+  (webkit + `scrollbar-width`/`scrollbar-color`); the sidebar
+  scrolls invisibly with a hairline thumb on hover. No default
+  chunky grey scrollbar remains.
+- **Cashfree Payment Gateway (INR)**: Settings section (App ID +
+  encrypted/masked Secret key, sandbox/production toggle,
+  step-up on credential changes), Cashfree.js v3 hosted checkout
+  with phone capture, server-side return verification, signed
+  webhooks (`x-webhook-signature` base64 HMAC over
+  timestamp + raw body) through central amount-binding
+  (mismatch = needs-attention, never delivers), refund API +
+  dashboard-refund webhook sync, INR-only in geo pricing,
+  discount gateway rules can target Cashfree, funnel add-ons
+  use a prefilled second Cashfree checkout. Setup:
+  `docs/SETTINGS.md`. Sandbox verification on a real Cashfree
+  account is still required before live money.
+
 ## 0.14.0 — Admin IA + palette overhaul, storefront themes, technical audit fixes
 
 No schema migration (theme choices are settings keys with safe

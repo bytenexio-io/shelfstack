@@ -41,7 +41,7 @@ const CURRENCIES = [
   "USD", "INR", "EUR", "GBP", "AUD", "CAD", "SGD", "AED", "JPY", "CHF",
   "NZD", "ZAR", "BRL", "MXN", "PLN", "SEK", "NOK", "DKK", "HKD", "KRW",
 ];
-const GATEWAYS = ["stripe", "paypal", "razorpay", "phonepe", "test"];
+const GATEWAYS = ["stripe", "paypal", "razorpay", "phonepe", "cashfree", "test"];
 const PAYMENT_METHODS = ["upi", "card", "netbanking", "wallet"];
 const COUNTRY_GROUPS = ["IN", "US", "EU", "REST"];
 

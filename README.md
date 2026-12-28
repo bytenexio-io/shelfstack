@@ -57,7 +57,8 @@ outbound webhooks (v0.11.0):
   at checkout, low-stock alerts, sold-out product pages; no POS
 - Your own gateways: PayPal (Orders API, sandbox/live), Razorpay (UPI/cards),
   Stripe (hosted Checkout, saved card for one-click), PhonePe (INR, current
-  OAuth checkout + legacy salt flow); signature-verified webhooks,
+  OAuth checkout + legacy salt flow), Cashfree (INR, hosted checkout);
+  signature-verified webhooks,
   idempotent order completion, gateway refunds (full/partial) from admin
 - Post-purchase funnel per product: upsell → downsell on decline → second
   upsell → thank-you cross-sell, signed expiring links, one-click where the
@@ -85,7 +86,7 @@ outbound webhooks (v0.11.0):
   a manual currency switcher that changes charge currency without
   granting another region's discount. Prices resolve server-side from
   Cloudflare geo at PDP, quote and checkout; unknown country pays the
-  base price; Razorpay/PhonePe stay INR-only; bump and funnel offers
+  base price; Razorpay/PhonePe/Cashfree stay INR-only; bump and funnel offers
   follow the same resolution in the order currency. Orders record
   buyer country/group/rule; analytics adds revenue by country
 - License keys (Admin → Licenses): per-product delivery with device

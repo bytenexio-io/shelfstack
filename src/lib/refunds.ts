@@ -1,5 +1,6 @@
 // Gateway refunds from admin: PayPal capture refund, Razorpay
-// payment refund, Stripe PaymentIntent refund, PhonePe refund, and a
+// payment refund, Stripe PaymentIntent refund, PhonePe refund,
+// Cashfree order refund, and a
 // simulated TEST-gateway refund. Partial refunds keep the order paid
 // (downloads and license keys stay live) and track the cumulative
 // refunded amount; a full refund flips the order to refunded and
@@ -13,6 +14,7 @@ import { paypalRefundCapture } from "./paypal";
 import { razorpayRefundPayment } from "./razorpay";
 import { stripeRefundPaymentIntent } from "./stripe";
 import { phonepeRefund } from "./phonepe";
+import { cashfreeRefund } from "./cashfree";
 import { audit } from "./security";
 import { revokeOrderLicenses } from "./licenses";
 import { emitOrderRefunded } from "./outbound";
@@ -111,6 +113,13 @@ export async function refundOrder(
       const r = await phonepeRefund(env, order, amount, merchantRefundId, origin);
       gatewayRefundId = r.refundId;
       gatewayStatus = r.status || "pending";
+      break;
+    }
+    case "cashfree": {
+      const refundId = `RF${order.order_number.replace(/[^A-Za-z0-9]/g, "")}${refundRowId.replace(/[^A-Za-z0-9]/g, "").slice(0, 8)}`;
+      const r = await cashfreeRefund(env, order, amount, refundId, idempotencyKey);
+      gatewayRefundId = r.refundId;
+      gatewayStatus = r.status || "PENDING";
       break;
     }
     default:

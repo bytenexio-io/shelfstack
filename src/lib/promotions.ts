@@ -165,7 +165,7 @@ export interface PromoEvaluation {
 export const GENERIC_CODE_ERROR = "That code is not valid for this order.";
 export const RESERVATION_TTL_MINUTES = 30;
 
-const GATEWAYS = ["stripe", "paypal", "razorpay", "phonepe", "test"];
+const GATEWAYS = ["stripe", "paypal", "razorpay", "phonepe", "cashfree", "test"];
 const PAYMENT_METHODS = ["upi", "card", "netbanking", "wallet"];
 
 function parseJson<T>(raw: string, fallback: T): T {

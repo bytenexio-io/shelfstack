@@ -265,8 +265,8 @@ export function contentSecurityPolicy(
     surface === "admin"
       ? "https://challenges.cloudflare.com"
       : surface === "sensitive"
-        ? "https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
-        : "https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://connect.facebook.net https://challenges.cloudflare.com";
+        ? "https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://sdk.cashfree.com https://challenges.cloudflare.com"
+        : "https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://sdk.cashfree.com https://connect.facebook.net https://challenges.cloudflare.com";
   const directives = [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' ${gatewayScripts} ${join("", effectiveExtras.script)} ${custom}`.trim(),
@@ -275,20 +275,20 @@ export function contentSecurityPolicy(
     surface === "admin"
       ? "img-src 'self' data: blob:"
       : surface === "sensitive"
-        ? "img-src 'self' data: blob: https://www.paypalobjects.com https://checkout.razorpay.com https://api.razorpay.com"
+        ? "img-src 'self' data: blob: https://www.paypalobjects.com https://checkout.razorpay.com https://api.razorpay.com https://sdk.cashfree.com"
         : `img-src 'self' data: blob: https://www.facebook.com https://www.paypalobjects.com https://checkout.razorpay.com https://api.razorpay.com ${join("", effectiveExtras.img)} ${custom}`.trim(),
     "font-src 'self' data:",
     surface === "admin"
       ? "connect-src 'self' https://challenges.cloudflare.com"
       : surface === "sensitive"
-        ? "connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
+        ? "connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://challenges.cloudflare.com"
         : `connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://www.facebook.com https://connect.facebook.net https://challenges.cloudflare.com ${join("", effectiveExtras.connect)} ${custom}`.trim(),
     surface === "admin"
       ? "frame-src 'self' https://challenges.cloudflare.com"
       : surface === "sensitive"
-        ? "frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com"
+        ? "frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://sdk.cashfree.com https://payments.cashfree.com https://challenges.cloudflare.com"
         : `frame-src https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://challenges.cloudflare.com https://www.facebook.com ${join("", effectiveExtras.frame)}`.trim(),
-    "form-action 'self' https://www.paypal.com https://www.sandbox.paypal.com https://api.razorpay.com https://checkout.razorpay.com https://checkout.stripe.com https://mercury.phonepe.com https://mercury-uat.phonepe.com",
+    "form-action 'self' https://www.paypal.com https://www.sandbox.paypal.com https://api.razorpay.com https://checkout.razorpay.com https://checkout.stripe.com https://mercury.phonepe.com https://mercury-uat.phonepe.com https://payments.cashfree.com https://sdk.cashfree.com",
     // Storefront pages may be framed by the admin theme customizer preview
     // (same origin only); admin and sensitive pages stay unframeable.
     surface === "storefront" ? "frame-ancestors 'self'" : "frame-ancestors 'none'",

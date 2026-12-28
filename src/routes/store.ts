@@ -75,6 +75,11 @@ import {
   base64EncodeUtf8,
 } from "../lib/phonepe";
 import {
+  cashfreeCreateOrder,
+  cashfreeFetchOrder,
+  normaliseIndianPhone,
+} from "../lib/cashfree";
+import {
   stripeCreateCheckoutSession,
   stripeRetrieveSession,
 } from "../lib/stripe";
@@ -249,6 +254,7 @@ async function chrome(env: Env) {
       "paypal_enabled", "paypal_client_id", "paypal_mode",
       "stripe_enabled", "stripe_publishable_key",
       "phonepe_enabled", "phonepe_client_id", "phonepe_merchant_id", "phonepe_env",
+      "cashfree_enabled", "cashfree_app_id",
     ]),
     getIntegrations(env).catch(() => null),
     env.DB.prepare(
@@ -284,6 +290,9 @@ async function chrome(env: Env) {
         ? "https://mercury.phonepe.com"
         : "https://mercury-uat.phonepe.com",
     );
+  }
+  if (gw.cashfree_enabled === "1" && gw.cashfree_app_id) {
+    preconnect.push("https://sdk.cashfree.com");
   }
   if (integrationsCfg) preconnect.push(...integrationPreconnect(integrationsCfg));
   return {
@@ -340,6 +349,7 @@ function trustBadgesHtml(
     paypal: "PayPal",
     razorpay: "UPI / cards via Razorpay",
     phonepe: "UPI via PhonePe",
+    cashfree: "UPI / cards via Cashfree",
   };
   // Only gateways actually configured for this currency; the TEST
   // gateway is never presented as a trust signal.
@@ -1511,6 +1521,7 @@ store.get("/checkout/:slug", async (c) => {
     stripe: "Cards via Stripe's secure hosted checkout. We never see your card.",
     razorpay: "UPI, cards and netbanking via Razorpay.",
     phonepe: "UPI and cards via PhonePe.",
+    cashfree: "UPI, cards and netbanking via Cashfree. A mobile number is required.",
   };
   const gatewayCta: Record<string, string> = {
     test: "Complete test payment",
@@ -1518,6 +1529,7 @@ store.get("/checkout/:slug", async (c) => {
     stripe: "Continue to secure payment",
     razorpay: "Pay with Razorpay",
     phonepe: "Pay with PhonePe",
+    cashfree: "Pay with Cashfree",
   };
   const body = `<main class="wrap" id="main" tabindex="-1" style="padding-top:28px;padding-bottom:56px">
     <p style="margin:0 0 14px"><a href="/p/${esc(p.slug)}">&larr; Back to product</a></p>
@@ -1546,6 +1558,11 @@ store.get("/checkout/:slug", async (c) => {
         <input id="email" type="email" required autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" placeholder="you@example.com" aria-describedby="email-help email-error" value="${esc(recovery?.email ?? reorderEmail)}">
         <p class="muted" id="email-help" style="margin:6px 0 0">Your download links and receipt are sent to this address. Double-check it before paying.</p>
         <p class="field-error" id="email-error" role="alert" hidden></p>
+        ${gateways.some((g) => g.id === "cashfree") ? `<div id="phone-wrap" hidden>
+        <label for="phone">Mobile number (required for Cashfree)</label>
+        <input id="phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="98765 43210" aria-describedby="phone-help">
+        <p class="muted" id="phone-help" style="margin:6px 0 0">Cashfree needs a 10-digit Indian mobile number to start the payment. It is only used for this payment.</p>
+        </div>` : ""}
       </fieldset>
       <fieldset>
         <legend>Extras and coupon</legend>
@@ -1594,6 +1611,7 @@ store.get("/checkout/:slug", async (c) => {
     </div>
   </main>
   <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
+  ${gateways.some((g) => g.id === "cashfree") ? '<script src="https://sdk.cashfree.com/js/v3/cashfree.js" defer></script>' : ""}
   ${countdown && (countdownHtml(countdown, "checkout") || countdownHtml(countdown, "announcement")) ? COUNTDOWN_SCRIPT : ""}
   <script>
     var slug = ${JSON.stringify(p.slug)};
@@ -1664,9 +1682,16 @@ store.get("/checkout/:slug", async (c) => {
       // stuck on the generic invalid message.
       if (document.getElementById('coupon').value.trim()) quote(); });
     emailEl.addEventListener('input', function(){ if (!emailErr.hidden) validateEmail(true); });
+    function syncPhoneWrap(){
+      var wrap = document.getElementById('phone-wrap');
+      if (!wrap) return;
+      var gw = document.querySelector('input[name=gateway]:checked');
+      wrap.hidden = !(gw && gw.value === 'cashfree');
+    }
     document.querySelectorAll('input[name=gateway]').forEach(function(r){
-      r.addEventListener('change', quote);
+      r.addEventListener('change', function(){ syncPhoneWrap(); quote(); });
     });
+    syncPhoneWrap();
     document.getElementById('applyCoupon').addEventListener('click', quote);
     var bumpEl2 = document.getElementById('bump');
     if (bumpEl2) bumpEl2.addEventListener('change', function(){
@@ -1678,6 +1703,11 @@ store.get("/checkout/:slug", async (c) => {
       if (!/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email)) { showErr('Enter a valid email address.'); document.getElementById('email').focus(); return; }
       var gw = document.querySelector('input[name=gateway]:checked');
       if (!gw) { showErr('Choose a payment method.'); return; }
+      var phoneEl = document.getElementById('phone');
+      var phone = phoneEl ? phoneEl.value.trim() : '';
+      if (gw.value === 'cashfree' && phone.replace(/\D/g,'').length < 10) {
+        showErr('Cashfree needs your 10-digit Indian mobile number.'); if (phoneEl) phoneEl.focus(); return;
+      }
       if (!document.getElementById('terms').checked) { showErr('Please agree to the Terms of Service to continue.'); document.getElementById('terms').focus(); return; }
       var btn = document.getElementById('pay'); btn.disabled = true; btn.setAttribute('aria-busy','true'); btn.textContent = 'Processing…';
       if (window.__shelfstackIdentify) __shelfstackIdentify(email);
@@ -1686,7 +1716,7 @@ store.get("/checkout/:slug", async (c) => {
         var tsEl = document.querySelector('[name="cf-turnstile-response"]');
         var res = await fetch('/api/checkout/create' + countryQs, {method:'POST', headers:{'content-type':'application/json','idempotency-key':idempotencyKey},
           body: JSON.stringify({slug: slug, email: email, bump: !!(bumpEl2 && bumpEl2.checked),
-            coupon: document.getElementById('coupon').value.trim(), gateway: gw.value, attribution: attr(),
+            coupon: document.getElementById('coupon').value.trim(), gateway: gw.value, phone: phone, attribution: attr(),
             quoteFingerprint: quoteFingerprint,
             recovery: ${JSON.stringify(recovery)},
             idempotencyKey: idempotencyKey, turnstileToken: tsEl ? tsEl.value : '',
@@ -1705,6 +1735,12 @@ store.get("/checkout/:slug", async (c) => {
         }
         if (!res.ok) throw new Error(data.error || 'Checkout failed.');
         if (data.redirectUrl) { location.href = data.redirectUrl; return; }
+        if (data.cashfree) {
+          var cf = Cashfree({ mode: data.cashfree.mode });
+          var cfResult = await cf.checkout({ paymentSessionId: data.cashfree.paymentSessionId, redirectTarget: '_self' });
+          if (cfResult && cfResult.error) throw new Error(cfResult.error.message || 'Cashfree checkout could not start.');
+          return;
+        }
         if (data.razorpay) {
           var rzp = new Razorpay({
             key: data.razorpay.keyId, amount: data.razorpay.amount, currency: data.razorpay.currency,
@@ -1805,6 +1841,7 @@ store.post("/api/checkout/create", async (c) => {
     bump?: boolean;
     coupon?: string;
     gateway?: string;
+    phone?: string;
     termsAccepted?: boolean;
     gaClientId?: string;
     consent?: string | boolean | null;
@@ -1831,6 +1868,15 @@ store.post("/api/checkout/create", async (c) => {
     return c.json({ error: "This is a free lead magnet. Sign up on its download page instead of checking out." }, 400);
   }
   const gateway = body.gateway ?? "";
+  // Cashfree cannot create an order without a 10-digit Indian
+  // mobile number; validate before any pending order exists.
+  const customerPhone = gateway === "cashfree" ? normaliseIndianPhone(body.phone ?? "") : "";
+  if (gateway === "cashfree" && !customerPhone) {
+    return c.json(
+      { error: "Cashfree needs a valid 10-digit Indian mobile number to start payment." },
+      400,
+    );
+  }
   if (body.termsAccepted !== true) {
     return c.json(
       { error: "Please agree to the Terms of Service to continue." },
@@ -1855,7 +1901,7 @@ store.post("/api/checkout/create", async (c) => {
   // and PhonePe settle INR only, whatever the product base currency.
   const gateways = await availableGateways(c.env, q.currency);
   if (!gateways.some((g) => g.id === gateway)) {
-    const inrOnly = gateway === "razorpay" || gateway === "phonepe";
+    const inrOnly = gateway === "razorpay" || gateway === "phonepe" || gateway === "cashfree";
     return c.json(
       {
         error: inrOnly && q.currency !== "INR"
@@ -2037,8 +2083,9 @@ store.post("/api/checkout/create", async (c) => {
          terms_accepted_at, terms_policy_version, terms_policy_hash, consent_given,
          coupon_code, gateway, checkout_session_id, ref, utm_source, utm_medium, utm_campaign,
          variant, recovered_from_session_id, ga_client_id,
-         buyer_country, country_group, pricing_rule_id, pricing_source)
-       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         buyer_country, country_group, pricing_rule_id, pricing_source,
+         customer_phone)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       orderId,
       orderNumber,
@@ -2068,6 +2115,7 @@ store.post("/api/checkout/create", async (c) => {
       q.countryGroup,
       q.pricingRuleId,
       q.pricingSource,
+      customerPhone,
     ),
     c.env.DB.prepare(
       `INSERT INTO order_items (id, order_id, product_id, title_snapshot, price_minor, is_bump,
@@ -2174,6 +2222,20 @@ store.post("/api/checkout/create", async (c) => {
         .bind(payment.gatewayOrderId, orderId)
         .run();
       return respond({ orderId, checkoutSessionId: sessionId, redirectUrl: payment.redirectUrl });
+    }
+    if (gateway === "cashfree") {
+      const payment = await cashfreeCreateOrder(c.env, order, origin);
+      await c.env.DB.prepare("UPDATE orders SET gateway_order_id = ? WHERE id = ?")
+        .bind(payment.gatewayOrderId, orderId)
+        .run();
+      return respond({
+        orderId,
+        checkoutSessionId: sessionId,
+        cashfree: {
+          paymentSessionId: payment.paymentSessionId,
+          mode: payment.mode,
+        },
+      });
     }
     if (gateway === "paypal") {
       const { gatewayOrderId, approveUrl } = await paypalCreateOrder(c.env, order, origin);
@@ -2427,6 +2489,47 @@ store.get("/checkout/phonepe/return", async (c) => {
   } catch (err) {
     return c.html(
       simplePage("Payment issue", `<h1>PhonePe confirmation failed</h1><p>${esc(String(err).replace(/^Error:\s*/, "").slice(0, 300))}</p><p>Order ${esc(order.order_number)}. If money left your account, contact support.</p>`),
+      502,
+    );
+  }
+});
+
+store.get("/checkout/cashfree/return", async (c) => {
+  const orderId = c.req.query("order") ?? "";
+  const order = await getOrder(c.env, orderId);
+  if (!order) {
+    return c.html(simplePage("Payment issue", "<h1>We could not find that payment.</h1><p>Contact support with your order number.</p>"), 400);
+  }
+  const origin = new URL(c.req.url).origin;
+  try {
+    // The redirect alone never proves payment: always ask Cashfree.
+    const status = await cashfreeFetchOrder(c.env, order.order_number);
+    if (status.orderStatus === "PAID") {
+      const { order: paid, mismatch } = await completeOrder(
+        c.env, orderId, "cashfree", status.paymentId, origin, {},
+        {
+          amountMinor: status.amountMinor,
+          currency: status.currency,
+          gatewayOrderId: order.order_number,
+          orderReference: status.orderReference,
+        },
+      );
+      if (mismatch) {
+        return c.html(simplePage("Payment issue", `<h1>Payment amount does not match this order.</h1><p>Contact support with order ${esc(order.order_number)}. No download was issued.</p>`), 400);
+      }
+      return c.redirect(await postPaymentUrl(c.env, origin, paid ?? order));
+    }
+    if (status.orderStatus === "EXPIRED" || status.orderStatus === "TERMINATED") {
+      return c.html(
+        simplePage("Payment not completed", `<h1>Payment was not completed</h1><p>No money was taken for order ${esc(order.order_number)}. You can go back and try again.</p>`),
+      );
+    }
+    return c.html(
+      simplePage("Payment pending", `<h1>Payment is still confirming</h1><p>Cashfree has not confirmed order ${esc(order.order_number)} yet. Your download email will arrive as soon as it does — please do not pay again.</p>`),
+    );
+  } catch (err) {
+    return c.html(
+      simplePage("Payment issue", `<h1>Cashfree confirmation failed</h1><p>${esc(String(err).replace(/^Error:\\s*/, "").slice(0, 300))}</p><p>Order ${esc(order.order_number)}. If money left your account, contact support.</p>`),
       502,
     );
   }
@@ -3804,6 +3907,47 @@ store.post("/funnel/:sessionId/accept", async (c) => {
     if (outcome.kind === "redirect") {
       return c.redirect(outcome.url);
     }
+    if (outcome.kind === "cashfree") {
+      const chCf = await chrome(c.env);
+      return c.html(
+        storePage({
+          sensitive: true,
+          title: `Confirm payment · ${offer.product.title}`,
+          storeName: chCf.name,
+          pixelId: chCf.pixelId,
+          consentEnabled: chCf.consentEnabled,
+          theme: chCf.theme,
+          preconnect: chCf.preconnect,
+          extraHead: '<meta name="robots" content="noindex,nofollow">',
+          body: `<main class="wrap" id="main" tabindex="-1" style="max-width:560px;padding-top:40px;padding-bottom:48px">
+            <div class="card" style="text-align:center">
+              <h1>Confirm your add-on</h1>
+              <p>${esc(offer.product.title)} — <strong>${fmtMoney(child.total_minor, child.currency)}</strong></p>
+              <p class="muted">Payment is confirmed with Cashfree (UPI / card / netbanking).</p>
+              <button class="btn" id="pay" style="width:100%;font-size:18px;padding:16px" type="button">Pay ${fmtMoney(child.total_minor, child.currency)}</button>
+              <div class="err" id="err" role="alert"></div>
+              <p style="margin-top:14px"><a href="${esc(funnelBack)}">Back to offers</a></p>
+            </div>
+          </main>
+          <script src="https://sdk.cashfree.com/js/v3/cashfree.js" defer></script>
+          <script>
+            document.getElementById('pay').addEventListener('click', async function(){
+              var btn = this; btn.disabled = true;
+              try {
+                var cf = Cashfree({ mode: ${JSON.stringify(outcome.mode)} });
+                var result = await cf.checkout({ paymentSessionId: ${JSON.stringify(outcome.paymentSessionId)}, redirectTarget: '_self' });
+                if (result && result.error) throw new Error(result.error.message || 'Cashfree checkout could not start.');
+              } catch (e) {
+                var err = document.getElementById('err');
+                err.textContent = e.message || 'Cashfree checkout could not start.';
+                err.style.display = 'block';
+                btn.disabled = false;
+              }
+            });
+          </script>`,
+        }),
+      );
+    }
     // Razorpay second checkout, prefilled with the buyer's email.
     const ch = await chrome(c.env);
     const { name, pixelId, consentEnabled } = ch;
@@ -3987,7 +4131,7 @@ store.post("/api/__test/gateway-helpers", async (c) => {
     const slug = String(body.payload?.slug ?? "");
     const email = String(body.payload?.email ?? "pending@example.com");
     const gateway = String(body.payload?.gateway ?? "");
-    if (!["paypal", "razorpay", "stripe", "phonepe"].includes(gateway)) {
+    if (!["paypal", "razorpay", "stripe", "phonepe", "cashfree"].includes(gateway)) {
       return c.json({ error: "Bad gateway" }, 400);
     }
     const product = await c.env.DB.prepare(
@@ -4032,7 +4176,7 @@ store.post("/api/__test/gateway-helpers", async (c) => {
 // signature-verified payloads are ever processed here, and only
 // verified rows can be replayed later.
 
-for (const gateway of ["paypal", "razorpay", "stripe", "phonepe", "zeptomail"] as const) {
+for (const gateway of ["paypal", "razorpay", "stripe", "phonepe", "cashfree", "zeptomail"] as const) {
   store.post(`/webhooks/${gateway}`, async (c) => {
     const raw = await c.req.text();
     const origin = new URL(c.req.url).origin;
