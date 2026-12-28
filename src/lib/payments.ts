@@ -1,6 +1,6 @@
 // Order completion + delivery, and the gateway registry.
 // Adapters live in lib/paypal.ts, lib/razorpay.ts, lib/stripe.ts and
-// lib/phonepe.ts; the TEST gateway only works when the test_mode
+// lib/phonepe.ts and lib/cashfree.ts; the TEST gateway only works when the test_mode
 // setting is explicitly on. Completion is idempotent: safe to call
 // from return URLs, webhooks, funnel accepts and retries.
 
@@ -25,6 +25,7 @@ import { PAYPAL_SETTING_KEYS, paypalConfigured } from "./paypal";
 import { RAZORPAY_SETTING_KEYS, razorpayConfigured } from "./razorpay";
 import { STRIPE_SETTING_KEYS, stripeConfigured } from "./stripe";
 import { PHONEPE_SETTING_KEYS, phonepeConfigured } from "./phonepe";
+import { CASHFREE_SETTING_KEYS, cashfreeConfigured } from "./cashfree";
 import { reorderUrl } from "./customize";
 import { gatewaySupportsCurrency } from "./geo";
 import {
@@ -63,6 +64,7 @@ export const PAYMENT_SETTING_KEYS = [
   ...RAZORPAY_SETTING_KEYS,
   ...STRIPE_SETTING_KEYS,
   ...PHONEPE_SETTING_KEYS,
+  ...CASHFREE_SETTING_KEYS,
   "funnel_link_hours",
   "meta_pixel_id",
   "meta_capi_token",
@@ -110,6 +112,7 @@ export interface OrderRow {
   stripe_customer_id: string;
   stripe_payment_method_id: string;
   paypal_vault_id: string;
+  customer_phone: string;
   recovered_from_session_id: string | null;
   paid_at: string | null;
   refunded_at: string | null;
@@ -139,6 +142,9 @@ export async function availableGateways(
   }
   if (phonepeConfigured(s) && gatewaySupportsCurrency("phonepe", currency)) {
     out.push({ id: "phonepe", label: "UPI / Card (PhonePe)" });
+  }
+  if (cashfreeConfigured(s) && gatewaySupportsCurrency("cashfree", currency)) {
+    out.push({ id: "cashfree", label: "UPI / Card / Netbanking (Cashfree)" });
   }
   if (s.test_mode === "1") {
     out.push({ id: "test", label: "TEST gateway (no real money)" });
@@ -517,6 +523,7 @@ export const REAL_GATEWAYS = new Set([
   "razorpay",
   "stripe",
   "phonepe",
+  "cashfree",
 ]);
 
 // Returns a mismatch reason, or "" when the verified payment binds

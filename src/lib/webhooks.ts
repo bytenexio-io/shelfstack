@@ -20,6 +20,10 @@ import {
   phonepeVerifyV1Callback,
   phonepeVerifyV2Webhook,
 } from "./phonepe";
+import {
+  cashfreeAmountToMinor,
+  cashfreeVerifyWebhook,
+} from "./cashfree";
 import { applyRefund } from "./refunds";
 
 export async function logWebhook(
@@ -78,6 +82,15 @@ export function webhookDedupeKey(
       return entity?.id
         ? `razorpay:${String(parsed.event ?? "")}:${entity.id}`
         : "";
+    }
+    if (gateway === "cashfree") {
+      const data = (parsed.data ?? {}) as Record<string, unknown>;
+      const payment = (data.payment ?? {}) as Record<string, unknown>;
+      const refund = (data.refund ?? {}) as Record<string, unknown>;
+      const ref = String(
+        payment.cf_payment_id ?? refund.cf_refund_id ?? refund.refund_id ?? "",
+      );
+      return ref ? `cashfree:${String(parsed.type ?? "")}:${ref}` : "";
     }
     if (gateway === "phonepe") {
       if (typeof parsed.response === "string") {
@@ -506,6 +519,144 @@ export async function processWebhookPayload(
     return { eventType, externalId, processed, error };
   }
 
+  if (gateway === "cashfree") {
+    // PAYMENT_SUCCESS_WEBHOOK completes through central amount
+    // binding: the signed payload's payment_amount (decimal
+    // rupees), currency and order reference must match the pending
+    // order exactly, or the order stays pending + needs-attention.
+    // REFUND_STATUS_WEBHOOK syncs refunds issued in the Cashfree
+    // dashboard; refunds we issued ourselves are recognised by
+    // refund id and never double-counted.
+    let payload: {
+      type?: string;
+      data?: {
+        order?: {
+          order_id?: string;
+          order_amount?: number;
+          order_currency?: string;
+          order_tags?: { shelfstack_order_id?: string } | null;
+        };
+        payment?: {
+          cf_payment_id?: string | number;
+          payment_status?: string;
+          payment_amount?: number;
+          payment_currency?: string;
+        };
+        refund?: {
+          refund_id?: string;
+          cf_refund_id?: string | number;
+          refund_amount?: number;
+          refund_status?: string;
+        };
+      };
+    } = {};
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return { eventType: "", externalId: "", processed: false, error: "Invalid JSON payload" };
+    }
+    const type = payload.type ?? "";
+    const orderBlock = payload.data?.order ?? {};
+    const payment = payload.data?.payment ?? {};
+    const refund = payload.data?.refund ?? {};
+    let processed = false;
+    let error = "";
+    try {
+      const findOrder = async () => {
+        const tagId = orderBlock.order_tags?.shelfstack_order_id ?? "";
+        if (tagId) {
+          const byId = await getOrder(env, tagId);
+          if (byId) return byId;
+        }
+        if (orderBlock.order_id) {
+          const row = await env.DB.prepare(
+            "SELECT id FROM orders WHERE order_number = ?",
+          )
+            .bind(orderBlock.order_id)
+            .first<{ id: string }>();
+          if (row) return getOrder(env, row.id);
+        }
+        return null;
+      };
+      if (
+        type === "PAYMENT_SUCCESS_WEBHOOK" &&
+        String(payment.payment_status ?? "").toUpperCase() === "SUCCESS"
+      ) {
+        const order = await findOrder();
+        if (!order) {
+          error = `Order ${orderBlock.order_id ?? "(none)"} not found`;
+        } else {
+          const { order: paid, mismatch } = await completeOrder(
+            env,
+            order.id,
+            "cashfree",
+            String(payment.cf_payment_id ?? ""),
+            origin,
+            {},
+            {
+              amountMinor: cashfreeAmountToMinor(
+                payment.payment_amount ?? orderBlock.order_amount,
+              ),
+              currency: String(
+                payment.payment_currency ?? orderBlock.order_currency ?? "",
+              ).toUpperCase(),
+              gatewayOrderId: orderBlock.order_id ?? "",
+              orderReference:
+                orderBlock.order_tags?.shelfstack_order_id ??
+                orderBlock.order_id ??
+                "",
+            },
+          );
+          processed = Boolean(paid) && !mismatch;
+          if (mismatch) error = mismatch;
+        }
+      } else if (type === "REFUND_STATUS_WEBHOOK") {
+        const status = String(refund.refund_status ?? "").toUpperCase();
+        if (status === "SUCCESS") {
+          const order = await findOrder();
+          if (!order) {
+            processed = true; // unknown order: acknowledge
+          } else {
+            const gatewayRefundId = String(refund.refund_id ?? refund.cf_refund_id ?? "");
+            const existing = gatewayRefundId
+              ? await env.DB.prepare(
+                  "SELECT id FROM refunds WHERE order_id = ? AND gateway_refund_id = ?",
+                )
+                  .bind(order.id, gatewayRefundId)
+                  .first<{ id: string }>()
+              : null;
+            const amountMinor = cashfreeAmountToMinor(refund.refund_amount);
+            const remaining = order.total_minor - (order.refunded_minor ?? 0);
+            if (!existing && amountMinor !== null && amountMinor > 0 && remaining > 0) {
+              await applyRefund(env, order, {
+                refundRowId: crypto.randomUUID(),
+                gatewayRefundId,
+                amountMinor: Math.min(amountMinor, remaining),
+                actor: "cashfree-webhook",
+                status: "SUCCESS",
+              });
+            }
+            processed = true;
+          }
+        } else {
+          processed = true; // PENDING/CANCELLED/etc: nothing to book yet
+        }
+      } else {
+        processed = true; // failed / user-dropped / other: acknowledge
+      }
+    } catch (err) {
+      error = String(err).slice(0, 300);
+    }
+    return {
+      eventType: type,
+      externalId: String(
+        payment.cf_payment_id ?? refund.cf_refund_id ?? refund.refund_id ?? "",
+      ),
+      processed,
+      error,
+    };
+  }
+
   if (gateway === "zeptomail") {
     let payload: Record<string, unknown> = {};
     try {
@@ -586,6 +737,7 @@ export async function verifyWebhook(
     return razorpayVerifyWebhook(env, raw, headers.get("x-razorpay-signature") ?? "");
   }
   if (gateway === "stripe") return stripeVerifyWebhook(env, headers, raw);
+  if (gateway === "cashfree") return cashfreeVerifyWebhook(env, headers, raw);
   if (gateway === "phonepe") {
     if (await phonepeVerifyV2Webhook(env, headers)) return true;
     try {

@@ -165,7 +165,7 @@ function totpCode(secretBase32, offsetSteps = 0) {
 // setup state is detected via /setup redirect, detail needs auth.
 const health = await (await req("/api/health", { auth: false })).json();
 check("health endpoint shallow: ok + version, no config disclosure",
-  health.ok === true && health.version === "0.14.0" &&
+  health.ok === true && health.version === "0.15.0" &&
   !("checks" in health) && !("configured" in health) &&
   !("setupDone" in health), JSON.stringify(health));
 const healthDetailAnon = await req("/api/health?detail=1", { auth: false });
@@ -277,8 +277,8 @@ check("security headers present (nosniff, frame, referrer, permissions)",
   (homeRes.headers.get("permissions-policy") ?? "").includes("camera=()"));
 const health2 = await (await req("/api/health?detail=1")).json();
 check("extended health (admin): migration level + configured summary, no secrets",
-  health2.ok === true && String(health2.migrationLevel).includes("0013") &&
-  health2.version === "0.14.0" &&
+  health2.ok === true && String(health2.migrationLevel).includes("0014") &&
+  health2.version === "0.15.0" &&
   health2.configured.email === true && health2.configured.payments.testMode === true &&
   health2.configured.turnstile === false &&
   !JSON.stringify(health2).includes("fake-secret"), JSON.stringify(health2.configured));
@@ -3048,7 +3048,7 @@ async function freshDownloadPath(thankYouPath) {
 const settingsPageH = await (await req("/admin/settings")).text();
 check("settings shows watermark + updates cards, version, placeholder repo, CPU honesty",
   settingsPageH.includes('id="watermark"') && settingsPageH.includes('id="updates"') &&
-  settingsPageH.includes("Shelfstack v0.14.0") &&
+  settingsPageH.includes("Shelfstack v0.15.0") &&
   settingsPageH.includes("shinchan1907/shelfstack") &&
   settingsPageH.includes("Workers Paid is recommended") &&
   settingsPageH.includes("Check for updates now"));
@@ -3246,10 +3246,10 @@ check("backup re-import preserves pdf_watermark_enabled",
 
 // ---------- Update notice ----------
 const healthH = await (await req("/api/health", { auth: false })).json();
-check("health reports current version 0.14.0", healthH.version === "0.14.0");
+check("health reports current version 0.15.0", healthH.version === "0.15.0");
 const adminHomeH = await (await req("/admin")).text();
 check("admin footer shows current version",
-  adminHomeH.includes("Shelfstack v0.14.0") && adminHomeH.includes("Check for updates"));
+  adminHomeH.includes("Shelfstack v0.15.0") && adminHomeH.includes("Check for updates"));
 
 async function updateCheck(body) {
   const res = await req("/admin/api/updates/check", {
@@ -3292,8 +3292,8 @@ check("tags fallback picks highest semver tag, ignores junk",
 const newerRel = await updateCheck({
   testPayload: {
     release: {
-      tag_name: "v0.15.0", name: "Next increment",
-      html_url: "https://example.com/releases/v0.15.0",
+      tag_name: "v0.16.0", name: "Next increment",
+      html_url: "https://example.com/releases/v0.16.0",
       body: "Changelog notes",
     },
   },
@@ -3301,20 +3301,20 @@ const newerRel = await updateCheck({
 check("injected newer release reports update available",
   newerRel.json.update?.status === "ok" &&
   newerRel.json.update?.updateAvailable === true &&
-  newerRel.json.update?.latestVersion === "0.15.0" &&
-  newerRel.json.update?.currentVersion === "0.14.0");
+  newerRel.json.update?.latestVersion === "0.16.0" &&
+  newerRel.json.update?.currentVersion === "0.15.0");
 const bannerPage = await (await req("/admin")).text();
 check("admin banner shows newer version, changelog link, Sync fork instructions, dismiss",
-  bannerPage.includes("Shelfstack 0.15.0 is available") &&
-  bannerPage.includes("https://example.com/releases/v0.15.0") &&
+  bannerPage.includes("Shelfstack 0.16.0 is available") &&
+  bannerPage.includes("https://example.com/releases/v0.16.0") &&
   bannerPage.includes("Sync fork") &&
   bannerPage.includes("/admin/updates/dismiss"));
-await postForm("/admin/updates/dismiss", { version: "0.15.0" });
+await postForm("/admin/updates/dismiss", { version: "0.16.0" });
 const dismissedPage = await (await req("/admin")).text();
 const settingsDismissed = await (await req("/admin/settings")).text();
 check("dismiss hides banner for that version; settings still shows it dismissed",
-  !dismissedPage.includes("Shelfstack 0.15.0 is available") &&
-  settingsDismissed.includes("0.15.0 is available") &&
+  !dismissedPage.includes("Shelfstack 0.16.0 is available") &&
+  settingsDismissed.includes("0.16.0 is available") &&
   settingsDismissed.includes("dismissed"));
 
 // Check failure: settings-only "could not check", no banner.
@@ -3821,7 +3821,7 @@ check("product editor rail: status seg, slug copy, SEO preview, adv sections",
   editorUi.includes("seo-preview") && editorUi.includes('class="adv"') &&
   editorUi.includes("data-dirty-bar") && editorUi.includes('name="status"'));
 check("settings subnav covers all sections + secret status + danger zone",
-  ["#razorpay", "#stripe", "#phonepe", "#funnel", "#meta", "#turnstile", "#watermark", "#updates", "#danger"]
+  ["#razorpay", "#stripe", "#phonepe", "#cashfree", "#funnel", "#meta", "#turnstile", "#watermark", "#updates", "#danger"]
     .every((a) => settingsUi.includes(a)) &&
   settingsUi.includes("secret-status") && settingsUi.includes("data-secret-show"));
 check("home creator head + price pill + whole-card links",
@@ -4610,8 +4610,10 @@ for (const path of ["/admin/analytics", "/admin/theme", "/admin/theme?tab=custom
   check(`v0.14 tabbed admin pageV014 ${path}`, pageV014.status === 200 && textV014.includes("admin-tabs"));
 }
 const cssAssetV014V014 = await (await fetch(`${base}/assets/shelfstack.css`)).text();
-check("v0.14 admin palette: indigo accent + neutral tokens in stylesheet",
-  cssAssetV014V014.includes("#4338CA") && cssAssetV014V014.includes("#E2E8F0") && cssAssetV014V014.includes("#0B1220") &&
+check("v0.15 admin palette: dark sidebar + black primary, no indigo tokens",
+  !cssAssetV014V014.includes("#4338CA") && !cssAssetV014V014.includes("#6366F1") &&
+  !cssAssetV014V014.includes("#A5B4FC") && cssAssetV014V014.includes("--a-sidebar-bg:#1A1A1A") &&
+  cssAssetV014V014.includes("--ss-primary:#1A1A1A") && cssAssetV014V014.includes("#CDFEE1") &&
   cssAssetV014V014.includes(".admin-tabs") && cssAssetV014V014.includes("body.theme-bold") &&
   cssAssetV014V014.includes("body.theme-editorial") && cssAssetV014V014.includes("body.theme-minimal"));
 const galleryV014 = await (await req("/admin/theme")).text();
@@ -4702,6 +4704,185 @@ check("v0.14 admin stays unframeable, preview frame-src self allowed",
   adminFrameResV014.headers.get("x-frame-options") === "DENY" &&
   adminCspV014.includes("frame-ancestors 'none'") &&
   adminCspV014.includes("frame-src 'self'"));
+
+// ---------- v0.15.0: Shopify-grade admin + Cashfree gateway ----------
+await refreshCsrf();
+const cssV015 = await (await fetch(`${base}/assets/shelfstack.css`)).text();
+check("v0.15 custom scrollbars: webkit + Firefox thin, sidebar invisible/hover",
+  cssV015.includes("scrollbar-width:thin") &&
+  cssV015.includes("*::-webkit-scrollbar-thumb") &&
+  cssV015.includes(".admin-sidebar{scrollbar-width:none}") &&
+  cssV015.includes(".admin-sidebar:hover::-webkit-scrollbar-thumb"));
+check("v0.15 admin patterns: dark sidebar, store avatar, settings rows, skeleton",
+  cssV015.includes("--a-sidebar-active:#2E2E2E") &&
+  cssV015.includes(".store-avatar") &&
+  cssV015.includes(".settings-row") &&
+  cssV015.includes(".ss-skeleton"));
+const adminHomeV015 = await (await req("/admin")).text();
+check("v0.15 topbar store identity with avatar initial",
+  adminHomeV015.includes("store-avatar") && adminHomeV015.includes("store-identity"));
+// Cashfree settings (fake credentials), masking, health.
+await saveSettingsPartial({
+  cashfree_enabled: "1", _checkbox_cashfree_enabled: "1",
+  cashfree_env: "sandbox",
+  cashfree_app_id: "TEST-smoke-app-id",
+  cashfree_secret_key: "cf-smoke-secret-value",
+});
+const maskedCf = await (await req("/admin/api/settings")).json();
+check("cashfree secret masked in settings API, app id visible",
+  maskedCf.cashfree_enabled === "1" &&
+  maskedCf.cashfree_app_id === "TEST-smoke-app-id" &&
+  !maskedCf.cashfree_secret_key.includes("cf-smoke-secret"));
+const healthCf = await (await req("/api/health?detail=1")).json();
+check("health reports cashfree configured",
+  healthCf.configured.payments.cashfree === true);
+const settingsCf = await (await req("/admin/settings")).text();
+check("settings has Cashfree section + webhook URL",
+  settingsCf.includes('id="cashfree"') &&
+  settingsCf.includes("/webhooks/cashfree") &&
+  settingsCf.includes("PAYMENT_SUCCESS_WEBHOOK"));
+const checkoutInrCf = await (await req(`/checkout/inr-${runId}`, { auth: false })).text();
+check("INR checkout offers Cashfree with phone field + SDK",
+  checkoutInrCf.includes("Cashfree") &&
+  checkoutInrCf.includes('id="phone"') &&
+  checkoutInrCf.includes("sdk.cashfree.com/js/v3/cashfree.js"));
+const checkoutUsdCf = await (await req(`/checkout/cookbook-${runId}`, { auth: false })).text();
+check("USD checkout does not offer Cashfree (INR only)",
+  !checkoutUsdCf.includes('value="cashfree"'));
+// Create without a valid phone is refused before any order exists.
+const cfNoPhone = await req("/api/checkout/create", {
+  auth: false, method: "POST",
+  headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.77" },
+  body: JSON.stringify({
+    slug: `inr-${runId}`, email: "cf-nophone@example.com",
+    gateway: "cashfree", termsAccepted: true,
+  }),
+});
+check("cashfree checkout without phone rejected 400", cfNoPhone.status === 400);
+await cfNoPhone.text();
+// Signed webhook: bad signature, cheap substitution, exact amount.
+const cfPending = await (await req("/api/__test/gateway-helpers", {
+  auth: false, method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ action: "pending-order", payload: {
+    slug: `inr-${runId}`, email: "cashfree-buyer@example.com", gateway: "cashfree",
+  } }),
+})).json();
+function cfSigned(payload, secret, ts) {
+  return createHmac("sha256", secret).update(ts + payload).digest("base64");
+}
+function cfPayload(amount, paymentId) {
+  return JSON.stringify({
+    type: "PAYMENT_SUCCESS_WEBHOOK",
+    event_time: new Date().toISOString(),
+    data: {
+      order: {
+        order_id: cfPending.orderNumber,
+        order_amount: amount,
+        order_currency: "INR",
+        order_tags: { shelfstack_order_id: cfPending.orderId },
+      },
+      payment: {
+        cf_payment_id: paymentId,
+        payment_status: "SUCCESS",
+        payment_amount: amount,
+        payment_currency: "INR",
+      },
+    },
+  });
+}
+const cfTs = String(Date.now());
+const cfExact = cfPayload(499.0, "cf_pay_smoke_1");
+const cfHookBad = await req("/webhooks/cashfree", {
+  auth: false, method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "x-webhook-timestamp": cfTs,
+    "x-webhook-signature": cfSigned(cfExact, "wrong-secret", cfTs),
+  },
+  body: cfExact,
+});
+check("cashfree webhook with bad signature rejected", cfHookBad.status === 400);
+await cfHookBad.text();
+const cfCheap = cfPayload(1.0, "cf_pay_smoke_cheap");
+const cfHookCheap = await req("/webhooks/cashfree", {
+  auth: false, method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "x-webhook-timestamp": cfTs,
+    "x-webhook-signature": cfSigned(cfCheap, "cf-smoke-secret-value", cfTs),
+  },
+  body: cfCheap,
+});
+check("cashfree cheap-payment webhook acknowledged", cfHookCheap.status === 200);
+await cfHookCheap.text();
+const cfOrderCheapPage = await (await req(`/admin/orders/${cfPending.orderId}`)).text();
+check("cashfree cheap payment does not complete; flagged needs-attention",
+  cfOrderCheapPage.includes("Pending") &&
+  cfOrderCheapPage.includes("Needs attention"));
+const cfHook = await req("/webhooks/cashfree", {
+  auth: false, method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "x-webhook-timestamp": cfTs,
+    "x-webhook-signature": cfSigned(cfExact, "cf-smoke-secret-value", cfTs),
+  },
+  body: cfExact,
+});
+check("valid cashfree webhook accepted", cfHook.status === 200);
+await cfHook.text();
+const cfOrderPage = await (await req(`/admin/orders/${cfPending.orderId}`)).text();
+check("cashfree exact-amount webhook completes the INR order",
+  cfOrderPage.includes("Paid") && cfOrderPage.includes("cashfree"));
+// Duplicate delivery is deduped, order stays paid exactly once.
+const cfHookDup = await req("/webhooks/cashfree", {
+  auth: false, method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "x-webhook-timestamp": cfTs,
+    "x-webhook-signature": cfSigned(cfExact, "cf-smoke-secret-value", cfTs),
+  },
+  body: cfExact,
+});
+const cfDupBody = await cfHookDup.json().catch(() => ({}));
+check("cashfree duplicate webhook deduped",
+  cfHookDup.status === 200 && cfDupBody.duplicate === true);
+// Dashboard refund sync via REFUND_STATUS_WEBHOOK (partial).
+const cfRefundPayload = JSON.stringify({
+  type: "REFUND_STATUS_WEBHOOK",
+  event_time: new Date().toISOString(),
+  data: {
+    order: {
+      order_id: cfPending.orderNumber,
+      order_amount: 499.0,
+      order_currency: "INR",
+      order_tags: { shelfstack_order_id: cfPending.orderId },
+    },
+    refund: {
+      refund_id: "cf_refund_smoke_1",
+      cf_refund_id: "99887766",
+      refund_amount: 100.0,
+      refund_status: "SUCCESS",
+    },
+  },
+});
+const cfRefundHook = await req("/webhooks/cashfree", {
+  auth: false, method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "x-webhook-timestamp": cfTs,
+    "x-webhook-signature": cfSigned(cfRefundPayload, "cf-smoke-secret-value", cfTs),
+  },
+  body: cfRefundPayload,
+});
+check("cashfree refund webhook accepted", cfRefundHook.status === 200);
+await cfRefundHook.text();
+const cfOrderRefundedPage = await (await req(`/admin/orders/${cfPending.orderId}`)).text();
+check("cashfree dashboard refund reflected on order (partial)",
+  cfOrderRefundedPage.includes("Refunded so far"));
+const backupCfText = await (await req("/admin/data/export.json")).text();
+check("backup contains no cashfree secret",
+  !backupCfText.includes("cf-smoke-secret-value") &&
+  !backupCfText.includes('"cashfree_secret_key"'));
 
 // Rate limiting: deterministic 429 on the download limiter, isolated
 // to a fake client IP so it cannot poison other checks.

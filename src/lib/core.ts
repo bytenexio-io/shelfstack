@@ -33,7 +33,7 @@ export type AppEnv = {
 // deploy orphans HTML rendered by the previous build (old markup /
 // stylesheet links) instead of serving it for the cache TTL.
 // Bump with every release, alongside package.json APP_VERSION.
-export const HTML_CACHE_BUILD = "0.14.0";
+export const HTML_CACHE_BUILD = "0.15.0";
 
 export function esc(s: string): string {
   return s
@@ -292,6 +292,7 @@ export const SECRET_SETTING_KEYS = new Set([
   "phonepe_salt_key",
   "phonepe_client_secret",
   "phonepe_webhook_password",
+  "cashfree_secret_key",
 ]);
 
 async function encryptionKey(master: string): Promise<CryptoKey> {

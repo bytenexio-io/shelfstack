@@ -188,7 +188,7 @@ app.use("*", async (c, next) => {
       try {
         const shellSettings = await getSettings(c.env, [
           "test_mode", "email_from_address",
-          "paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled",
+          "paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled", "cashfree_enabled",
         ]);
         const testMode = shellSettings.test_mode === "1";
         html = html.replace(
@@ -206,7 +206,7 @@ app.use("*", async (c, next) => {
         }
         const setupIncomplete =
           !shellSettings.email_from_address ||
-          !["paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled"].some(
+          !["paypal_enabled", "razorpay_enabled", "stripe_enabled", "phonepe_enabled", "cashfree_enabled"].some(
             (k) => shellSettings[k] === "1",
           );
         if (setupIncomplete) {
@@ -429,6 +429,7 @@ app.get("/api/health", async (c) => {
       razorpay: false,
       stripe: false,
       phonepe: false,
+      cashfree: false,
       testMode: false,
     },
     turnstile: false,
@@ -461,6 +462,9 @@ app.get("/api/health", async (c) => {
         "phonepe_client_secret",
         "phonepe_merchant_id",
         "phonepe_salt_key",
+        "cashfree_enabled",
+        "cashfree_app_id",
+        "cashfree_secret_key",
         "test_mode",
       ]);
       configured = {
@@ -481,6 +485,9 @@ app.get("/api/health", async (c) => {
             s.phonepe_enabled === "1" &&
               ((s.phonepe_client_id && s.phonepe_client_secret) ||
                 (s.phonepe_merchant_id && s.phonepe_salt_key)),
+          ),
+          cashfree: Boolean(
+            s.cashfree_enabled === "1" && s.cashfree_app_id && s.cashfree_secret_key,
           ),
           testMode: s.test_mode === "1",
         },

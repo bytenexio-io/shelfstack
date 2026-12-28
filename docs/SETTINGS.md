@@ -110,6 +110,57 @@ run a full sandbox payment + refund. This adapter is implemented from
 PhonePe's published documentation and checksum scheme and has not been
 live-tested against a real merchant account yet.
 
+## Cashfree Payment Gateway (INR only)
+
+Cashfree only appears at checkout for INR orders. Amounts are sent to
+Cashfree in decimal rupees (499.00), converted from Shelfstack's
+paise at the gateway boundary. Cashfree requires the buyer's
+10-digit Indian mobile number to create an order, so checkout shows
+a phone field when Cashfree is the chosen payment method; the number
+is stored on the order (for funnel add-on checkouts on the same
+gateway) and is not shown on storefront pages.
+
+1. In the Cashfree Merchant Dashboard go to **Developers → API
+   Keys**. In **Test mode** generate sandbox keys; copy the
+   **App ID** and **Secret key**.
+2. In Shelfstack Settings → Cashfree: enable Cashfree, choose
+   **Sandbox**, paste App ID + Secret key (encrypted at rest, shown
+   masked; changing gateway credentials needs step-up password
+   confirmation), and save.
+3. Webhooks: in the Cashfree dashboard (**Developers → Webhooks**)
+   add `https://YOUR-DOMAIN/webhooks/cashfree` and subscribe to
+   `PAYMENT_SUCCESS_WEBHOOK`, `PAYMENT_FAILED_WEBHOOK` and
+   `REFUND_STATUS_WEBHOOK`. There is no separate webhook secret:
+   Shelfstack verifies `x-webhook-signature` =
+   base64(HMAC-SHA256(secret key, `x-webhook-timestamp` + raw body)).
+   The same URL is also sent as `notify_url` on every order.
+4. Test: buy an INR product choosing Cashfree, enter a mobile
+   number, and pay with Cashfree's sandbox test UPI/card. The buyer
+   pays in Cashfree's hosted checkout (Cashfree.js drop-in) and is
+   redirected back; Shelfstack re-fetches the order from Cashfree
+   before completing it — a redirect alone never marks an order
+   paid. The signed webhook completes the order too, whichever
+   arrives first; a paid amount that does not match the order total
+   never delivers and flags the order for review instead.
+5. Refunds: Admin → Orders → **Refund via gateway** uses Cashfree's
+   refund API (`STANDARD` speed; status may stay `PENDING` for a
+   while). Refunds issued in the Cashfree dashboard are picked up
+   from `REFUND_STATUS_WEBHOOK` and reflected on the order without
+   double-counting refunds Shelfstack issued itself.
+6. Go live: switch Environment to **Production** and paste live
+   App ID + Secret key, then place one small real order and refund
+   it before announcing.
+
+Notes: discount rules can target the Cashfree gateway; UPI-vs-card
+instrument rules still do not restrict the instrument inside
+Cashfree's checkout (same limitation as the other gateways).
+One-click funnel charging is not available on Cashfree — add-on
+offers use a prefilled second Cashfree checkout. This adapter is
+implemented from Cashfree's documented PG API (pinned
+`x-api-version: 2025-01-01`) and signed-payload tests; verify
+end-to-end in Cashfree sandbox on your own account before selling
+live.
+
 ## PayPal one-click upsells (Vault, opt-in)
 
 Settings → PayPal → **Save payment method for one-click upsells** is off

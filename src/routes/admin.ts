@@ -454,6 +454,7 @@ async function isSensitiveAdminAction(
           "stripe_enabled", "stripe_publishable_key", "stripe_save_card",
           "phonepe_enabled", "phonepe_env", "phonepe_merchant_id",
           "phonepe_client_id", "phonepe_webhook_username",
+          "cashfree_enabled", "cashfree_env", "cashfree_app_id",
           "email_from_address", "email_from_name", "smtp_port",
           "smtp_username", "smtp_from",
           "custom_code_enabled",
@@ -620,6 +621,14 @@ function gatewayStatus(s: Record<string, string>): Array<{
       ),
       mode: s.phonepe_env === "production" ? "live" : "test",
     },
+    {
+      key: "cashfree",
+      name: "Cashfree",
+      configured: Boolean(
+        s.cashfree_enabled === "1" && s.cashfree_app_id && s.cashfree_secret_key,
+      ),
+      mode: s.cashfree_env === "production" ? "live" : "test",
+    },
   ];
 }
 
@@ -746,6 +755,7 @@ admin.get("/admin", async (c) => {
         "stripe_enabled", "stripe_publishable_key", "stripe_secret_key",
         "phonepe_enabled", "phonepe_env", "phonepe_client_id",
         "phonepe_client_secret", "phonepe_merchant_id", "phonepe_salt_key",
+        "cashfree_enabled", "cashfree_env", "cashfree_app_id", "cashfree_secret_key",
       ]),
       c.env.DB.prepare(
         `SELECT currency, COUNT(*) AS orders, COALESCE(SUM(total_minor - COALESCE(refunded_minor,0)),0) AS total
@@ -840,8 +850,8 @@ admin.get("/admin", async (c) => {
         : anyGateway
           ? "A gateway is configured with test credentials. Switch to live keys before selling for real."
           : testMode
-            ? "TEST MODE is on, so you can try checkout now. Add PayPal, Razorpay, Stripe or PhonePe to take real payments."
-            : "Connect PayPal, Razorpay, Stripe or PhonePe so buyers can pay you.",
+            ? "TEST MODE is on, so you can try checkout now. Add PayPal, Razorpay, Stripe, PhonePe or Cashfree to take real payments."
+            : "Connect PayPal, Razorpay, Stripe, PhonePe or Cashfree so buyers can pay you.",
       href: "/admin/settings#payments",
       cta: "Payment settings",
     },
@@ -926,7 +936,7 @@ admin.get("/admin", async (c) => {
   const exceptions = [
     lowStock.length ? `<div class="exception-banner" role="alert">${icon("alert", 20)}<div><strong>Low stock:</strong> ${lowStock.map((prod) => `${esc(prod.title)} (${prod.available} available)`).join(", ")}. <a href="/admin/inventory">Manage inventory</a>.</div></div>` : "",
     testMode ? `<div class="exception-banner" role="note">${icon("alert", 20)}<div><strong>TEST MODE is on.</strong> Checkout uses the simulated TEST gateway — no real money moves. Turn it off in <a href="/admin/settings#store">Settings → Store</a> before selling for real.</div></div>` : "",
-    !anyGateway && !testMode ? `<div class="exception-banner" role="note">${icon("alert", 20)}<div><strong>No payment gateway is configured.</strong> Buyers cannot pay yet. <a href="/admin/settings#payments">Connect PayPal, Razorpay, Stripe or PhonePe</a>.</div></div>` : "",
+    !anyGateway && !testMode ? `<div class="exception-banner" role="note">${icon("alert", 20)}<div><strong>No payment gateway is configured.</strong> Buyers cannot pay yet. <a href="/admin/settings#payments">Connect PayPal, Razorpay, Stripe, PhonePe or Cashfree</a>.</div></div>` : "",
     !emailOk ? `<div class="exception-banner" role="note">${icon("mail", 20)}<div><strong>Email delivery is not set up.</strong> Buyers receive download links by email. <a href="/admin/settings#email">Connect ZeptoMail or SMTP</a>.</div></div>` : "",
   ].join("");
 
@@ -1937,7 +1947,7 @@ admin.get("/admin/orders", async (c) => {
   const binds: string[] = [];
   if (q) { where.push("(order_number LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')"); binds.push(`%${escapeLike(q)}%`, `%${escapeLike(q)}%`); }
   if (status) { where.push("status = ?"); binds.push(status); }
-  const gateway = ["test", "stripe", "paypal", "razorpay", "phonepe", "coupon"].includes(c.req.query("gateway") ?? "")
+  const gateway = ["test", "stripe", "paypal", "razorpay", "phonepe", "cashfree", "coupon"].includes(c.req.query("gateway") ?? "")
     ? c.req.query("gateway")! : "";
   if (gateway) { where.push("gateway = ?"); binds.push(gateway); }
   const attention = c.req.query("attention") === "1";
@@ -2666,6 +2676,7 @@ const CHECKBOX_SETTING_KEYS = new Set([
   "stripe_enabled",
   "stripe_save_card",
   "phonepe_enabled",
+  "cashfree_enabled",
   "consent_banner_enabled",
   "tax_prices_include_tax",
   "turnstile_enabled",
@@ -2718,7 +2729,7 @@ admin.get("/admin/settings", async (c) => {
       version: appVersion(c.env),
       body: `<div class="settings-layout">
       <nav class="settings-subnav" aria-label="Settings sections" data-settings-subnav>
-        <a href="#store">Store</a><a href="#email">Email</a><a href="#payments">PayPal</a><a href="#razorpay">Razorpay</a><a href="#stripe">Stripe</a><a href="#phonepe">PhonePe</a><a href="#funnel">Funnel &amp; recovery</a><a href="#meta">Meta tracking</a><a href="#tax">Tax &amp; business</a><a href="#advanced">Privacy &amp; consent</a><a href="#turnstile">Turnstile</a><a href="#watermark">PDF watermark</a><a href="#updates">Updates</a><a href="/admin/integrations">Integrations</a><a href="#danger">Danger zone</a>
+        <a href="#store">Store</a><a href="#email">Email</a><a href="#payments">PayPal</a><a href="#razorpay">Razorpay</a><a href="#stripe">Stripe</a><a href="#phonepe">PhonePe</a><a href="#cashfree">Cashfree</a><a href="#funnel">Funnel &amp; recovery</a><a href="#meta">Meta tracking</a><a href="#tax">Tax &amp; business</a><a href="#advanced">Privacy &amp; consent</a><a href="#turnstile">Turnstile</a><a href="#watermark">PDF watermark</a><a href="#updates">Updates</a><a href="/admin/integrations">Integrations</a><a href="#danger">Danger zone</a>
       </nav>
       <div class="settings-main">
       <form method="post" action="/admin/settings" data-unsaved-warn>
@@ -2811,10 +2822,18 @@ admin.get("/admin/settings", async (c) => {
         ${textField("phonepe_salt_index", "Salt index (legacy v1, usually 1)", "1", "1")}
       </div>
 
+      <div class="card settings-section" style="margin-top:18px" id="cashfree"><div class="settings-section-head"><h2>Cashfree (INR, UPI/cards/netbanking)</h2>${gatewayBadge(gateways.cashfree)}</div>
+        ${checkField("cashfree_enabled", "Enable Cashfree (INR products only)")}
+        ${selectField("cashfree_env", "Environment", [["sandbox", "Sandbox (testing)"], ["production", "Production (real money)"]])}
+        ${textField("cashfree_app_id", "App ID", "Cashfree dashboard → Developers → API Keys")}
+        ${secretField("cashfree_secret_key", "Secret key")}
+        <p class="muted">Use sandbox keys first (Cashfree dashboard → Developers → API Keys, Test mode), place a test order, then switch Environment to Production with live keys. Cashfree needs the buyer's 10-digit Indian mobile number, so checkout asks for it when Cashfree is chosen. Webhook URL: <code>${esc(new URL(c.req.url).origin)}/webhooks/cashfree</code> — in the Cashfree dashboard (Developers → Webhooks) subscribe to PAYMENT_SUCCESS_WEBHOOK, PAYMENT_FAILED_WEBHOOK and REFUND_STATUS_WEBHOOK. Signatures are verified with your secret key; no separate webhook secret is needed.</p>
+      </div>
+
       <div class="card settings-section" style="margin-top:18px" id="funnel"><h2 style="margin-top:0">Funnel &amp; abandoned checkout recovery</h2>
         <label for="funnel_link_hours">Funnel offer link validity (hours)</label>
         <input id="funnel_link_hours" name="funnel_link_hours" type="number" min="1" step="1" value="${esc(s.funnel_link_hours || "72")}" style="max-width:220px">
-        <p class="muted">Upsell/downsell/cross-sell offers are configured per product (Admin → Products → edit). One-click charging needs Stripe card saving or PayPal vault above; Razorpay/PhonePe buyers confirm on a prefilled second checkout.</p>
+        <p class="muted">Upsell/downsell/cross-sell offers are configured per product (Admin → Products → edit). One-click charging needs Stripe card saving or PayPal vault above; Razorpay/PhonePe/Cashfree buyers confirm on a prefilled second checkout.</p>
         ${checkField("abandoned_enabled", "<strong>Abandoned-checkout recovery emails</strong> — marketing email with an unsubscribe link to buyers who started checkout but did not pay")}
         <div class="grid cols2">
           <div><label for="abandoned_delay_hours">Send first reminder after (hours)</label>
@@ -2977,6 +2996,7 @@ admin.post("/admin/settings", async (c) => {
         "stripe_enabled", "stripe_publishable_key", "stripe_secret_key",
         "phonepe_enabled", "phonepe_env", "phonepe_client_id",
         "phonepe_client_secret", "phonepe_merchant_id", "phonepe_salt_key",
+        "cashfree_enabled", "cashfree_env", "cashfree_app_id", "cashfree_secret_key",
       ]);
       const liveGateway = gatewayStatus(current).some(
         (g) => g.configured && g.mode === "live",

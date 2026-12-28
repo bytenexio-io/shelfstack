@@ -484,11 +484,11 @@ export function clearCurrencyCookie(secure: boolean): string {
   return `${CURRENCY_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
 }
 
-// Gateway currency constraints, in one place: Razorpay and PhonePe
-// settle INR only; PayPal, Stripe and the TEST gateway are treated as
+// Gateway currency constraints, in one place: Razorpay, PhonePe
+// and Cashfree settle INR only; PayPal, Stripe and the TEST gateway are treated as
 // multi-currency (the gateway itself rejects currencies it does not
 // support, surfaced as a checkout error).
 export function gatewaySupportsCurrency(gateway: string, currency: string): boolean {
-  if (gateway === "razorpay" || gateway === "phonepe") return currency === "INR";
+  if (gateway === "razorpay" || gateway === "phonepe" || gateway === "cashfree") return currency === "INR";
   return true;
 }
